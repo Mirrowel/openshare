@@ -16,9 +16,12 @@ prerelease="${PRERELEASE:-false}"
 commit_sha="${GITHUB_SHA:?GITHUB_SHA is required}"
 workspace="${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}"
 # Manual release notes (dispatch input): when set, they REPLACE the
-# generated commit list; the header (package table, install) and the
-# footer (links) stay.
+# generated commit list; the header (build information, install) and the
+# footer (artifacts, links) stay.
 release_notes="${RELEASE_NOTES:-}"
+
+trigger="${GITHUB_EVENT_NAME:-push}"
+release_date="$(date -u +%Y-%m-%d)"
 
 range="HEAD"
 if [ -n "$previous_tag" ]; then
@@ -268,18 +271,18 @@ while IFS= read -r f; do
 done <<< "$range_files"
 parts_changed="${parts_changed# }"
 [ -z "$parts_changed" ] && parts_changed="none (docs or tooling only)"
-npm_line="npm: not published (no plugin changes since the last published version)"
-if [ "$npm_published" = "true" ]; then
-  npm_line="npm: published as $package_name@$version"
-fi
 
 experimental_note=""
 if [ "$prerelease" = "true" ]; then
   experimental_note="$(cat <<EOF
 > [!WARNING]
-> This is a prerelease from the \`$channel\` channel. It may contain incomplete or unstable changes.
+> | ⚠️ **PRE-RELEASE BUILD** ⚠️ |
+> |:---------------------------:|
+> This release is from the \`$channel\` channel and may contain incomplete or unstable changes.
 >
-> Use the exact version \`$version\` when reporting issues.
+> **Do not use in production environments.**
+>
+> **Found an issue?** Please [report it here](https://github.com/$repo/issues/new/choose) and include the version (\`$version\`) in your report.
 
 EOF
 )"
@@ -290,50 +293,90 @@ if [ -n "$previous_tag" ]; then
   compare_url="https://github.com/$repo/compare/$previous_tag...$tag"
 fi
 
+npm_row="\`$npm_tag\` — not published (no plugin changes since the last published version)"
+if [ "$npm_published" = "true" ]; then
+  npm_row="\`$npm_tag\` — published as \`$package_name@$version\`"
+fi
+
 : > release-notes.md
 if [ -n "$experimental_note" ]; then
   printf '%s\n\n' "$experimental_note" >> release-notes.md
 fi
 
 cat >> release-notes.md <<EOF
-## Package
+## 🏗️ Build Information
 
 | Field | Value |
-| ----- | ----- |
-| Version | \`$version\` |
-| npm tag | \`$npm_tag\` |
-| Channel | \`$channel\` |
-| Commit | [\`${commit_sha:0:7}\`](https://github.com/$repo/commit/$commit_sha) |
+|-------|-------|
+| 📦 **Version** | \`$version\` |
+| 🏷️ **npm** | $npm_row |
+| 🌿 **Channel** | \`$channel\` |
+| 🔗 **Commit** | [\`${commit_sha:0:7}\`](https://github.com/$repo/commit/$commit_sha) |
+| 📅 **Release date** | \`$release_date\` |
+| ⚡ **Trigger** | \`$trigger\` |
+| 🧩 **Parts changed** | $parts_changed |
 
-## Install
+## 📥 Install
 
 \`\`\`sh
 $install
 \`\`\`
 
-## Scope
-
-**Parts changed:** $parts_changed
-**$npm_line**
-
-## What's Changed
+## 📋 What's Changed
 
 $(cat changes.md)
 
 EOF
+
+# Declared release artifacts (release-kit.conf RELEASE_ASSETS): entries
+# separated by ';;', each '<file-pattern>|<description>'; '{version}' in the
+# pattern resolves to the release version. Repos without artifacts leave the
+# key unset and the section stays out.
+release_assets="${RELEASE_ASSETS:-}"
+if [ -n "$release_assets" ]; then
+  cat >> release-notes.md <<'EOF'
+## 📦 Release Artifacts
+
+| Asset | Description |
+|-------|-------------|
+EOF
+  asset_entries="${release_assets//;;/$'\n'}"
+  while IFS= read -r entry; do
+    [ -z "$entry" ] && continue
+    asset_pattern="${entry%%|*}"
+    asset_desc="${entry#*|}"
+    asset_name="${asset_pattern//\{version\}/$version}"
+    asset_desc="${asset_desc//\{version\}/$version}"
+    echo "| [\`$asset_name\`](https://github.com/$repo/releases/download/$tag/$asset_name) | $asset_desc |" >> release-notes.md
+  done <<< "$asset_entries"
+  echo >> release-notes.md
+fi
 
 if [ -z "$release_notes" ] && [ -s community.md ]; then
   cat community.md >> release-notes.md
 fi
 
 cat >> release-notes.md <<EOF
-## Links
-
-- [npm package](https://www.npmjs.com/package/${package_name})
-- [Repository](https://github.com/$repo)
-- [Issues](https://github.com/$repo/issues)
+## 🔗 Useful Links
 EOF
 
+docs_url="${RELEASE_DOCS:-https://github.com/$repo/wiki}"
+echo "- 📖 [Documentation]($docs_url)" >> release-notes.md
+if [ -n "${RELEASE_WEBSITE:-}" ]; then
+  echo "- 🌐 [Website]($RELEASE_WEBSITE)" >> release-notes.md
+fi
+echo "- 🐛 [Report Issues](https://github.com/$repo/issues)" >> release-notes.md
+if [ "${RELEASE_DISCUSSIONS:-off}" = "on" ]; then
+  echo "- 💬 [Discussions](https://github.com/$repo/discussions)" >> release-notes.md
+fi
+if [ "$npm_published" = "true" ]; then
+  echo "- 📦 [npm package](https://www.npmjs.com/package/${package_name})" >> release-notes.md
+fi
+if [ "${RELEASE_STAR:-on}" != "off" ]; then
+  echo "- 🌟 [Star this repo](https://github.com/$repo) if you find it useful!" >> release-notes.md
+else
+  echo "- 🔗 [Repository](https://github.com/$repo)" >> release-notes.md
+fi
 if [ -n "$compare_url" ]; then
-  echo "- [Full changelog]($compare_url)" >> release-notes.md
+  echo "- 📜 [Full changelog]($compare_url)" >> release-notes.md
 fi
