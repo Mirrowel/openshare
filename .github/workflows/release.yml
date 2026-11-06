@@ -340,6 +340,18 @@ jobs:
           NPM_PUBLISHED: ${{ steps.npm-changed.outputs.changed }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          REPO_HAS_DISCUSSIONS: ${{ github.event.repository.has_discussions }}
+          # Single declaration of the release artifact table: names match the
+          # files the build steps below produce; '|npm' rows render only when
+          # this release published the plugin (the tarball is attached then).
+          RELEASE_ASSETS: >-
+            viewer-dist-{version}.zip|The built share-viewer web app (static dist). Self-hosting: unpack into the worker's assets directory or point the Bun server's VIEWER_DIR at it.;;
+
+            openshare-ci-{version}.js|Single-file plugin bundle for GitHub Actions: configured entirely through environment (OPENSHARE_CONFIG_JSON), no install step.;;
+
+            osh-{version}.mjs|Standalone admin console for any OpenShare server: node osh-{version}.mjs <command> (Node 20+).;;
+
+            mirrowel-opencode-openshare-{version}.tgz|The npm plugin tarball, byte-identical to the registry. Offline or air-gapped install: opencode plugin <file> --global.|npm
         run: bash ../.github/scripts/generate-release-notes.sh
 
       - name: Notes preview (dry run)

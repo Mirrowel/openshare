@@ -21,7 +21,7 @@ workspace="${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}"
 release_notes="${RELEASE_NOTES:-}"
 
 trigger="${GITHUB_EVENT_NAME:-push}"
-release_date="$(date -u +%Y-%m-%d)"
+release_date="$(date -u '+%Y-%m-%d %H:%M UTC')"
 
 range="HEAD"
 if [ -n "$previous_tag" ]; then
@@ -328,10 +328,12 @@ $(cat changes.md)
 
 EOF
 
-# Declared release artifacts (release-kit.conf RELEASE_ASSETS): entries
-# separated by ';;', each '<file-pattern>|<description>'; '{version}' in the
-# pattern resolves to the release version. Repos without artifacts leave the
-# key unset and the section stays out.
+# Declared release artifacts (RELEASE_ASSETS, from release-kit.conf or the
+# workflow's own declaration): entries separated by ';;', each
+# '<file-pattern>|<description>[|<condition>]'; '{version}' resolves to the
+# release version; condition 'npm' renders the row only when this release
+# published the plugin. Repos without assets leave it unset and the section
+# stays out.
 release_assets="${RELEASE_ASSETS:-}"
 if [ -n "$release_assets" ]; then
   cat >> release-notes.md <<'EOF'
@@ -342,7 +344,20 @@ if [ -n "$release_assets" ]; then
 EOF
   asset_entries="${release_assets//;;/$'\n'}"
   while IFS= read -r entry; do
+    # trim: the declaration may arrive as a YAML folded scalar where
+    # entries pick up surrounding spaces at the join
+    entry="$(printf '%s' "$entry" | sed 's/^ *//;s/ *$//')"
     [ -z "$entry" ] && continue
+    case "$entry" in
+      *"|"*"|"*)
+        asset_when="${entry##*|}"
+        entry="${entry%|*}"
+        ;;
+      *) asset_when="" ;;
+    esac
+    if [ "$asset_when" = "npm" ] && [ "$npm_published" != "true" ]; then
+      continue
+    fi
     asset_pattern="${entry%%|*}"
     asset_desc="${entry#*|}"
     asset_name="${asset_pattern//\{version\}/$version}"
@@ -366,7 +381,8 @@ if [ -n "${RELEASE_WEBSITE:-}" ]; then
   echo "- 🌐 [Website]($RELEASE_WEBSITE)" >> release-notes.md
 fi
 echo "- 🐛 [Report Issues](https://github.com/$repo/issues)" >> release-notes.md
-if [ "${RELEASE_DISCUSSIONS:-off}" = "on" ]; then
+discussions="${RELEASE_DISCUSSIONS:-auto}"
+if [ "$discussions" = "on" ] || { [ "$discussions" = "auto" ] && [ "${REPO_HAS_DISCUSSIONS:-false}" = "true" ]; }; then
   echo "- 💬 [Discussions](https://github.com/$repo/discussions)" >> release-notes.md
 fi
 if [ "$npm_published" = "true" ]; then
