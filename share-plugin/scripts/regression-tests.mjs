@@ -368,6 +368,81 @@ try {
   failures.push("task-pairing: unit block crashed")
 }
 
+// Backfill history walk (pure): the v1 cursor advances from the OLDEST row
+// of each page, so a session over one page is read once through; a v2 host
+// is followed by its own cursor; a host that keeps answering the same
+// window stops the walk instead of reaching the page cap.
+try {
+  const { walkMessagePages, isV2Page } = await import(pathToFileURL(join(here(".."), "dist", "backfill-pages.js")).href)
+  const PAGE = 100
+  // a v1 host: rows newest-first internally, each page returned oldest-first
+  const v1Host = (total) => {
+    const rows = Array.from({ length: total }, (_, i) => ({ id: `msg_${String(i).padStart(4, "0")}`, time: { created: 1_000 + i } }))
+    let calls = 0
+    const fetchPage = async ({ before }) => {
+      calls++
+      let pool = rows
+      if (before) {
+        const c = JSON.parse(Buffer.from(before, "base64url").toString())
+        pool = rows.filter((r) => r.time.created < c.time)
+      }
+      const slice = pool.slice(-PAGE) // newest PAGE of the remaining window
+      return slice // oldest-first, as the host returns it
+    }
+    return { fetchPage, calls: () => calls }
+  }
+  const cursorFor = (id, time) => Buffer.from(JSON.stringify({ id, time })).toString("base64url")
+  const run = (host, isV2) =>
+    walkMessagePages({ fetchPage: host.fetchPage, pageSize: PAGE, maxPages: 50, isV2, cursorFor })
+
+  const h1 = v1Host(250)
+  const r1 = await run(h1, false)
+  const u1 = new Set(r1.messages.map((m) => m.id)).size
+  const ok1 = r1.messages.length === 250 && u1 === 250 && !r1.truncated
+  console.log(`${ok1 ? "PASS" : "FAIL"} backfill-walk: v1 250 messages (fetched=${r1.messages.length} unique=${u1} pages=${r1.pages} calls=${h1.calls()} truncated=${r1.truncated})`)
+  if (!ok1) failures.push("backfill-walk: v1 full history")
+
+  // the original failure shape: with the cursor taken from the newest row
+  // the same host yields 50 pages / 5,000 fetched / 149 unique
+  const h1b = v1Host(1098)
+  const r1b = await run(h1b, false)
+  const u1b = new Set(r1b.messages.map((m) => m.id)).size
+  const ok1b = r1b.messages.length === 1098 && u1b === 1098 && !r1b.truncated
+  console.log(`${ok1b ? "PASS" : "FAIL"} backfill-walk: v1 1098 messages (fetched=${r1b.messages.length} unique=${u1b} pages=${r1b.pages} truncated=${r1b.truncated})`)
+  if (!ok1b) failures.push("backfill-walk: v1 long session")
+
+  // a v2 host: {data, cursor} pages, `asc` first, cursor.next onward
+  const v2Host = (total) => {
+    const rows = Array.from({ length: total }, (_, i) => ({ id: `m_${i}` }))
+    const fetchPage = async ({ cursor, first }) => {
+      const start = first || !cursor ? 0 : Number(Buffer.from(cursor, "base64url").toString())
+      const data = rows.slice(start, start + PAGE)
+      const next = start + PAGE < rows.length ? Buffer.from(String(start + PAGE)).toString("base64url") : undefined
+      return { data, cursor: { next } }
+    }
+    return { fetchPage }
+  }
+  const shapeV2 = isV2Page({ data: [], cursor: { next: undefined } })
+  const shapeV1 = isV2Page([{ id: "x" }])
+  const r2 = await run(v2Host(250), true)
+  const ok2 = shapeV2 && !shapeV1 && r2.messages.length === 250 && !r2.truncated
+  console.log(`${ok2 ? "PASS" : "FAIL"} backfill-walk: v2 paged (fetched=${r2.messages.length} pages=${r2.pages} detect=${shapeV2}/${shapeV1})`)
+  if (!ok2) failures.push("backfill-walk: v2 paged")
+
+  // a stalling host: every page answers the same window. Page 1 is all
+  // new; page 2 repeats it, adds nothing, and ends the walk.
+  const stall = { fetchPage: async () => Array.from({ length: PAGE }, (_, i) => ({ id: `s_${i}`, time: { created: i } })) }
+  let stallCalls = 0
+  const stallCounting = { fetchPage: async (s) => { stallCalls++; return stall.fetchPage(s) } }
+  const r3 = await run(stallCounting, false)
+  const ok3 = stallCalls === 2 && new Set(r3.messages.map((m) => m.id)).size === PAGE && !r3.truncated
+  console.log(`${ok3 ? "PASS" : "FAIL"} backfill-walk: stall guard (calls=${stallCalls} fetched=${r3.messages.length} truncated=${r3.truncated})`)
+  if (!ok3) failures.push("backfill-walk: stall guard")
+} catch (e) {
+  console.log("FAIL backfill-walk unit block:", String(e.message || e))
+  failures.push("backfill-walk: unit block crashed")
+}
+
 // Wave 3 redaction (pure): detectors fire, markers are stable, user
 // rules extend, tildization is display-only, and CLEAN items pass
 // through zero-copy.

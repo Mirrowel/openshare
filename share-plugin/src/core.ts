@@ -50,6 +50,7 @@ import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOve
 import { resolveFor } from "./share-settings.js"
 import { pairPromptID, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
+import { isV2Page, walkMessagePages } from "./backfill-pages.js"
 import { queueBindingWrite } from "./binding-queue.js"
 import { activeRules, redactItem, type RedactionHit } from "./redact.js"
 
@@ -131,6 +132,10 @@ type RemoteState = {
   authBlocked: boolean
   pending: Array<{ items: unknown[]; status: string; seq?: number; wire?: string }> // chunk-frames awaiting ack (spool; wire = prebuilt frame string)
   frozenRemote?: boolean // server froze the owner mid-session: stop writing
+  /** The server answered a write with "share paused". A standing state,
+   * not a fault: nothing is logged or reconnected, and the local pause
+   * logic (spool keeps queueing, unpause drains) owns the recovery. */
+  pausedRemote?: boolean
   warnedNoGate?: boolean // B2: one-shot "requested gate missing" warning sent
   spoolAppendFailed?: boolean // last append errored: memory-only frame exists
   spoolSaveTimer: ReturnType<typeof setTimeout> | null // debounced ack-path spool rewrite
@@ -1293,7 +1298,10 @@ export function createEngine(deps: EngineDeps): Engine {
       const sent = wsSend(r, { op: "init", attach })
       if (sent) logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`)
     }
-    if (wasPaused && !st.paused) drainRemotes(st)
+    if (wasPaused && !st.paused) {
+      for (const r of st.remotes.values()) r.pausedRemote = false
+      drainRemotes(st)
+    }
   }
 
   /** Best-effort cleanup of a share we are about to abandon (refused
@@ -1830,8 +1838,10 @@ export function createEngine(deps: EngineDeps): Engine {
       spoolSave(st, r)
       if (r.pending.length) {
         // paused: pending stays queued (unpause drains) — the reconnect
-        // must not empty it behind the flush loop's back
-        if (!st.paused) for (const f of r.pending) sendSync(r, f)
+        // must not empty it behind the flush loop's back. A server-side
+        // pause (nack) the local setting does not know about is the same
+        // standing refusal: replaying it would only re-nack.
+        if (!st.paused && !r.pausedRemote) for (const f of r.pending) sendSync(r, f)
       } else if (st.queue.size) {
         flush(st)
       }
@@ -1850,6 +1860,8 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     if (frame.op === "ack") {
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
+      // a write landed: the share is writable again
+      r.pausedRemote = false
       // a second acked sync also proves the socket stable — release the
       // backoff reset timer early (complements the 30s-alive timer)
       if (r.backoffResetTimer) {
@@ -1886,6 +1898,15 @@ export function createEngine(deps: EngineDeps): Engine {
             r.ws?.close(4000, "share gone")
           } catch {}
           if (!st.closed) queueConnect(st, r)
+          return
+        }
+        if (/paused/i.test(errText)) {
+          // the share is paused (owner's own setting, or the server admin):
+          // writes are refused until it resumes. Like a freeze, stop
+          // sending and keep the spool — but this is a normal standing
+          // state, not a fault, so nothing is logged and no reconnect is
+          // scheduled. Unpause clears the flag here and drains.
+          r.pausedRemote = true
           return
         }
         if (/frozen/i.test(errText)) {
@@ -2716,47 +2737,46 @@ export function createEngine(deps: EngineDeps): Engine {
 
   async function fetchMessages(client: ClientApi, sid: string, onPage?: (page: Message[]) => void): Promise<Message[]> {
     if (typeof client.session.messages !== "function") return []
-    const out: Message[] = []
-    let before: string | undefined
-    for (let page = 0; page < MAX_PAGES; page++) {
+    // the host's paging protocol is decided by the shape of a probe answer:
+    // v1 = bare array page + caller-built `before` cursor, v2 = {data,
+    // cursor} + the host's own `cursor.next`. The probe is discarded; the
+    // walk issues its own first page once the protocol is known.
+    let v2 = false
+    const fetchPage = async ({ before, cursor, first }: { before?: string; cursor?: string; first: boolean }) => {
       const q: Record<string, unknown> = { ...query(), limit: PAGE_SIZE }
-      if (before !== undefined) q.before = before
-      const result = unwrap(
-        await client.session.messages({
+      if (v2) {
+        // asc starts the walk at the oldest message; later pages follow
+        // the host cursor
+        if (first) q.order = "asc"
+        if (cursor) q.cursor = cursor
+      } else if (before !== undefined) {
+        q.before = before
+      }
+      return unwrap(
+        await client.session.messages!({
           path: { id: sid },
-          query: q,
+          query: q as never,
         }),
       )
-      if (!Array.isArray(result) || result.length === 0) break
-      out.push(...(result as Message[]))
-      // stream pages as they arrive: enqueue (and the rate-limited flush)
-      // starts with page 1 while later pages are still loading — a huge
-      // session backfills progressively instead of after a full collect
-      if (onPage) {
-        try {
-          onPage(result as Message[])
-        } catch {}
-      }
-      if (result.length < PAGE_SIZE) break
-      const last = result[result.length - 1] as Message
-      const lastInfo = (last?.info ?? last) as Record<string, unknown> | undefined
-      const lastID = typeof lastInfo?.id === "string" ? lastInfo.id : undefined
-      // `before` is an OPAQUE cursor: base64url({id, time}) of the page
-      // tail (message-v2.ts codec). Hosts with cursor pagination 400 on a
-      // bare message id, which truncates a v1 backfill to its first
-      // 100-message page.
-      const lastTime = (lastInfo?.time as Record<string, unknown> | undefined)?.created
-      if (!lastID || typeof lastTime !== "number") break
-      const nextBefore = cursorFor(lastID, lastTime)
-      if (nextBefore === before) break
-      before = nextBefore
     }
+    const probed = await fetchPage({ first: true })
+    v2 = isV2Page(probed)
+    const { messages, truncated } = await walkMessagePages({
+      pageSize: PAGE_SIZE,
+      maxPages: MAX_PAGES,
+      isV2: v2,
+      cursorFor: cursorFor,
+      onPage: onPage ? (page) => onPage(page as Message[]) : undefined,
+      // a v1 probe IS page 1 (its query carries no order); a v2 probe was
+      // issued without `order` and is re-fetched oldest-first
+      fetchPage: async (state) => (state.first && !v2 ? probed : fetchPage(state)),
+    })
     // the page cap is a hard truncation: surface it instead of silently
     // sharing a partial history (oldest pages dropped)
-    if (out.length >= MAX_PAGES * PAGE_SIZE) {
-      logError(`backfill truncated at ${out.length} messages (page cap) for ${sid.slice(0, 18)} — oldest history not shared`)
+    if (truncated) {
+      logError(`backfill truncated at ${messages.length} messages (page cap) for ${sid.slice(0, 18)} — oldest history not shared`)
     }
-    return out
+    return messages as Message[]
   }
 
   const backfillSession = async (st: SessionState, client: ClientApi, sid: string, info?: SessionInfo) => {
