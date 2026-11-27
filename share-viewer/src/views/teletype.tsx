@@ -199,7 +199,7 @@ function Masthead(props: Parameters<NonNullable<SkinWrappers["Header"]>>[0]) {
 
 // --------------------------------------------------------------- ticker ----
 function Ticker(props: Parameters<NonNullable<SkinWrappers["Footer"]>>[0]) {
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   const branding = () => props.source.branding()
   const status = () => props.source.status()
   const wireItems = createMemo(() => sections().reduce((n, s) => n + s.tools.length, 0))

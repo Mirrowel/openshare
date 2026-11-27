@@ -186,7 +186,7 @@ function TitleBlockCell(props: { label: string; children: JSX.Element; span?: bo
 }
 
 function TitleBlockFooter(props: FooterProps) {
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   const view = useView()
   const info = view.info
   const b = () => props.source.branding()

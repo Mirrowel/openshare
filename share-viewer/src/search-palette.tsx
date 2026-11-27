@@ -84,18 +84,47 @@ function scopeHits(s: SessionSection, query: string, active: Set<SearchScope>): 
 export function SearchControl(props: {
   sections: () => SessionSection[]
   onJump: (sectionId: string) => void
+  /** the palette opened: a paged share brings its whole history in so
+   * the search covers every message. May return a promise that resolves
+   * when the history is loaded. */
+  onOpen?: () => void | Promise<void>
+  /** the session being searched: a session change clears the query.
+   * Keyed on the session, not on the first section — on a paged share the
+   * first section changes as older history prepends, which must not wipe
+   * a query in flight. */
+  sessionKey?: () => string
+  /** message ids of this session not loaded yet */
+  unloaded?: () => string[]
   smooth?: boolean
   class?: string
 }) {
   ensureSearchEngine()
   const [open, setOpen] = createSignal(false)
+  // history still to load for this search (paged shares): counted down
+  // by the caller's loader
+  const [loadingHistory, setLoadingHistory] = createSignal(false)
+  const [unloadedCount, setUnloadedCount] = createSignal(0)
+  const openPalette = () => {
+    const p = props.onOpen?.()
+    if (p && typeof p.then === "function") {
+      setLoadingHistory(true)
+      setUnloadedCount(props.unloaded?.().length ?? 0)
+      const tick = setInterval(() => setUnloadedCount(props.unloaded?.().length ?? 0), 150)
+      p.finally(() => {
+        clearInterval(tick)
+        setLoadingHistory(false)
+      })
+    }
+    setOpen(true)
+  }
   // a different session (subagent open/back) must not inherit this
   // session's query, hits or expansions; live data updates keep the
-  // same first section id so they never clear
+  // same key so they never clear. Shares without a session key fall back
+  // to the first section's id.
   let firstSectionId = ""
   createEffect(() => {
     const s = props.sections()
-    const first = s[0]?.id ?? ""
+    const first = props.sessionKey ? props.sessionKey() : (s[0]?.id ?? "")
     if (!first) return
     if (firstSectionId && first !== firstSectionId) clearSearch()
     firstSectionId = first
@@ -168,7 +197,7 @@ export function SearchControl(props: {
     if (!open()) {
       if (e.key === "/" && !(e.target as HTMLElement)?.closest?.("input, textarea, [contenteditable]")) {
         e.preventDefault()
-        setOpen(true)
+        openPalette()
       } else if (e.key === "Escape" && searchQuery().trim() && !(e.target as HTMLElement)?.closest?.("input, textarea, [contenteditable]")) {
         // marks persist after clicking away or jumping; Esc is the
         // documented way to end the search - it must work then too
@@ -233,7 +262,7 @@ export function SearchControl(props: {
       <button
         type="button"
         class={`flex items-center justify-center size-6 rounded text-text-weaker hover:text-text-base hover:bg-surface-base bg-transparent border-none cursor-pointer ${props.class ?? ""}`}
-        onClick={() => setOpen(true)}
+        onClick={() => openPalette()}
         title="search the session (/)"
         aria-label="search session"
       >
@@ -326,7 +355,14 @@ export function SearchControl(props: {
                       </div>
                     }
                   >
-                    <Show when={hits().length} fallback={<div class="px-4 py-4 text-12-regular text-text-weaker text-center">nothing matches</div>}>
+                    <Show when={hits().length} fallback={
+                      // a paged share is still bringing history in: the
+                      // honest line is that the search is not done yet,
+                      // not that nothing matches
+                      <div class="px-4 py-4 text-12-regular text-text-weaker text-center">
+                        {loadingHistory() ? `loading earlier messages to search… ${unloadedCount()} remaining` : "nothing matches"}
+                      </div>
+                    }>
                       <For each={hits()}>
                         {(h, i) => (
                           <button

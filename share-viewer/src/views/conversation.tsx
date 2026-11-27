@@ -33,7 +33,7 @@ export function ConversationView(props: ViewProps) {
   const [focused, setFocused] = createSignal(false)
   const [relativeDate, setRelativeDate] = createSignal(false)
   const [turnsCollapsed, setTurnsCollapsed] = createSignal(false)
-  let timeline: { scrollToMessage: (id: string, behavior?: ScrollBehavior) => void } | undefined
+  let timeline: { scrollToMessage: (id: string, behavior?: ScrollBehavior) => void; loadAll?: () => Promise<void> } | undefined
 
   // this entry owns its chrome, so it opts itself into the SDK code
   // surface (registry views get it from their entry's codeSurface flag)
@@ -48,7 +48,7 @@ export function ConversationView(props: ViewProps) {
   })
   const info = createMemo(() => (props.data.session as any[]).find((s) => s.id === props.sessionID))
   const messages = createMemo(() => visibleMessages(props.data, props.sessionID))
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   // consecutive prompts are ONE turn: nav/focus/search work on group leaders
   const turnGroups = createMemo(() => buildTurns(messages()))
   const userTurns = createMemo(() => turnGroups().map((g) => g.leader))
@@ -205,8 +205,10 @@ export function ConversationView(props: ViewProps) {
       toolDefaultOpen={autoExpandOpen}
       timelineDetail={timelineDetail() as any}
       followLive={props.settings.followLive && (!focused() || !!p.focusID)}
+      unloaded={() => props.source.unloaded?.(props.sessionID) ?? []}
+      loadOlder={(toward) => props.source.loadOlder?.(props.sessionID, toward) ?? Promise.resolve(false)}
       onReady={(controls) => {
-        if (!p.focusID) timeline = controls as any
+        if (!p.focusID) timeline = controls
       }}
       onActiveMessageChange={p.focusID ? undefined : (id) => { const leader = leaderOf(turnGroups(), id); if (leader) setMessageId(leader.id) }}
       header={
@@ -281,6 +283,9 @@ export function ConversationView(props: ViewProps) {
         searchControl={
           <SearchControl
             sections={sections}
+            onOpen={() => timeline?.loadAll?.() ?? props.source.loadAll?.(props.sessionID)}
+            unloaded={() => props.source.unloaded?.(props.sessionID) ?? []}
+            sessionKey={() => props.sessionID}
             onJump={(sectionId) => {
               const m = userTurns().find((x: any) => x.id === sectionId)
               if (m) setActiveMessage(m, props.settings.smoothScroll === "instant" ? "auto" : "smooth")

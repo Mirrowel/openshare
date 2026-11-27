@@ -57,7 +57,7 @@ function castName(model?: { providerID?: string; modelID?: string }): string {
 // (back, version, model, status, GitHub, settings trigger); cinema
 // supplies the flavor (the "shooting script" caption, the slug status)
 function CinemaHeader(props: HeaderProps) {
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   createComputed(() => setFlowing(!pagedFor(props.settings, "cinema")))
   const view = useView()
   const info = view.info
@@ -122,7 +122,7 @@ function CinemaHeader(props: HeaderProps) {
 
 // script footer: the fade line, then the shared brand row
 function ScriptFooter(props: FooterProps) {
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   return (
     <footer class="shrink-0 bg-background-stronger border-t border-border-weak-base">
       <Show when={sections().length > 0}>

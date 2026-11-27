@@ -51,9 +51,15 @@ export type SessionSection = {
   at?: number
 }
 
-export function useSessionSections(data: ShareData, sessionID: string): Accessor<SessionSection[]> {
+/** Sections of a session in timeline order. `data` may be the document or
+ * an accessor for it: read inside the memo, so the sections recompute as
+ * messages arrive (a paged share loads its history after mount; a value
+ * argument read at the call site would freeze the first snapshot). */
+export function useSessionSections(data: ShareData | (() => ShareData | undefined), sessionID: string): Accessor<SessionSection[]> {
   return createMemo(() => {
-    const msgs = visibleMessages(data, sessionID)
+    const doc = typeof data === "function" ? data() : data
+    if (!doc) return []
+    const msgs = visibleMessages(doc, sessionID)
     const out: SessionSection[] = []
     let current: SessionSection | undefined
     let prevWasUser = false

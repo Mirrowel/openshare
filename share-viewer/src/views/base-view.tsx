@@ -135,7 +135,7 @@ export function ReasoningBlock(props: { text: string; settings: OshSettings; par
 // ---------------------------------------------------------------- base ----
 export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: number }) {
   const w = wrappersOf(props.skin)
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   const [active, setActive] = createSignal(0)
   const info = () => (props.data.session as any[]).find((s) => s.id === props.sessionID)
   const model = () => sessionModelLabel(props.data, props.sessionID)

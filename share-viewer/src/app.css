@@ -2130,3 +2130,19 @@ html[data-osh-preview-hover] .osh-out-grip::after {
 .osh-offline-hunk .osh-offline-text {
   color: var(--text-weaker);
 }
+
+/* older-history affordance (paged shares): one quiet line between the
+   title and the first loaded row; gone once the whole session is loaded */
+.osh-older {
+  padding: 4px 24px 10px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-weaker);
+  text-align: center;
+}
+[data-osh-nav="sidebar"] .osh-older {
+  padding-left: 0;
+}
+.osh-older:hover {
+  color: var(--text-weak);
+}

@@ -81,6 +81,10 @@ export function fold(
   shareID: string,
   status = "live",
   privateFacts?: Record<string, { directory?: string; worktree?: string } & Record<string, unknown>>,
+  /** Paged shares: per-session ordered message index entries. Ids with
+   * no loaded body become placeholder prompt messages so every counting
+   * surface (turn nav, numbering, scroll spy) sees the whole session. */
+  index?: Record<string, MessageIndexEntry[]>,
 ): ShareData {
   const result: ShareData = {
     shareID,
@@ -145,7 +149,30 @@ export function fold(
   // the import note at the top) - every entry inherits this at fold time
   setSubagentData(result)
   }
+  // index placeholders: a message the share indexes but has not sent yet
+  // rides as an empty prompt in creation order. Renderers skip them
+  // (`_oshUnloaded`); turn grouping, numbering and the scroll spy count
+  // them, so a paged session reads as its full length from the first page
+  if (index) {
+    for (const [sid, entries] of Object.entries(index)) {
+      const have = new Set<string>()
+      for (const m of result.message[sid] ?? []) have.add(m?.id)
+      const missing = entries.filter((t) => !have.has(t[0])).map((t) => unloadedMessage(t[0], t[1], t[3]))
+      if (!missing.length) continue
+      const list = [...(result.message[sid] ?? []), ...missing]
+      list.sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0))
+      result.message[sid] = list
+    }
+  }
   return result
+}
+
+export type MessageIndexEntry = [id: string, created: number, bytes: number, role: string, tools: number]
+
+/** A prompt whose body is not loaded: enough identity for counting and
+ * seeking, nothing to render. */
+export function unloadedMessage(id: string, created: number, role: string): V2Message {
+  return { id, type: role === "assistant" ? "assistant" : "user", time: { created }, text: "", content: [], _oshUnloaded: true } as unknown as V2Message
 }
 
 /** Share status → the v2 session status union: a live share may still

@@ -47,7 +47,25 @@ export type Source = {
   /** Sticky custom share title set by the owner (root page override);
    *  undefined = no override, the live session title applies. */
   title?: () => string | undefined
+  /** Paged shares: every message id of a session in display order with
+   * its creation time and role, whether or not its body is loaded. Whole
+   * for embedded snapshots and servers without paging (undefined). */
+  index?: (sessionID: string) => MessageIndexEntry[] | undefined
+  /** Message ids of `sessionID` whose bodies are not loaded yet, oldest
+   * first. Empty when everything is loaded. */
+  unloaded?: (sessionID: string) => string[]
+  /** Fetch the next older page of `sessionID`, or — with `toward` — the
+   * page ending at that message. Resolves true when bodies arrived. */
+  loadOlder?: (sessionID: string, toward?: string) => Promise<boolean>
+  /** True while an older page is in flight for `sessionID`. */
+  loadingOlder?: (sessionID: string) => boolean
+  /** Bring in every remaining body of `sessionID` (search, copy, export
+   * read whole messages). Resolves when nothing is left. No-op on a
+   * fully loaded or unpaged share. */
+  loadAll?: (sessionID: string) => Promise<void>
 }
+
+export type MessageIndexEntry = [id: string, created: number, bytes: number, role: string, tools: number]
 
 function parsePath(): { shareID: string; sub: number | undefined } {
   const parts = location.pathname.split("/").filter(Boolean)
@@ -109,6 +127,12 @@ export function useShareSource(): Source {
   // owner-set sticky title (envelope `title`): overrides the root page's
   // header once set; subagent pages always use their own session titles
   const [shareTitle, setShareTitle] = createSignal<string | undefined>(undefined)
+  // paging state (live shares read paged): the per-session message index
+  // and, per session, the cursor of the next older page and whether that
+  // page is in flight. A session absent from `cursors` is fully loaded.
+  const [index, setIndex] = createSignal<Record<string, MessageIndexEntry[]> | undefined>(undefined)
+  const [cursors, setCursors] = createSignal<Record<string, number | null>>({})
+  const [loading, setLoading] = createSignal<Record<string, boolean>>({})
 
   if (embedded?.branding) setBrand(embedded.branding) // snapshot island carries its deployment's branding; the fetch is dead offline
   else fetchBranding().then(setBrand).catch(() => {})
@@ -143,6 +167,28 @@ export function useShareSource(): Source {
         }
       }
       return changed ? next : prev
+    })
+  }
+
+  // SKELETON replace for paged reads: the skeleton rows (session, model,
+  // diff, prefs) arrive whole and carry the prune authority, while
+  // message bodies arrive one page at a time and must only MERGE — a
+  // page passed through replaceFull would prune every body not on it.
+  const isSkeleton = (it: any) => it?.type !== "message"
+  const replaceSkeleton = (incoming: any[]) => {
+    setItems((prev) => {
+      const next = new Map<string, any>()
+      for (const [k, v] of prev) if (isSkeleton(v) === false) next.set(k, v)
+      for (const it of incoming ?? []) {
+        if (it?.del) continue
+        const key = it.type === "session" ? `session/${it.data?.id ?? ""}`
+          : it.type === "model" ? `model/${it.sessionID ?? ""}`
+          : it.type === "prefs" ? "prefs"
+          : it.type === "session_diff" ? `session_diff/${it.sessionID ?? ""}`
+          : null
+        if (key) next.set(key, it)
+      }
+      return next
     })
   }
 
@@ -206,9 +252,9 @@ export function useShareSource(): Source {
     }
   }
   return liveSource({
-    shareID, sub, items, status, rev, error, needsAuth, authState, brand, merge, replaceFull, priv, setPriv,
+    shareID, sub, items, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, priv, setPriv,
     setItems, setStatus, setRev, setError, setNeedsAuth, setAuthState, setBrand,
-    shareTitle, setShareTitle,
+    shareTitle, setShareTitle, index, setIndex, cursors, setCursors, loading, setLoading,
     all: () => Array.from(items().values()),
     sessionID: () => {
       for (const it of Array.from(items().values())) if (it.type === "session" && !it.data?.parentID) return it.data.id as string
@@ -218,7 +264,8 @@ export function useShareSource(): Source {
 }
 
 function liveSource(ctx: any): Source {
-  const { shareID, sub, status, rev, error, needsAuth, authState, brand, merge, replaceFull, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
+  const { shareID, sub, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
+  const { setIndex, setCursors, setLoading, cursors, loading, index } = ctx
   let stopped = false
   let ws: WebSocket | undefined
   let pollTimer: any
@@ -226,8 +273,116 @@ function liveSource(ctx: any): Source {
   // a socket's FIRST frame is the full item set, the empty since-hit, or
   // (when we announced delta=1) a DELTA — every later frame is a delta.
   // Full frames replace (pruning items deleted while we were away);
-  // deltas merge (the merge path deletes on tombstones)
+  // deltas merge (the merge path deletes on tombstones). A PAGED first
+  // frame replaces the skeleton and merges its one page of bodies.
   let firstFrame = true
+
+  /** A paged envelope (first frame or first poll): adopt the index, the
+   * skeleton, and the page of bodies; record where older pages start. */
+  const applyPaged = (body: any) => {
+    if (body.index) {
+      setIndex(body.index.messages ?? {})
+      replaceSkeleton(body.index.skeleton ?? [])
+    }
+    merge(body.data ?? [])
+    const sid = ctx.sessionID()
+    setCursors((prev) => ({ ...prev, [sid]: body.cursor ?? null }))
+  }
+
+  /** Keep the index in step with live deltas: a new message appends to
+   * its session's list, a tombstone removes one. Only when an index is
+   * in use (paged shares). */
+  const indexDelta = (incoming: any[]) => {
+    const cur = index()
+    if (!cur) return
+    let touched = false
+    const next: Record<string, MessageIndexEntry[]> = { ...cur }
+    for (const it of incoming) {
+      if (it?.type !== "message" || !it.data?.id) continue
+      const sid = it.sessionID ?? it.data.sessionID ?? ctx.sessionID()
+      const list = next[sid] ? [...next[sid]] : []
+      const i = list.findIndex((t) => t[0] === it.data.id)
+      if (it.del) {
+        if (i >= 0) list.splice(i, 1)
+      } else {
+        const d = it.data
+        let tools = 0
+        if (Array.isArray(d.content)) for (const p of d.content) if (p?.type === "tool") tools++
+        const t: MessageIndexEntry = [d.id, d.time?.created ?? 0, 0, d.type === "user" || d.role === "user" ? "user" : String(d.type ?? d.role ?? ""), tools]
+        if (i >= 0) list[i] = t
+        else {
+          list.push(t)
+          list.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        }
+      }
+      next[sid] = list
+      touched = true
+    }
+    if (touched) setIndex(next)
+  }
+
+  /** Older bodies for a session: one page per call. With `toward`, the
+   * page ENDING at that message is fetched first (a far jump is one
+   * request), then the gap between it and the already-loaded rows fills
+   * in the background toward newer messages. */
+  const loadOlder = async (sid: string, toward?: string): Promise<boolean> => {
+    const cursor = cursors()[sid]
+    const target = toward && index()?.[sid]?.find((t) => t[0] === toward)
+    if (!target && (cursor === null || cursor === undefined)) return false
+    if (loading()[sid]) return false
+    setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: true }))
+    const isRoot = sid === ctx.sessionID()
+    const sessionParam = isRoot ? "" : `&session=${encodeURIComponent(sid)}`
+    const fetchPage = async (query: string) => {
+      const res = await fetch(`/api/share/${shareID}/data?paged=1${sessionParam}${query}`, { cache: "no-store", signal: AbortSignal.timeout(30000) })
+      if (!res.ok) return undefined
+      return res.json()
+    }
+    const freshCount = (items: any[]) => {
+      const before = new Set<string>()
+      for (const it of ctx.all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) before.add(it.data?.id)
+      let n = 0
+      for (const it of items) if (!before.has(it.data?.id)) n++
+      return n
+    }
+    try {
+      if (target) {
+        // seek: the page ending at the target
+        const at = (index()?.[sid] ?? []).findIndex((t) => t[0] === toward) + 1
+        const body = await fetchPage(`&at=${at}`)
+        if (!body) return false
+        const fresh = freshCount(body.data ?? [])
+        merge(body.data ?? [])
+        setCursors((prev: Record<string, number | null>) => ({ ...prev, [sid]: body.cursor ?? null }))
+        void fillGap(sid, at)
+        return fresh > 0
+      }
+      const body = await fetchPage(`&cursor=${cursor}`)
+      if (!body) return false
+      const fresh = freshCount(body.data ?? [])
+      merge(body.data ?? [])
+      // progress is measured by the oldest loaded message moving: a page
+      // that added nothing means the server has no more for this cursor
+      const next = body.cursor ?? null
+      setCursors((prev: Record<string, number | null>) => ({ ...prev, [sid]: fresh === 0 ? null : next }))
+      return fresh > 0
+    } catch {
+      return false
+    } finally {
+      setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: false }))
+    }
+  }
+
+  /** Pages after a seek page, toward newer messages, until the already
+   * loaded rows are reached (a page that adds nothing ends it). */
+  const fillGap = async (sid: string, from: number) => {
+    let pos = from
+    for (let i = 0; i < 500; i++) {
+      const next = await fillGapStep(sid, pos)
+      if (next === null) return
+      pos = next
+    }
+  }
 
   const wire = () => {
     if (needsAuth()) return
@@ -241,7 +396,7 @@ function liveSource(ctx: any): Source {
       // can't would prune everything not in the delta). No since (first
       // ever load) or a rewound server gets the full frame.
       const r = typeof rev === "function" ? rev() : 0
-      const since = Number.isFinite(r) && r > 0 ? `?since=${r}&delta=1` : ""
+      const since = Number.isFinite(r) && r > 0 ? `?since=${r}&delta=1&paged=1` : "?paged=1"
       ws = new WebSocket(`${proto}://${location.host}/api/share/${shareID}/ws${since}`)
     } catch {
       startPolling()
@@ -254,14 +409,22 @@ function liveSource(ctx: any): Source {
       lastFrameAt = Date.now()
       const isFirst = firstFrame
       firstFrame = false
-      // a delta first frame (kind:"delta") MERGES — replacing with it
-      // would prune every item not in the delta (data-loss trap; the
-      // server only sends kind:"delta" to delta=1 clients). Any other
-      // non-empty first frame is the full set: replace, so items deleted
-      // while we were disconnected get pruned instead of resurrecting
-      // until a hard reload.
-      if (isFirst && frame.kind !== "delta" && (frame.items ?? []).length > 0) replaceFull(frame.items)
-      else merge(frame.items ?? [])
+      if (frame.paged && frame.error) {
+        // an old-server shape for a share past its single-response
+        // ceiling: reload through the paged poll path
+        stopped = true
+        cleanup()
+        tick().then(wire)
+        return
+      }
+      if (isFirst && frame.kind === "paged") {
+        applyPaged(frame)
+      } else if (isFirst && frame.kind !== "delta" && (frame.items ?? []).length > 0) {
+        replaceFull(frame.items)
+      } else {
+        indexDelta(frame.items ?? [])
+        merge(frame.items ?? [])
+      }
       if (frame.private) ctx.setPriv?.(frame.private)
       if (typeof frame.title === "string") ctx.setShareTitle?.(frame.title)
       setRev(frame.rev ?? 0)
@@ -298,7 +461,9 @@ function liveSource(ctx: any): Source {
       // `since`: an unchanged rev answers an empty set — the poll stops
       // re-transferring the whole share every 5s (same handshake as the WS)
       const r = typeof rev === "function" ? rev() : 0
-      const since = Number.isFinite(r) && r > 0 ? `?since=${r}` : ""
+      // a first load asks for the paged envelope; a reload at a rev keeps
+      // the since handshake (older servers ignore `paged`)
+      const since = Number.isFinite(r) && r > 0 ? `?since=${r}` : "?paged=1"
       const res = await fetch(`/api/share/${shareID}/data${since}`, { cache: "no-store" })
       if (res.status === 401) {
         const body = await res.json().catch(() => ({}))
@@ -328,6 +493,8 @@ function liveSource(ctx: any): Source {
       const curRev = typeof rev === "function" ? rev() : -1
       if (typeof body.rev === "number" && body.rev === curRev) {
         // unchanged
+      } else if (body.index) {
+        applyPaged(body)
       } else if (since) {
         merge(body.data ?? [])
       } else {
@@ -343,6 +510,53 @@ function liveSource(ctx: any): Source {
       // is always visible
       console.warn("[openshare] data tick failed:", e)
       // transient; WS or the next tick recovers
+    }
+  }
+
+  /** Every remaining body of a session, oldest pages first. Bounded by
+   * the index: a page that adds nothing ends the walk (stall rule). */
+  const loadAll = async (sid: string): Promise<void> => {
+    for (let i = 0; i < 5000; i++) {
+      const list = index()?.[sid]
+      if (!list) return
+      const loaded = new Set<string>()
+      for (const it of ctx.all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) loaded.add(it.data?.id)
+      if (list.every((t) => loaded.has(t[0]))) return
+      // a seek may have left a forward gap: fill it first
+      const gaps = list.filter((t) => !loaded.has(t[0]))
+      const lowest = gaps.length ? list.findIndex((t) => t[0] === gaps[0][0]) : -1
+      if (lowest > 0 && loaded.has(list[lowest - 1][0])) {
+        const next = await fillGapStep(sid, lowest)
+        if (next === null) return
+        continue
+      }
+      if (loading()[sid]) {
+        await new Promise((r) => setTimeout(r, 60))
+        continue
+      }
+      const more = await loadOlder(sid)
+      if (!more) return
+    }
+  }
+
+  /** One forward page of a seek gap starting at an index position.
+   * Resolves the position the next page starts at, or null when the gap
+   * is closed, stalled, or the request failed. */
+  const fillGapStep = async (sid: string, from: number): Promise<number | null> => {
+    const isRoot = sid === ctx.sessionID()
+    try {
+      const res = await fetch(`/api/share/${shareID}/data?paged=1${isRoot ? "" : `&session=${encodeURIComponent(sid)}`}&dir=after&cursor=${from}`, { cache: "no-store", signal: AbortSignal.timeout(30000) })
+      if (!res.ok) return null
+      const body = await res.json()
+      const before = new Set<string>()
+      for (const it of ctx.all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) before.add(it.data?.id)
+      let fresh = 0
+      for (const it of body.data ?? []) if (!before.has(it.data?.id)) fresh++
+      merge(body.data ?? [])
+      if (fresh === 0 || body.cursor === null || body.cursor === undefined) return null
+      return body.cursor
+    } catch {
+      return null
     }
   }
 
@@ -399,7 +613,7 @@ function liveSource(ctx: any): Source {
   const all = ctx.all
   // memoized fold (see the local-source twin): one fold per change epoch
   // instead of one per call site per update
-  const dataMemo = createMemo(() => fold(all(), ctx.sessionID(), shareID, status(), ctx.priv?.()))
+  const dataMemo = createMemo(() => fold(all(), ctx.sessionID(), shareID, status(), ctx.priv?.(), index()))
   return {
     mode: "live" as const,
     shareID,
@@ -414,5 +628,16 @@ function liveSource(ctx: any): Source {
     auth,
     branding: brand,
     title: ctx.shareTitle,
+    index: (sid: string) => index()?.[sid],
+    unloaded: (sid: string) => {
+      const list = index()?.[sid]
+      if (!list) return []
+      const loaded = new Set<string>()
+      for (const it of all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) loaded.add(it.data?.id)
+      return list.filter((t) => !loaded.has(t[0])).map((t) => t[0])
+    },
+    loadOlder,
+    loadingOlder: (sid: string) => !!loading()[sid],
+    loadAll,
   }
 }

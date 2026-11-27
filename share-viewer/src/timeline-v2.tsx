@@ -8,8 +8,9 @@
 // Drives the vendored session-ui projection + row renderer, so rendering
 // is identical to the non-virtualized timeline.
 import { createVirtualizer } from "@tanstack/solid-virtual"
-import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, createRoot, type JSX , For } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, createRoot, on, type JSX , For } from "solid-js"
 import { createStore } from "solid-js/store"
+import { createHistoryState, transition, HISTORY_COOLDOWN_MS, HISTORY_TOP_PX, type HistoryEvent } from "./history-loader"
 import { createReactiveTimelineProjection, TimelineRow } from "@opencode/session-ui/timeline/projection"
 import { armToggleAnchor, getLastToggledRowKey } from "./toggle-anchor"
 import { copyRowLink, rowKeyFromHash } from "./deep-link"
@@ -117,11 +118,17 @@ export function VirtualTimeline(props: {
   scrollTarget?: { id: string; nonce: number; behavior?: ScrollBehavior; force?: boolean }
   /** imperative controls handed to the parent once the virtualizer is
    * live (focus mode, hotkeys, rail jumps all scroll through this) */
-  onReady?: (controls: { scrollToMessage: (id: string) => void }) => void
+  onReady?: (controls: { scrollToMessage: (id: string) => void; loadAll: () => Promise<void> }) => void
   /** reports the user message currently in view (the active turn) as the
    * user scrolls — drives the title's active-turn model and the rail's
    * active marker */
   onActiveMessageChange?: (id: string) => void
+  /** Paged shares: message ids of this session not loaded yet (oldest
+   * first). Empty or undefined = the whole session is loaded. */
+  unloaded?: () => string[]
+  /** Fetch the next older page; with `toward`, the page ending at that
+   * message. Resolves true when bodies arrived. */
+  loadOlder?: (toward?: string) => Promise<boolean>
 }): JSX.Element {
   // frozen at mount: the sessionKey prop is a live getter, and during the
   // cleanup of a session switch it already evaluates to the NEW session -
@@ -129,7 +136,9 @@ export function VirtualTimeline(props: {
   // under the next session's key
   const mountKey = props.sessionKey
   const projection = createReactiveTimelineProjection({
-    sessionMessages: () => props.doc.messages,
+    // index placeholders (prompts whose body is not loaded yet) shape the
+    // turn count upstream of this component and never render as rows
+    sessionMessages: () => (props.doc.messages ?? []).filter((m: any) => !m?._oshUnloaded),
     status: () => props.doc.status,
     reasoningMode: () => props.reasoningMode ?? "compact",
     shellToolDefaultOpen: () => props.shellToolDefaultOpen ?? false,
@@ -433,7 +442,15 @@ export function VirtualTimeline(props: {
       const k = String((row as any)?._tag === "UserMessage" ? `user-message:${(row as any).userMessageID}` : "")
       return k === `user-message:${id}`
     })
-    if (idx < 0) return
+    if (idx < 0) {
+      // a turn whose body is not loaded: page toward it; the jump lands
+      // when its row arrives (see fetchOlder)
+      if (unloadedIds().includes(id) && props.loadOlder) {
+        pendingSeek = { id, behavior, force }
+        runHistory({ type: "seek", needed: true })
+      }
+      return
+    }
     if (!scrollElement) return
     let how = behavior
     if (how === "smooth" && !force) {
@@ -573,7 +590,7 @@ export function VirtualTimeline(props: {
 
   // imperative controls for the parent (focus mode, hotkeys, rail)
   onMount(() => {
-    props.onReady?.({ scrollToMessage: (id) => scrollToMessage(id) })
+    props.onReady?.({ scrollToMessage: (id) => scrollToMessage(id), loadAll: loadAllHistory })
     // the virtualizer learns the scroll offset ONLY from scroll events
     // that reach its listener (scrollOffset starts null and falls back
     // to 0 until the first one arrives; a synthetic dispatch DOES
@@ -843,6 +860,144 @@ export function VirtualTimeline(props: {
     })
   })
 
+  // ---- older history (paged shares) --------------------------------------
+  // The reader never sees a page: older rows stream in above the viewport
+  // while the row under their eyes stays put. Triggers: a view too short
+  // to scroll (fill), scroll near the top, a jump toward an unloaded turn.
+  let history = createHistoryState()
+  const [historyLoading, setHistoryLoading] = createSignal(false)
+  let pendingSeek: { id: string; behavior?: ScrollBehavior; force?: boolean } | undefined
+  let cooldownTimer: ReturnType<typeof setTimeout> | undefined
+  const unloadedIds = () => (props.unloaded ? props.unloaded() : [])
+  const runHistory = (event: HistoryEvent) => {
+    const t = transition(history, event)
+    history = t.state
+    setHistoryLoading(history.status === "loading")
+    for (const fx of t.effects) {
+      if (fx.type === "cooldown.start") {
+        if (cooldownTimer) clearTimeout(cooldownTimer)
+        cooldownTimer = setTimeout(() => runHistory({ type: "cooldown.settled" }), HISTORY_COOLDOWN_MS)
+        continue
+      }
+      void fetchOlder(fx.reason)
+    }
+  }
+  const probeHistory = () => {
+    const el = scrollElement
+    if (!el) return
+    runHistory({ type: "probe", unloaded: unloadedIds().length, overflow: el.scrollHeight > el.clientHeight + HISTORY_TOP_PX })
+  }
+  const fetchOlder = async (reason: "fill" | "top" | "seek") => {
+    if (!props.loadOlder) return
+    // the row at the viewport top and its offset: after the prepend the
+    // same row returns to the same place, so nothing visibly moves
+    const before = visualTopAnchor()
+    const oldestBefore = rowKeys()[0]
+    const wasAtTop = reason === "top" && (scrollElement?.scrollTop ?? 1) <= HISTORY_TOP_PX
+    const seek = pendingSeek
+    try {
+      await props.loadOlder(seek?.id)
+      // let the new rows mount and measure, then restore the anchor
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      const progressed = rowKeys()[0] !== oldestBefore
+      if (seek) {
+        // a seek lands on the turn the reader asked for; the rows it
+        // jumped over fill in behind it. Rows are still mounting and
+        // measuring for a moment, so the landing is re-asserted until it
+        // holds (bounded) instead of trusting the first offset.
+        pendingSeek = undefined
+        runHistory({ type: "page.loaded", progressed, more: unloadedIds().length > 0 })
+        // the projection rebuilds on the next flush: resolve the prompt's
+        // row once it exists (bounded), then glue it to the viewport top
+        // while the jumped rows mount and measure; direct input hands the
+        // view back
+        const t0 = performance.now()
+        let cancelled = false
+        let attached = false
+        const onInput = () => { cancelled = true }
+        const detach = () => {
+          window.removeEventListener("wheel", onInput)
+          window.removeEventListener("pointerdown", onInput)
+          window.removeEventListener("keydown", onInput)
+        }
+        const glue = () => {
+          if (cancelled) return detach()
+          const idx = projection.rows().findIndex((row) => (row as any)?._tag === "UserMessage" && (row as any).userMessageID === seek.id)
+          const key = idx >= 0 ? rowKeys()[idx] : undefined
+          const el = key ? rowEls.get(key)?.el : undefined
+          if (el?.isConnected && scrollElement) {
+            if (!attached) {
+              attached = true
+              // one bootstrap scroll puts the row in the render window
+              // (the virtualizer may not have mounted it yet)
+              virtualizer.scrollToIndex(idx, { align: "start", behavior: "auto" })
+            }
+            const top = el.getBoundingClientRect().top - scrollElement.getBoundingClientRect().top
+            if (Math.abs(top) > 1) scrollElement.scrollTop += top
+          } else if (idx >= 0 && scrollElement) {
+            virtualizer.scrollToIndex(idx, { align: "start", behavior: "auto" })
+          }
+          if (performance.now() - t0 < 2500) requestAnimationFrame(glue)
+          else detach()
+        }
+        window.addEventListener("wheel", onInput, { passive: true })
+        window.addEventListener("pointerdown", onInput, { passive: true })
+        window.addEventListener("keydown", onInput, { passive: true })
+        requestAnimationFrame(glue)
+        return
+      }
+      // a reader who scrolled to the top asked for what is above it: show
+      // it from its start. Every other trigger keeps the row under the
+      // reader's eyes where it was.
+      if (wasAtTop) {
+        if (scrollElement) scrollElement.scrollTop = 0
+      } else {
+        pinRow(before.key, before.delta)
+      }
+      armSweep()
+      runHistory({ type: "page.loaded", progressed, more: unloadedIds().length > 0 })
+      if (history.status === "idle" && unloadedIds().length > 0) probeHistory()
+    } catch {
+      runHistory({ type: "page.failed" })
+    }
+  }
+  createEffect(() => {
+    // a fresh cursor or a new session restarts the machine
+    unloadedIds().length
+    rowKeys()[0]
+    history = createHistoryState()
+    queueMicrotask(() => {
+      history = { status: "idle", filled: 0 }
+      probeHistory()
+    })
+  })
+  createEffect(on(scrollTick, () => {
+    const el = scrollElement
+    if (!el || unloadedIds().length === 0) return
+    if (el.scrollTop <= HISTORY_TOP_PX && el.scrollHeight > el.clientHeight + HISTORY_TOP_PX) runHistory({ type: "scroll.top" })
+  }))
+  onCleanup(() => {
+    if (cooldownTimer) clearTimeout(cooldownTimer)
+  })
+  /** Bring in the whole remaining history, one page at a time, keeping
+   * the reader's row pinned through each prepend (search, copy, export).
+   * Ends when a page adds nothing. */
+  const loadAllHistory = async (): Promise<void> => {
+    for (let i = 0; i < 5000 && props.loadOlder; i++) {
+      const before = visualTopAnchor()
+      const oldestBefore = rowKeys()[0]
+      let ok = false
+      try {
+        ok = await props.loadOlder()
+      } catch {
+        return
+      }
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      pinRow(before.key, before.delta)
+      if (!ok || rowKeys()[0] === oldestBefore) return
+    }
+  }
+
   onCleanup(() => {
     if (saveTimer) clearTimeout(saveTimer)
     if (sweepTimer) clearTimeout(sweepTimer)
@@ -961,6 +1116,16 @@ export function VirtualTimeline(props: {
   const visualTopAnchor = (): { key?: string; delta: number } => {
     const { key, delta } = visualTopRow()
     return { key, delta }
+  }
+  /** Put a row back at a viewport offset after rows were added above it:
+   * the row the reader was on stays under their eyes. */
+  const pinRow = (key: string | undefined, delta: number) => {
+    const el = scrollElement
+    if (!el || !key) return
+    const entry = rowEls.get(key)
+    if (!entry?.el?.isConnected) return
+    const d = entry.el.getBoundingClientRect().top - (el.getBoundingClientRect().top + delta)
+    if (Math.abs(d) > 1) el.scrollTop += d
   }
 
   createEffect(() => {
@@ -1221,6 +1386,13 @@ export function VirtualTimeline(props: {
           overflow exactly as before, the explicit height is the flex
           base size. */}
       <Show when={props.header}>{props.header}</Show>
+      <Show when={props.unloaded && unloadedIds().length > 0}>
+        <div data-osh-older class="osh-older" aria-live="polite">
+          <Show when={historyLoading()} fallback={`${unloadedIds().length} earlier messages · scroll up to load`}>
+            loading earlier messages…
+          </Show>
+        </div>
+      </Show>
       <div
         ref={(el) => (host = el)}
         data-transcript-content

@@ -110,7 +110,7 @@ function SpacerRow(props: { h: string }) {
 // ------------------------------------------------------- header/footer ----
 
 function TimelineHeader(props: Parameters<NonNullable<SkinWrappers["Header"]>>[0]) {
-  const secs = useSessionSections(props.data, props.sessionID)
+  const secs = useSessionSections(() => props.data, props.sessionID)
   createEffect(() => setSharedSections(secs()))
   const view = useView()
   const info = view.info

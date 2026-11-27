@@ -273,7 +273,7 @@ function SessionView(props: {
               // the skins search (prompt, response, reasoning, tools).
               // sessionID captured at mount - the view subtree re-creates
               // on session (hash) navigation
-              const searchSections = useSessionSections(props.data, sessionID())
+              const searchSections = useSessionSections(() => props.data, sessionID())
   const isSub = () => target().isSub
   const info = createMemo(() => props.data.session[match().index])
 
@@ -567,6 +567,14 @@ function SessionView(props: {
               // the turn mounted-at-position, like the reload restore - a
               // smooth glide from wherever the view mounted reads as the
               // position being lost and re-found
+              // copy/export/search read whole messages: a paged share loads
+              // the rest of its history first, through the timeline so the
+              // reader's row stays pinned through every prepend
+              let classicTimeline: { loadAll?: () => Promise<void> } | undefined
+              const withHistory = async (run: () => unknown) => {
+                await (classicTimeline?.loadAll?.() ?? props.source.loadAll?.(sessionID()))
+                run()
+              }
               const jumpTo = (id: string, instant = false) => {
                 if (!id) return
                 if (narrow()) {
@@ -661,11 +669,14 @@ function SessionView(props: {
                       <SearchControl
                         sections={searchSections}
                         onJump={(sectionId) => jumpTo(sectionId)}
-                      />
+                        onOpen={() => classicTimeline?.loadAll?.() ?? props.source.loadAll?.(sessionID())}
+                         unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
+                         sessionKey={() => sessionID()}
+                       />
                       <TranscriptMenuCore
                         shareID={props.source.shareID}
-                        onCopyMarkdown={() => copySessionMarkdown(props.data, sessionID())}
-                        onExport={() => downloadSessionExport(props.data as never, sessionID(), info()?.title)}
+                        onCopyMarkdown={() => void withHistory(() => copySessionMarkdown(props.data, sessionID()))}
+                        onExport={() => void withHistory(() => downloadSessionExport(props.data as never, sessionID(), info()?.title))}
                         onSnapshot={() => downloadSnapshot(props.source.shareID, props.source.branding())}
                       />
                       <a href={OPENSHARE_REPO_URL} target="_blank" rel="noreferrer" class="text-icon-weaker-base hover:text-icon-strong-base cursor-pointer" title="Open(code)Share">
@@ -800,11 +811,14 @@ function SessionView(props: {
                                   disabled at overlay open, the last turn
                                   unreachable). The overlay owns the selection
                                   while up. */}
-                              <VirtualTimeline
-                                doc={timelineDoc() as any}
-                                sessionKey={props.source.shareID + ":" + sessionID()}
-                                scrollTarget={jumpTarget()}
+                               <VirtualTimeline
+                                 doc={timelineDoc() as any}
+                                 sessionKey={props.source.shareID + ":" + sessionID()}
+                                 scrollTarget={jumpTarget()}
+                                 onReady={(controls) => { classicTimeline = controls }}
                                   followLive={props.settings.followLive && !focused()}
+                                  unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
+                                  loadOlder={(toward) => props.source.loadOlder?.(sessionID(), toward) ?? Promise.resolve(false)}
                                   // subagent pages start at the TOP: the
                                   // default end-anchor pins a fresh (no
                                   // snapshot) mount to the bottom as rows
@@ -875,9 +889,11 @@ function SessionView(props: {
                                    </button>
                                  </div>
                                </div>
-                               <VirtualTimeline
-                                 doc={pagedDocument() as any}
-                                 sessionKey={props.source.shareID + ":" + sessionID() + ":focus:" + (activeMessage()?.id ?? "")}
+                                <VirtualTimeline
+                                  doc={pagedDocument() as any}
+                                  sessionKey={props.source.shareID + ":" + sessionID() + ":focus:" + (activeMessage()?.id ?? "")}
+                                  unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
+                                  loadOlder={(toward) => props.source.loadOlder?.(sessionID(), toward) ?? Promise.resolve(false)}
                                  reasoningMode={reasoningMode() as any}
                                  shellToolDefaultOpen={false}
                                  editToolDefaultOpen={false}

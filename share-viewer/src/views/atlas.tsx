@@ -159,7 +159,7 @@ function Masthead(props: HeaderProps) {
   const view = useView()
   const info = view.info
   const b = () => props.source.branding()
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   const counts = () => countsOf(sections())
   const noteLines = () =>
     sections().reduce((n, s) => n + countLines(s.response) + s.tools.length, 0)
@@ -276,7 +276,7 @@ function SheetFooter(props: FooterProps) {
   const b = () => props.source.branding()
   const view = useView()
   const info = view.info
-  const sections = useSessionSections(props.data, props.sessionID)
+  const sections = useSessionSections(() => props.data, props.sessionID)
   return (
     <footer class="relative z-10 shrink-0 border-t border-border-weak-base bg-background-base">
       <div class="mx-auto w-full max-w-[90rem] px-5">
