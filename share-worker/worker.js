@@ -189,6 +189,7 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
+import { PAGE_ITEMS, PAGE_BYTES, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageKeys, indexOfMessage } from "../tools/share-index.mjs"
 
 // OG card render cache: PNG bytes per share at its rev (bounded LRU-ish;
 // the ?v=<rev> URL makes crawler caches self-busting anyway)
@@ -1179,10 +1180,16 @@ export class ControlDO {
 // never persist and failed into reconnect loops. Shares written by the
 // old layout migrate lazily on first touch. Each item is additionally
 // fitted to ~1.5 MB (largest text fields clipped with a visible marker)
-// so no single item can wedge the shard write. The full-share render for
-// /data and the WS first frame is cached per rev in isolate memory —
-// built once per revision while viewers keep loading it, dropped on any
-// apply, no cost on the plugin sync path.
+// so no single item can wedge the shard write.
+//
+// Readers never hold a whole share: a per-session message index
+// ("idx:<sessionID>", see tools/share-index.mjs) orders the message ids,
+// and `/data` and the WS first frame answer paged (`paged=1`) — the
+// skeleton rows, the index, and the newest body page — so isolate memory
+// is bounded by one page whatever the session size. Unpaged callers get
+// the whole share in one response up to MAX_CACHE_JSON and a 413 beyond
+// it: a whole-share render of a large session exceeded the isolate's
+// memory limit (23 MB of items peaked at 170 MB).
 // ---------------------------------------------------------------------------
 const MAX_ITEM_JSON = 1_500_000
 const MAX_CACHE_JSON = 25_000_000
@@ -1224,7 +1231,6 @@ export class ShareDO {
   constructor(state, env) {
     this.state = state
     this.env = env
-    this._cache = null // { rev, status, frameStr, dataStr } — per-isolate, per-rev
   }
 
   async listPrefix(prefix) {
@@ -1252,7 +1258,6 @@ export class ShareDO {
       for (const [k, v] of Object.entries(legacy)) map.set("i:" + k, v)
       await putBatched(this.state.storage, map)
       await this.state.storage.delete("items")
-      this._cache = null
     }
     // unwrap the {r, i} / {d, i} storage envelope: full renders see live
     // items only — delete markers are invisible here and re-emitted as
@@ -1265,6 +1270,72 @@ export class ShareDO {
       else out.push(v)
     }
     return out
+  }
+
+  /** Build one session's message index from storage without holding the
+   * bodies: each 128-key page is reduced to summary tuples and released
+   * before the next is read, so peak memory is one page whatever the
+   * session size. The result is persisted under its index key. */
+  async buildIndexChunked(sid) {
+    const indexes = {}
+    let cursor
+    do {
+      const page = await this.state.storage.list({ prefix: "i:message/", cursor })
+      indexFromRows(indexes, [...page.values()])
+      const complete = page.listComplete ?? page.list_complete
+      cursor = complete ? undefined : page.cursor
+    } while (cursor)
+    indexFinish(indexes)
+    for (const [s, list] of Object.entries(indexes)) await this.state.storage.put(indexKey(s), list)
+    return indexes[sid] ?? []
+  }
+
+  /** The message index for a session, built on first touch. */
+  async indexFor(sid) {
+    const list = await this.state.storage.get(indexKey(sid))
+    if (list) return list
+    return this.buildIndexChunked(sid)
+  }
+
+  /** One page of message bodies for a session, newest first. `cursor` is
+   * the index position the previous page started at; null starts at the
+   * tail. Bodies are fetched per page in bounded key batches. */
+  async messagePage(meta, sid, cursor) {
+    const list = await this.indexFor(sid)
+    const page = pageBefore(list, cursor)
+    if (!page) return { items: [], cursor: null, total: list.length }
+    const items = []
+    const keys = pageKeys(page.tuples)
+    for (let i = 0; i < keys.length; i += 128) {
+      const batch = keys.slice(i, i + 128)
+      const rows = await this.state.storage.get(batch)
+      for (const k of batch) {
+        const v = rows.get(k)
+        if (!v || v.d === 1) continue
+        items.push(v.i ?? v)
+      }
+    }
+    return { items: redactItems(items, meta.private), cursor: page.cursor, total: list.length }
+  }
+
+  /** Every non-message item (session, model, prefs, diff): a handful of
+   * rows that every reader needs whole, read by their own prefixes so no
+   * message body is touched. */
+  async skeletonItems(meta) {
+    const out = []
+    for (const prefix of ["i:session/", "i:model/", "i:session_diff/", "i:prefs"]) {
+      let cursor
+      do {
+        const page = await this.state.storage.list({ prefix, cursor })
+        for (const v of page.values()) {
+          if (v && typeof v === "object" && v.d === 1) continue
+          out.push(v && typeof v === "object" && v.i !== undefined && v.r !== undefined ? v.i : v)
+        }
+        const complete = page.listComplete ?? page.list_complete
+        cursor = complete ? undefined : page.cursor
+      } while (cursor)
+    }
+    return redactItems(out, meta.private)
   }
 
   /** Items changed since a rev (poll delta): every `i:` row with a newer
@@ -1289,35 +1360,6 @@ export class ShareDO {
       cursor = complete ? undefined : page.cursor
     } while (cursor)
     return out
-  }
-
-  // Per-rev render cache for viewer loads. Both payload shapes build once
-  // per revision; oversized shares (>25 MB) skip caching and re-render.
-  async renderCache(meta) {
-    const rev = meta.rev ?? 0
-    if (this._cache && this._cache.rev === rev && this._cache.status === meta.status) return this._cache
-    // serialize the items ONCE and build both envelopes by concatenation -
-    // two full serializations held two copies of the same body in isolate
-    // memory (up to 2×25MB per ShareDO) and doubled the rebuild CPU
-    const items = redactItems(await this.loadItems(), meta.private)
-    const body = JSON.stringify(items)
-    const titleJson = meta.title ? `"title":${JSON.stringify(meta.title)},` : ""
-    const frameStr = `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(meta.status)},"rev":${rev},"items":${body}}`
-    const dataStr = `{"v":2,${titleJson}"data":${body},"status":${JSON.stringify(meta.status)},"rev":${rev}}`
-    // authenticated variant: the private block (per-session machine facts)
-    // rides the envelope tail; built by SPLICING before the final brace so
-    // the shared body serialization is paid once
-    const privJson = meta.private && Object.keys(meta.private).length ? JSON.stringify(meta.private).slice(1, -1) : ""
-    const privData = privJson ? dataStr.slice(0, -1) + `,"private":{${privJson}}}` : dataStr
-    // snapshot island: the boot payload a frozen HTML file feeds the viewer
-    // with (`window.__MIRROBOT_SNAPSHOT__`). `<` is escaped so no string in
-    // the share data can terminate the host <script> element early.
-    const islandStr = JSON.stringify(items).replace(/</g, "\\u003c")
-    if (frameStr.length <= MAX_CACHE_JSON) {
-      this._cache = { rev, status: meta.status, frameStr, dataStr, privData, islandBody: islandStr, privJson }
-      return this._cache
-    }
-    return { rev, status: meta.status, frameStr, dataStr, privData, islandBody: islandStr, privJson }
   }
 
   async fetch(req) {
@@ -1369,14 +1411,33 @@ export class ShareDO {
         } else if (wantsDelta && Number.isFinite(since) && since >= 0 && since < rev) {
           const delta = redactItems(await this.itemsSince(since), meta.private)
           pair[1].send(JSON.stringify({ op: "frame", rev, status: meta2.status, items: delta, kind: "delta" }))
+        } else if (url.searchParams.get("paged") === "1") {
+          // paged first frame: the skeleton, the message index and the
+          // newest body page; the viewer fetches older pages over HTTP.
+          // A gated share reaching here is authenticated, so the private
+          // block rides along.
+          const sid = meta2.sessionID ?? ""
+          const body = await this.messagePage(meta2, sid, null)
+          pair[1].send(JSON.stringify({
+            op: "frame", rev, status: meta2.status, kind: "paged",
+            items: body.items,
+            index: { skeleton: await this.skeletonItems(meta2), messages: { [sid]: (await this.indexFor(sid)) ?? [] } },
+            cursor: body.cursor, total: body.total,
+            ...(meta2.title ? { title: meta2.title } : {}),
+            ...(meta.auth ? { private: meta2.private ?? {} } : {}),
+          }))
         } else {
-          // the upgrade 401s unauthenticated viewers on gated shares, so a
-          // gate here means share auth is satisfied: first frame carries
-          // the private block
-          if (meta.auth) {
-            pair[1].send((await this.renderCache(meta)).frameStr.slice(0, -1) + `,"private":${JSON.stringify(meta.private ?? {})}}`)
+          // unpaged first frame: the whole share, as before. Past the
+          // single-response ceiling it cannot be built in memory; the
+          // frame says so and the viewer reloads paged.
+          const whole = (await this.indexFor(meta2.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
+          if (whole > MAX_CACHE_JSON) {
+            pair[1].send(JSON.stringify({ op: "frame", rev, status: meta2.status, items: [], paged: true, error: "share exceeds the single-response limit" }))
           } else {
-            pair[1].send((await this.renderCache(meta)).frameStr)
+            const items = redactItems(await this.loadItems(), meta.private)
+            const itemsJson = JSON.stringify(items)
+            const prefix = `{"op":"frame",${meta2.title ? `"title":${JSON.stringify(meta2.title)},` : ""}"status":${JSON.stringify(meta2.status)},"rev":${rev}`
+            pair[1].send(meta.auth ? `${prefix},"private":${JSON.stringify(meta2.private ?? {})},"items":${itemsJson}}` : `${prefix},"items":${itemsJson}}`)
           }
         }
       } catch {}
@@ -1547,7 +1608,6 @@ export class ShareDO {
         if (meta.summaries && meta.summaries[meta.sessionID]) {
           meta.summaries[meta.sessionID].title = meta.title ?? meta.summaries[meta.sessionID].title
         }
-        this._cache = null
         console.log("[set-opts] title", meta.title ? "set" : "cleared")
       }
       // write-pause (freeze-parity, self-served): data writes reject while
@@ -1662,10 +1722,44 @@ export class ShareDO {
           return json(200, { v: 2, data: redactItems(await this.itemsSince(since), meta.private), status: meta.status, rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
         }
       }
-      // a gated share 401s unauthenticated readers above, so reaching here
-      // on a gated share means share auth IS satisfied: serve the private
-      // block (machine-local facts) to exactly these readers
-      return new Response((await this.renderCache(meta))[meta.auth ? "privData" : "dataStr"], { status: 200, headers: { "content-type": "application/json" } })
+      // Paged read (`paged=1`): the skeleton plus the message index come
+      // whole (a few KB); message bodies arrive one page at a time, newest
+      // first, so the isolate never holds a whole share. `cursor` continues
+      // an earlier page; a gated share reaching here is authenticated, so
+      // its private block rides the first page.
+      const paged = url.searchParams.get("paged") === "1"
+      if (paged) {
+        const cursorRaw = url.searchParams.get("cursor")
+        const cursor = cursorRaw === null ? null : Number(cursorRaw)
+        const sid = meta.sessionID ?? ""
+        const body = await this.messagePage(meta, sid, Number.isFinite(cursor) ? cursor : null)
+        const payload = {
+          v: 2,
+          data: body.items,
+          status: meta.status,
+          rev: meta.rev ?? 0,
+          cursor: body.cursor,
+          total: body.total,
+          ...(meta.title ? { title: meta.title } : {}),
+        }
+        if (cursorRaw === null) {
+          payload.index = { skeleton: await this.skeletonItems(meta), messages: { [sid]: (await this.indexFor(sid)) ?? [] } }
+          if (meta.auth) payload.private = meta.private ?? {}
+        }
+        return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } })
+      }
+      // Unpaged callers get the whole share in one response, as before. A
+      // share past the single-response ceiling cannot be rendered that way
+      // within the isolate's memory: refuse with the reason instead of
+      // dying on the render.
+      const whole = (await this.indexFor(meta.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
+      if (whole > MAX_CACHE_JSON) {
+        return json(413, { error: "share exceeds the single-response limit", bytes: whole, paged: true })
+      }
+      const items = redactItems(await this.loadItems(), meta.private)
+      const dataStr = `{"v":2,${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"data":${JSON.stringify(items)},"status":${JSON.stringify(meta.status)},"rev":${meta.rev ?? 0}`
+      const privJson = meta.auth && meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
+      return new Response(dataStr + privJson + "}", { status: 200, headers: { "content-type": "application/json" } })
     }
 
     if (path === "/snapshot") {
@@ -1674,8 +1768,11 @@ export class ShareDO {
       if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) {
         return json(401, { authRequired: true })
       }
-      const cache = await this.renderCache(meta)
-      const items = await this.loadItems()
+      const whole = (await this.indexFor(meta.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
+      if (whole > MAX_CACHE_JSON) {
+        return json(413, { ok: false, error: "share exceeds the single-response limit", bytes: whole })
+      }
+      const items = redactItems(await this.loadItems(), meta.private)
       // root session = the session item without a parent (children of
       // subagent calls carry parentID); fallback to the first session
       let sessionID = ""
@@ -1686,10 +1783,12 @@ export class ShareDO {
         const s = items.find((i) => i.type === "session")
         sessionID = s?.data?.id ?? ""
       }
-      // island assembled by concatenation; the body serialization is paid
-      // once inside renderCache. Gated shares reaching here are already
-      // authenticated, so the private block always rides the island.
-      const island = `{"items":${cache.islandBody},"status":${JSON.stringify(meta.status)},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${cache.privJson ? `,"private":{${cache.privJson}}` : ""},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
+      // `<` is escaped so no string in the share data can terminate the
+      // host <script> element early. Gated shares reaching here are
+      // already authenticated, so the private block always rides the island.
+      const islandBody = JSON.stringify(items).replace(/</g, "\\u003c")
+      const privJson = meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
+      const island = `{"items":${islandBody},"status":${JSON.stringify(meta.status)},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${privJson},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
       return json(200, { ok: true, island, status: meta.status, rev: meta.rev ?? 0, sessionID })
     }
 
@@ -1699,34 +1798,37 @@ export class ShareDO {
       // contains — those answer gated:true and the card stays generic)
       const meta = await this.state.storage.get("meta")
       if (!meta) return json(404, { ok: false })
-      const items = redactItems(await this.loadItems(), meta.private)
-      let rootId = ""
-      for (const it of items) if (it.type === "session" && it.data && !it.data.parentID) { rootId = it.data.id ?? ""; break }
+      const gated = !!meta.auth
+      if (gated) {
+        return json(200, { ok: true, gated: true, title: "", status: meta.status, rev: meta.rev ?? 0, stats: {} })
+      }
+      // counts come from the message index and the skeleton rows: no
+      // message body is loaded for a stat line
+      const root = meta.sessionID ?? ""
+      const skeleton = await this.skeletonItems(meta)
       let title = ""
+      let model = ""
+      for (const it of skeleton) {
+        if (it.type === "session" && it.data && (it.data.id === root || !it.data.parentID)) title = title || it.data.title || ""
+        if (it.type === "model" && it.sessionID === root && !model) model = it.data?.name ?? ""
+      }
+      const list = (await this.indexFor(root)) ?? []
       let turns = 0
       let tools = 0
       let first = 0
       let last = 0
-      let model = ""
-      for (const it of items) {
-        if (it.type === "session" && it.data && it.data.id === rootId) title = it.data.title ?? title
-        if (it.type === "model" && it.sessionID === rootId && !model) model = it.data?.name ?? ""
-        if (it.type !== "message" || (rootId && it.sessionID !== rootId)) continue
-        const d = it.data ?? {}
-        const c = d.time?.created ?? 0
+      for (const t of list) {
+        const c = t[1] || 0
         if (c) {
           if (!first || c < first) first = c
           if (c > last) last = c
         }
-        if (d.type === "user") turns++
-        if (d.type === "assistant" && Array.isArray(d.content)) {
-          for (const part of d.content) if (part?.type === "tool") tools++
-        }
+        if (t[3] === "user") turns++
+        tools += t[4] || 0
       }
       // sticky custom title wins over the live session title
       if (meta.title) title = meta.title
-      const gated = !!meta.auth
-      return json(200, { ok: true, gated, title: gated ? "" : title || "shared session", status: meta.status, rev: meta.rev ?? 0, stats: gated ? {} : { turns, tools, durationMs: first && last ? last - first : 0, model } })
+      return json(200, { ok: true, gated, title: title || "shared session", status: meta.status, rev: meta.rev ?? 0, stats: { turns, tools, durationMs: first && last ? last - first : 0, model } })
     }
 
 
@@ -2037,12 +2139,30 @@ export class ShareDO {
     }
     if (puts.size) await putBatched(this.state.storage, puts)
     if (hardDels.length) await deleteBatched(this.state.storage, hardDels)
+    // message index (ordered id list per session, the paging authority):
+    // fold this frame's message ops in. A session indexed for the first
+    // time is built from storage in bounded pages before the fold.
+    const touched = new Set()
+    for (const op of ops.values()) {
+      if (op.it?.type !== "message") continue
+      const sid = op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? ""
+      if (sid) touched.add(sid)
+    }
+    for (const sid of touched) {
+      const k = indexKey(sid)
+      const list = (await this.state.storage.get(k)) ?? (await this.buildIndexChunked(sid))
+      for (const op of ops.values()) {
+        if (op.it?.type !== "message") continue
+        if ((op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? "") !== sid) continue
+        indexApply(list, op.it, op.del, JSON.stringify(op.it).length)
+      }
+      await this.state.storage.put(k, list)
+    }
     meta.rev = rev
     meta.lastActive = Date.now()
     meta.pluginSeen = Date.now()
     if (body.status && STATUSES.has(body.status)) meta.status = body.status
     if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
-    this._cache = null // rev advanced: render cache is stale
     await this.state.storage.put("meta", meta)
     const batch = [...ops.values()].map((op) => op.it)
     await this.broadcast({ op: "frame", status: meta.status, rev, items: redactItems(batch, meta.private) })

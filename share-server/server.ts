@@ -283,6 +283,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS items (shareId TEXT NOT NULL, key TEXT NOT N
 // delete markers for the /data `since` handshake)
 try { db.exec("ALTER TABLE items ADD COLUMN rev INTEGER NOT NULL DEFAULT 0") } catch {}
 try { db.exec("ALTER TABLE items ADD COLUMN del INTEGER NOT NULL DEFAULT 0") } catch {}
+// per-session message index (worker `idx:<sessionID>` parity): the
+// ordered id list a paged read walks, with each message's size so a page
+// is sized without loading it
+db.exec(`CREATE TABLE IF NOT EXISTS msg_index (shareId TEXT NOT NULL, sessionID TEXT NOT NULL, msgId TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT '', tools INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (shareId, sessionID, msgId))`)
+try { db.exec("CREATE INDEX IF NOT EXISTS msg_index_order ON msg_index (shareId, sessionID, created)") } catch {}
 try { db.exec("ALTER TABLE shares ADD COLUMN custom TEXT NOT NULL DEFAULT '{}'") } catch {}
 db.exec(`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, label TEXT NOT NULL, createdAt INTEGER NOT NULL, frozen INTEGER NOT NULL DEFAULT 0, settings TEXT NOT NULL DEFAULT '{}', createdByCode TEXT)`)
 db.exec(`CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT UNIQUE NOT NULL, userId TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', limits TEXT NOT NULL DEFAULT '{}', createdAt INTEGER NOT NULL, lastUsedAt INTEGER NOT NULL DEFAULT 0, revokedAt INTEGER NOT NULL DEFAULT 0, expiresAt INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'full', sets TEXT NOT NULL DEFAULT '{}', createdBy TEXT NOT NULL DEFAULT 'admin')`)
@@ -649,7 +654,19 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       // undone content would resurrect for polling viewers); full reads
       // filter del rows, delta readers re-emit the tombstone verbatim
       const del = (it as { del?: boolean }).del ? 1 : 0
-      db.query("INSERT INTO items (shareId, key, item, rev, del) VALUES (?, ?, ?, ?, ?) ON CONFLICT(shareId, key) DO UPDATE SET item = excluded.item, rev = excluded.rev, del = excluded.del").run(shareId, key, JSON.stringify(it), rev, del)
+      const itemJson = JSON.stringify(it)
+      db.query("INSERT INTO items (shareId, key, item, rev, del) VALUES (?, ?, ?, ?, ?) ON CONFLICT(shareId, key) DO UPDATE SET item = excluded.item, rev = excluded.rev, del = excluded.del").run(shareId, key, itemJson, rev, del)
+      // message index row: upsert carries the size so a page is sized
+      // from the index alone; a delete removes the row (delta readers
+      // still see the tombstone through items.rev)
+      if ((it as { type?: string }).type === "message") {
+        const msid = ((it as { sessionID?: string }).sessionID ?? (it as { data?: { sessionID?: string } }).data?.sessionID ?? share.sessionID) as string
+        const t = tupleOf(it, itemJson.length)
+        if (t && msid) {
+          if (del) db.query("DELETE FROM msg_index WHERE shareId = ? AND sessionID = ? AND msgId = ?").run(shareId, msid, t[0])
+          else db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools").run(shareId, msid, t[0], t[1], t[2], t[3], t[4])
+        }
+      }
       batch.push(it)
       if (del && (it as { type?: string }).type === "message" && (it as { data?: { id?: string } }).data?.id) {
         // cascade: legacy v1 part shards die hard — the message marker
@@ -675,6 +692,60 @@ function shareData(share: ShareRow) {
   // readers (rev > since re-emits the tombstone), invisible here
   const items = db.query("SELECT item FROM items WHERE shareId = ? AND del = 0").all(share.id) as Array<{ item: string }>
   return items.map((r) => JSON.parse(r.item))
+}
+
+/** A share's message index rows for one session, oldest first. Built
+ * from the item rows on first touch for shares written before the index
+ * existed (worker buildIndexChunked parity). */
+function messageIndex(share: ShareRow, sessionID: string): number[][] {
+  const rows = db.query("SELECT msgId, created, bytes, role, tools FROM msg_index WHERE shareId = ? AND sessionID = ? ORDER BY created, msgId").all(share.id, sessionID) as Array<{ msgId: string; created: number; bytes: number; role: string; tools: number }>
+  if (rows.length) return rows.map((r) => [r.msgId, r.created, r.bytes, r.role, r.tools])
+  const have = db.query("SELECT item FROM items WHERE shareId = ? AND key LIKE 'message/%' AND del = 0").all(share.id) as Array<{ item: string }>
+  if (!have.length) return []
+  // index every message of the share in one pass, each under its own
+  // session, so the other sessions' first page does not rescan
+  const upsert = db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools")
+  const out: number[][] = []
+  db.transaction(() => {
+    for (const r of have) {
+      const it = JSON.parse(r.item)
+      const sid = it.sessionID ?? it.data?.sessionID ?? sessionID
+      const t = tupleOf(it, r.item.length)
+      if (!t || !sid) continue
+      upsert.run(share.id, sid, t[0], t[1], t[2], t[3], t[4])
+      if (sid === sessionID) out.push(t)
+    }
+  })()
+  return out.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+}
+
+/** Newest-first page of message bodies for a session (worker
+ * ShareDO.messagePage parity). `cursor` is the index position the
+ * previous page started at. */
+function messagePage(share: ShareRow, sessionID: string, cursor: number | null) {
+  const list = messageIndex(share, sessionID)
+  const page = pageBefore(list, cursor)
+  if (!page) return { items: [] as unknown[], cursor: null as number | null, total: list.length }
+  const ids = page.tuples.map((t) => t[0])
+  const items: unknown[] = []
+  const sel = db.query("SELECT key, item FROM items WHERE shareId = ? AND key = ? AND del = 0")
+  for (const id of ids) {
+    const r = sel.get(share.id, "message/" + id) as { item: string } | null
+    if (r) items.push(JSON.parse(r.item))
+  }
+  return { items: redactItems(items, privateFacts(share)), cursor: page.cursor, total: list.length }
+}
+
+/** Every non-message item, whole: session, model, diff, prefs rows. */
+function skeletonItems(share: ShareRow) {
+  const rows = db.query("SELECT item FROM items WHERE shareId = ? AND del = 0 AND (key LIKE 'session/%' OR key LIKE 'model/%' OR key LIKE 'session_diff/%' OR key = 'prefs')").all(share.id) as Array<{ item: string }>
+  return redactItems(rows.map((r) => JSON.parse(r.item)), privateFacts(share))
+}
+
+/** Total serialized message bytes: the single-response ceiling check. */
+function messageBytes(share: ShareRow): number {
+  const r = db.query("SELECT COALESCE(SUM(LENGTH(item)), 0) AS n FROM items WHERE shareId = ? AND key LIKE 'message/%' AND del = 0").get(share.id) as { n: number }
+  return r.n
 }
 
 /** Viewer session-token validation: the cookie carries one of the share's
@@ -717,6 +788,9 @@ function broadcast(shareId: string, frame: unknown) {
 // a hundred large polled shares (audit N9). Map insertion order doubles
 // as the LRU (re-set on hit).
 const DATA_CACHE_MAX_BYTES = 128 * 1024 * 1024
+/** Whole-share renders (unpaged /data, WS first frame, snapshot) stop
+ * here; larger shares are read paged. Worker parity. */
+const MAX_CACHE_JSON = 25_000_000
 const dataCache = new Map<string, { rev: number; status: string; dataJson: string; frameJson: string; privData?: string; privJson: string; bytes: number }>()
 let dataCacheBytes = 0
 function dataCacheTrim() {
@@ -758,7 +832,7 @@ function renderData(share: ShareRow): string {
   const titleJson = share.title ? `"title":${JSON.stringify(share.title)},` : ""
   const dataJson = `{"v":2,${titleJson}"data":${body},"status":${JSON.stringify(share.status)},"rev":${share.rev}}`
   const frameJson = `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(share.status)},"rev":${share.rev},"items":${body}}`
-  if (dataJson.length <= 25_000_000) dataCacheSet(share, dataJson, frameJson)
+  if (dataJson.length <= MAX_CACHE_JSON) dataCacheSet(share, dataJson, frameJson)
   else if (hit) {
     dataCache.delete(share.id)
     dataCacheBytes -= hit.bytes
@@ -948,12 +1022,13 @@ async function httpHandler(req: Request): Promise<Response> {
     if (share.auth && !(await validViewerToken(share, bearer(req) || cookieToken(req, id)))) {
       return json(401, { authRequired: true })
     }
+    const params = new URL(req.url).searchParams
     // `since` handshake (worker parity): unchanged rev answers an empty
     // set; a changed rev answers only the items touched since — a
     // polling viewer stops re-transferring the whole share every 5s.
     // Only when the caller actually PASSED since (Number(null) is 0,
     // which would collide with a fresh share's rev 0)
-    const sinceRaw = new URL(req.url).searchParams.get("since")
+    const sinceRaw = params.get("since")
     if (sinceRaw !== null) {
       const since = Number(sinceRaw)
       if (Number.isFinite(since)) {
@@ -963,6 +1038,28 @@ async function httpHandler(req: Request): Promise<Response> {
         const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
         return json(200, { v: 2, data: delta.map((r) => JSON.parse(r.item)), status: share.status, rev: share.rev, ...(share.title ? { title: share.title } : {}) })
       }
+    }
+    // paged read (worker parity): skeleton + message index whole, bodies
+    // one page at a time newest first; the private block rides the first
+    // page of a gated share (auth is satisfied to reach here)
+    if (params.get("paged") === "1") {
+      const cursorRaw = params.get("cursor")
+      const cursor = cursorRaw === null ? null : Number(cursorRaw)
+      const body = messagePage(share, share.sessionID, Number.isFinite(cursor) ? cursor : null)
+      const payload: Record<string, unknown> = {
+        v: 2, data: body.items, status: share.status, rev: share.rev, cursor: body.cursor, total: body.total,
+        ...(share.title ? { title: share.title } : {}),
+      }
+      if (cursorRaw === null) {
+        payload.index = { skeleton: skeletonItems(share), messages: { [share.sessionID]: messageIndex(share, share.sessionID) } }
+        if (share.auth) payload.private = JSON.parse(share.private || "{}")
+      }
+      return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } })
+    }
+    // unpaged: the whole share in one response. Past the single-response
+    // ceiling it is refused instead of rendered (worker parity)
+    if (messageBytes(share) > MAX_CACHE_JSON) {
+      return json(413, { error: "share exceeds the single-response limit", bytes: messageBytes(share), paged: true })
     }
     if (share.auth) {
       renderData(share)
@@ -989,6 +1086,9 @@ async function httpHandler(req: Request): Promise<Response> {
     if (!share) return json(404, { error: "gone" })
     if (share.auth && !(await validViewerToken(share, bearer(req) || cookieToken(req, id)))) {
       return json(401, { authRequired: true })
+    }
+    if (messageBytes(share) > MAX_CACHE_JSON) {
+      return json(413, { ok: false, error: "share exceeds the single-response limit", bytes: messageBytes(share) })
     }
     const items = redactItems(shareData(share), privateFacts(share))
     const body = JSON.stringify(items).replace(/</g, "\\u003c")
@@ -1590,30 +1690,31 @@ function htmlEscape(s: string): string {
 // Bun imports the wasm module natively)
 import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
+import { tupleOf, pageBefore } from "../tools/share-index.mjs"
 
 const ogPngCache = new Map<string, { rev: number; bytes: Uint8Array }>()
 
-/** Share stats for crawler tags (worker ShareDO /og parity). */
+/** Share stats for crawler tags (worker ShareDO /og parity): counted
+ * from the message index and the skeleton rows, no body loaded. */
 function ogMetaOf(share: ShareRow) {
   if (share.auth) return { ok: true as const, gated: true, status: share.status, rev: share.rev }
-  const items = redactItems(shareData(share), privateFacts(share)) as Array<{ type: string; sessionID?: string; data?: any }>
-  let rootId = ""
-  for (const it of items) if (it.type === "session" && it.data && !it.data.parentID) { rootId = it.data.id ?? ""; break }
+  const skeleton = skeletonItems(share) as Array<{ type: string; sessionID?: string; data?: any }>
+  const root = share.sessionID
   let title = ""
+  let model = ""
+  for (const it of skeleton) {
+    if (it.type === "session" && it.data && (it.data.id === root || !it.data.parentID)) title = title || it.data.title || ""
+    if (it.type === "model" && it.sessionID === root && !model) model = it.data?.name ?? ""
+  }
   let turns = 0
   let tools = 0
   let first = 0
   let last = 0
-  let model = ""
-  for (const it of items) {
-    if (it.type === "session" && it.data && it.data.id === rootId) title = it.data.title ?? title
-    if (it.type === "model" && it.sessionID === rootId && !model) model = it.data?.name ?? ""
-    if (it.type !== "message" || (rootId && it.sessionID !== rootId)) continue
-    const d = it.data ?? {}
-    const c = d.time?.created ?? 0
+  for (const t of messageIndex(share, root)) {
+    const c = t[1] || 0
     if (c) { if (!first || c < first) first = c; if (c > last) last = c }
-    if (d.type === "user") turns++
-    if (d.type === "assistant" && Array.isArray(d.content)) for (const p of d.content) if (p?.type === "tool") tools++
+    if (t[3] === "user") turns++
+    tools += t[4] || 0
   }
   // sticky custom title wins over the live session title
   if (share.title) title = share.title
@@ -1723,7 +1824,7 @@ type ControlData = {
   attachTokenKind?: string | null
   earlySyncs: Frame[]
 }
-type ViewerData = { kind: "viewer"; shareId: string; since?: string; delta?: string }
+type ViewerData = { kind: "viewer"; shareId: string; since?: string; delta?: string; paged?: string }
 type WsData = ControlData | ViewerData
 
 async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
@@ -1937,7 +2038,7 @@ const server = Bun.serve<WsData>({
     if (wm && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
       return httpHandler(req).then((res) => {
         if (res.status !== 200) return res
-        if (srv.upgrade(req, { data: { kind: "viewer", shareId: wm[1], since: url.searchParams.get("since") ?? undefined, delta: url.searchParams.get("delta") ?? undefined } satisfies ViewerData })) return
+        if (srv.upgrade(req, { data: { kind: "viewer", shareId: wm[1], since: url.searchParams.get("since") ?? undefined, delta: url.searchParams.get("delta") ?? undefined, paged: url.searchParams.get("paged") ?? undefined } satisfies ViewerData })) return
         return new Response("upgrade failed", { status: 400 })
       })
     }
@@ -1964,6 +2065,25 @@ const server = Bun.serve<WsData>({
           } else if (ws.data.delta === "1" && Number.isFinite(since) && since >= 0 && since < share.rev) {
             const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
             try { ws.send(JSON.stringify({ v: 2, op: "frame", status: share.status, rev: share.rev, items: delta.map((r) => JSON.parse(r.item)), kind: "delta" })) } catch {}
+          } else if (ws.data.paged === "1") {
+            // paged first frame (worker parity): skeleton, message index
+            // and the newest body page; older pages come over HTTP
+            try {
+              const body = messagePage(share, share.sessionID, null)
+              const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
+              ws.send(JSON.stringify({
+                v: 2, op: "frame", status: share.status, rev: share.rev, kind: "paged",
+                items: body.items,
+                index: { skeleton: skeletonItems(share), messages: { [share.sessionID]: messageIndex(share, share.sessionID) } },
+                cursor: body.cursor, total: body.total,
+                ...(share.title ? { title: share.title } : {}),
+                ...(share.auth ? { private: priv } : {}),
+              }))
+            } catch {}
+          } else if (messageBytes(share) > MAX_CACHE_JSON) {
+            // unpaged first frame for a share past the single-response
+            // ceiling: say so instead of building it (worker parity)
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: share.status, rev: share.rev, items: [], paged: true, error: "share exceeds the single-response limit" })) } catch {}
           } else {
             try {
               if (share.auth) {
