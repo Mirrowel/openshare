@@ -189,7 +189,7 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { PAGE_ITEMS, PAGE_BYTES, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageKeys, indexOfMessage } from "../tools/share-index.mjs"
+import { PAGE_ITEMS, PAGE_BYTES, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage } from "../tools/share-index.mjs"
 
 // OG card render cache: PNG bytes per share at its rev (bounded LRU-ish;
 // the ?v=<rev> URL makes crawler caches self-busting anyway)
@@ -1297,12 +1297,14 @@ export class ShareDO {
     return this.buildIndexChunked(sid)
   }
 
-  /** One page of message bodies for a session, newest first. `cursor` is
-   * the index position the previous page started at; null starts at the
-   * tail. Bodies are fetched per page in bounded key batches. */
-  async messagePage(meta, sid, cursor) {
+  /** One page of message bodies for a session. `cursor` is the index
+   * position the previous page started at (pages walk newest to oldest);
+   * with `forward` it is the position the previous page ended at and the
+   * page runs toward newer messages (the gap a seek jumped over).
+   * Bodies are fetched per page in bounded key batches. */
+  async messagePage(meta, sid, cursor, forward = false) {
     const list = await this.indexFor(sid)
-    const page = pageBefore(list, cursor)
+    const page = forward ? pageAfter(list, cursor) : pageBefore(list, cursor)
     if (!page) return { items: [], cursor: null, total: list.length }
     const items = []
     const keys = pageKeys(page.tuples)
@@ -1418,10 +1420,19 @@ export class ShareDO {
           // block rides along.
           const sid = meta2.sessionID ?? ""
           const body = await this.messagePage(meta2, sid, null)
+          const skeleton = await this.skeletonItems(meta2)
+          // every session's index rides the first frame: subagent pages
+          // page their own session without a second handshake
+          const indexes = {}
+          for (const it of skeleton) {
+            const s = it.type === "session" ? (it.data?.id ?? "") : ""
+            if (s && indexes[s] === undefined) indexes[s] = (await this.indexFor(s)) ?? []
+          }
+          if (indexes[sid] === undefined) indexes[sid] = (await this.indexFor(sid)) ?? []
           pair[1].send(JSON.stringify({
             op: "frame", rev, status: meta2.status, kind: "paged",
             items: body.items,
-            index: { skeleton: await this.skeletonItems(meta2), messages: { [sid]: (await this.indexFor(sid)) ?? [] } },
+            index: { skeleton, messages: indexes },
             cursor: body.cursor, total: body.total,
             ...(meta2.title ? { title: meta2.title } : {}),
             ...(meta.auth ? { private: meta2.private ?? {} } : {}),
@@ -1731,8 +1742,17 @@ export class ShareDO {
       if (paged) {
         const cursorRaw = url.searchParams.get("cursor")
         const cursor = cursorRaw === null ? null : Number(cursorRaw)
-        const sid = meta.sessionID ?? ""
-        const body = await this.messagePage(meta, sid, Number.isFinite(cursor) ? cursor : null)
+        // `at` seeks: the page ENDING at this index position (the target
+        // message plus what precedes it within the page budget), so a
+        // jump to a far turn is one request instead of a page per step
+        const atRaw = url.searchParams.get("at")
+        const at = atRaw === null ? null : Number(atRaw)
+        // the root session unless a subagent page asks for its own
+        const sid = url.searchParams.get("session") || meta.sessionID || ""
+        const forward = url.searchParams.get("dir") === "after"
+        const body = at !== null && Number.isFinite(at)
+          ? await this.messagePage(meta, sid, Math.max(1, Math.min(at, (await this.indexFor(sid))?.length ?? 1)))
+          : await this.messagePage(meta, sid, Number.isFinite(cursor) ? cursor : null, forward)
         const payload = {
           v: 2,
           data: body.items,
@@ -1742,7 +1762,7 @@ export class ShareDO {
           total: body.total,
           ...(meta.title ? { title: meta.title } : {}),
         }
-        if (cursorRaw === null) {
+        if (cursorRaw === null && sid === (meta.sessionID ?? "")) {
           payload.index = { skeleton: await this.skeletonItems(meta), messages: { [sid]: (await this.indexFor(sid)) ?? [] } }
           if (meta.auth) payload.private = meta.private ?? {}
         }

@@ -133,6 +133,29 @@ export function pageKeys(tuples) {
   return tuples.map((t) => messageKey(t[0]))
 }
 
+/**
+ * Resolve the page that STARTS at (or before) an index position and runs
+ * toward newer messages — the gap filler after a seek jumped past rows.
+ * Same budget as `pageBefore`; `cursor` is the position the previous page
+ * ended at (exclusive). Returns null once the index end is reached.
+ *
+ * @returns {{ tuples: Array, cursor: number | null } | null}
+ */
+export function pageAfter(list, cursor) {
+  if (!Array.isArray(list) || list.length === 0) return null
+  let start = cursor == null ? 0 : Math.max(0, Math.min(cursor, list.length))
+  if (start >= list.length) return null
+  let end = start
+  let bytes = 0
+  while (end < list.length && end - start < PAGE_ITEMS) {
+    const b = list[end][2] || 0
+    if (end > start && bytes + b > PAGE_BYTES) break
+    bytes += b
+    end++
+  }
+  return { tuples: list.slice(start, end), cursor: end < list.length ? end : null }
+}
+
 /** Position of a message id in a session index, or -1. */
 export function indexOfMessage(list, id) {
   if (!Array.isArray(list)) return -1

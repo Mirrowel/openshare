@@ -722,9 +722,9 @@ function messageIndex(share: ShareRow, sessionID: string): number[][] {
 /** Newest-first page of message bodies for a session (worker
  * ShareDO.messagePage parity). `cursor` is the index position the
  * previous page started at. */
-function messagePage(share: ShareRow, sessionID: string, cursor: number | null) {
+function messagePage(share: ShareRow, sessionID: string, cursor: number | null, forward = false) {
   const list = messageIndex(share, sessionID)
-  const page = pageBefore(list, cursor)
+  const page = forward ? pageAfter(list, cursor) : pageBefore(list, cursor)
   if (!page) return { items: [] as unknown[], cursor: null as number | null, total: list.length }
   const ids = page.tuples.map((t) => t[0])
   const items: unknown[] = []
@@ -1045,13 +1045,31 @@ async function httpHandler(req: Request): Promise<Response> {
     if (params.get("paged") === "1") {
       const cursorRaw = params.get("cursor")
       const cursor = cursorRaw === null ? null : Number(cursorRaw)
-      const body = messagePage(share, share.sessionID, Number.isFinite(cursor) ? cursor : null)
+      // `at` seeks: the page ENDING at this index position (the target
+      // message plus what precedes it within the page budget), so a jump
+      // to a far turn is one request instead of a page per step
+      const atRaw = params.get("at")
+      const at = atRaw === null ? null : Number(atRaw)
+      const forward = params.get("dir") === "after"
+      // the root session unless a subagent page asks for its own
+      const sid = params.get("session") || share.sessionID
+      const from = at !== null && Number.isFinite(at) ? Math.max(1, Math.min(at, messageIndex(share, sid).length || 1)) : Number.isFinite(cursor) ? cursor : null
+      const body = messagePage(share, sid, from, forward)
       const payload: Record<string, unknown> = {
         v: 2, data: body.items, status: share.status, rev: share.rev, cursor: body.cursor, total: body.total,
         ...(share.title ? { title: share.title } : {}),
       }
-      if (cursorRaw === null) {
-        payload.index = { skeleton: skeletonItems(share), messages: { [share.sessionID]: messageIndex(share, share.sessionID) } }
+      if (cursorRaw === null && sid === share.sessionID) {
+        const skeleton = skeletonItems(share)
+        // every session's index rides the first page: subagent pages page
+        // their own session without a second handshake
+        const messages: Record<string, number[][]> = {}
+        for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
+          const s = it.type === "session" ? (it.data?.id ?? "") : ""
+          if (s && messages[s] === undefined) messages[s] = messageIndex(share, s)
+        }
+        if (messages[share.sessionID] === undefined) messages[share.sessionID] = messageIndex(share, share.sessionID)
+        payload.index = { skeleton, messages }
         if (share.auth) payload.private = JSON.parse(share.private || "{}")
       }
       return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } })
@@ -1690,7 +1708,7 @@ function htmlEscape(s: string): string {
 // Bun imports the wasm module natively)
 import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { tupleOf, pageBefore } from "../tools/share-index.mjs"
+import { tupleOf, pageBefore, pageAfter, indexOfMessage } from "../tools/share-index.mjs"
 
 const ogPngCache = new Map<string, { rev: number; bytes: Uint8Array }>()
 
@@ -2071,10 +2089,17 @@ const server = Bun.serve<WsData>({
             try {
               const body = messagePage(share, share.sessionID, null)
               const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
+              const skeleton = skeletonItems(share)
+              const messages: Record<string, number[][]> = {}
+              for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
+                const s = it.type === "session" ? (it.data?.id ?? "") : ""
+                if (s && messages[s] === undefined) messages[s] = messageIndex(share, s)
+              }
+              if (messages[share.sessionID] === undefined) messages[share.sessionID] = messageIndex(share, share.sessionID)
               ws.send(JSON.stringify({
                 v: 2, op: "frame", status: share.status, rev: share.rev, kind: "paged",
                 items: body.items,
-                index: { skeleton: skeletonItems(share), messages: { [share.sessionID]: messageIndex(share, share.sessionID) } },
+                index: { skeleton, messages },
                 cursor: body.cursor, total: body.total,
                 ...(share.title ? { title: share.title } : {}),
                 ...(share.auth ? { private: priv } : {}),
