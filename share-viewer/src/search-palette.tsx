@@ -123,8 +123,9 @@ export function SearchControl(props: {
   // to the first section's id.
   let firstSectionId = ""
   createEffect(() => {
-    const s = props.sections()
-    const first = props.sessionKey ? props.sessionKey() : (s[0]?.id ?? "")
+    // the sections are read only when they name the session: building them
+    // walks the whole transcript, and this effect runs while closed
+    const first = props.sessionKey ? props.sessionKey() : (props.sections()[0]?.id ?? "")
     if (!first) return
     if (firstSectionId && first !== firstSectionId) clearSearch()
     firstSectionId = first

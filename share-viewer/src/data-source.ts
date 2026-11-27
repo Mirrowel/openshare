@@ -295,30 +295,31 @@ function liveSource(ctx: any): Source {
   const indexDelta = (incoming: any[]) => {
     const cur = index()
     if (!cur) return
-    let touched = false
-    const next: Record<string, MessageIndexEntry[]> = { ...cur }
+    let next: Record<string, MessageIndexEntry[]> | undefined
     for (const it of incoming) {
       if (it?.type !== "message" || !it.data?.id) continue
       const sid = it.sessionID ?? it.data.sessionID ?? ctx.sessionID()
-      const list = next[sid] ? [...next[sid]] : []
+      const list = (next ?? cur)[sid] ?? []
       const i = list.findIndex((t) => t[0] === it.data.id)
+      // membership-only: a content update keeps the server's tuple (its
+      // byte size is the one height signal before the body renders), so
+      // a streaming delta re-folds nothing here
       if (it.del) {
-        if (i >= 0) list.splice(i, 1)
-      } else {
+        if (i < 0) continue
+      } else if (i >= 0) continue
+      next ??= { ...cur }
+      const copy = [...list]
+      if (it.del) copy.splice(i, 1)
+      else {
         const d = it.data
         let tools = 0
         if (Array.isArray(d.content)) for (const p of d.content) if (p?.type === "tool") tools++
-        const t: MessageIndexEntry = [d.id, d.time?.created ?? 0, 0, d.type === "user" || d.role === "user" ? "user" : String(d.type ?? d.role ?? ""), tools]
-        if (i >= 0) list[i] = t
-        else {
-          list.push(t)
-          list.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-        }
+        copy.push([d.id, d.time?.created ?? 0, 0, d.type === "user" || d.role === "user" ? "user" : String(d.type ?? d.role ?? ""), tools])
+        copy.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
       }
-      next[sid] = list
-      touched = true
+      next[sid] = copy
     }
-    if (touched) setIndex(next)
+    if (next) setIndex(next)
   }
 
   /** Older bodies for a session: one page per call. With `toward`, the
@@ -339,10 +340,9 @@ function liveSource(ctx: any): Source {
       return res.json()
     }
     const freshCount = (items: any[]) => {
-      const before = new Set<string>()
-      for (const it of ctx.all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) before.add(it.data?.id)
+      const missing = new Set(unloadedBySid()[sid] ?? [])
       let n = 0
-      for (const it of items) if (!before.has(it.data?.id)) n++
+      for (const it of items) if (missing.has(it.data?.id)) n++
       return n
     }
     try {
@@ -614,6 +614,19 @@ function liveSource(ctx: any): Source {
   // memoized fold (see the local-source twin): one fold per change epoch
   // instead of one per call site per update
   const dataMemo = createMemo(() => fold(all(), ctx.sessionID(), shareID, status(), ctx.priv?.(), index()))
+  const unloadedBySid = createMemo(() => {
+    const out: Record<string, string[]> = {}
+    const idx = index()
+    if (!idx) return out
+    const loaded = new Set<string>()
+    for (const it of all()) if (it.type === "message" && it.data?.id) loaded.add(it.data.id)
+    for (const sid of Object.keys(idx)) {
+      const missing = idx[sid].filter((t) => !loaded.has(t[0])).map((t) => t[0])
+      if (missing.length) out[sid] = missing
+    }
+    return out
+  })
+  const unloadedMemo = (sid: string) => unloadedBySid()[sid] ?? []
   return {
     mode: "live" as const,
     shareID,
@@ -629,13 +642,9 @@ function liveSource(ctx: any): Source {
     branding: brand,
     title: ctx.shareTitle,
     index: (sid: string) => index()?.[sid],
-    unloaded: (sid: string) => {
-      const list = index()?.[sid]
-      if (!list) return []
-      const loaded = new Set<string>()
-      for (const it of all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) loaded.add(it.data?.id)
-      return list.filter((t) => !loaded.has(t[0])).map((t) => t[0])
-    },
+    // one pass per data epoch, not per call: the timeline reads this on
+    // every scroll event
+    unloaded: unloadedMemo,
     loadOlder,
     loadingOlder: (sid: string) => !!loading()[sid],
     loadAll,

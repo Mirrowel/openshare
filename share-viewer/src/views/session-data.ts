@@ -1,7 +1,7 @@
 // Shared session-data model for views. Turns the folded v2 messages into
 // prompt-anchored sections so every view starts from the same shape:
 // sections[i] = one user prompt + the assistant content that answered it.
-import { createMemo, type Accessor } from "solid-js"
+import { type Accessor } from "solid-js"
 import type { ShareData } from "../fold"
 import { visibleMessages } from "../fold"
 
@@ -54,91 +54,106 @@ export type SessionSection = {
 /** Sections of a session in timeline order. `data` may be the document or
  * an accessor for it: read inside the memo, so the sections recompute as
  * messages arrive (a paged share loads its history after mount; a value
- * argument read at the call site would freeze the first snapshot). */
+ * argument read at the call site would freeze the first snapshot).
+ *
+ * Lazy: built on first read per document, not on every document. The
+ * classic view hands these to a closed search palette; eager, that built
+ * a second full model of the session on every fold (every page, every
+ * live delta) for nothing. */
 export function useSessionSections(data: ShareData | (() => ShareData | undefined), sessionID: string): Accessor<SessionSection[]> {
-  return createMemo(() => {
-    const doc = typeof data === "function" ? data() : data
-    if (!doc) return []
-    const msgs = visibleMessages(doc, sessionID)
-    const out: SessionSection[] = []
-    let current: SessionSection | undefined
-    let prevWasUser = false
-    for (const m of msgs as any[]) {
-      if (m?.type === "user") {
-        // consecutive prompts with nothing between them merge into the
-        // current turn: one burst, one counting unit. Same rule as
-        // src/turns.ts buildTurns (the timeline's grouping) - keep the
-        // two in step
-        if (current && prevWasUser) {
-          current.prompts.push({ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" })
-          prevWasUser = true
-          continue
-        }
-        current = {
-          id: m.id,
-          index: out.length,
-          prompt: typeof m.text === "string" ? m.text.trim() : "",
-          prompts: [{ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" }],
-          model: m.metadata?.model,
-          tools: [],
-          reasoning: [],
-          response: "",
-          ordered: [],
-          mode: capitalize(m.metadata?.agent),
-          at: m.time?.created,
-        }
-        out.push(current)
+  const read = typeof data === "function" ? data : () => data
+  let epoch: ShareData | undefined
+  let value: SessionSection[] = []
+  return () => {
+    const doc = read()
+    if (doc !== epoch) {
+      epoch = doc
+      value = doc ? buildSessionSections(doc, sessionID) : []
+    }
+    return value
+  }
+}
+
+function buildSessionSections(doc: ShareData, sessionID: string): SessionSection[] {
+  const msgs = visibleMessages(doc, sessionID)
+  const out: SessionSection[] = []
+  let current: SessionSection | undefined
+  let prevWasUser = false
+  for (const m of msgs as any[]) {
+    if (m?.type === "user") {
+      // consecutive prompts with nothing between them merge into the
+      // current turn: one burst, one counting unit. Same rule as
+      // src/turns.ts buildTurns (the timeline's grouping) - keep the
+      // two in step
+      if (current && prevWasUser) {
+        current.prompts.push({ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" })
         prevWasUser = true
         continue
       }
-      prevWasUser = false
-      if (m?.type === "compaction") {
-        // a compaction boundary inside the timeline: surface it as its own
-        // mini-section so views can mark it
-        if (!current) continue
-        current.ordered.push({ kind: "text", text: `— session compacted —\n\n${m.summary ?? ""}`, part: m })
-        continue
+      current = {
+        id: m.id,
+        index: out.length,
+        prompt: typeof m.text === "string" ? m.text.trim() : "",
+        prompts: [{ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" }],
+        model: m.metadata?.model,
+        tools: [],
+        reasoning: [],
+        response: "",
+        ordered: [],
+        mode: capitalize(m.metadata?.agent),
+        at: m.time?.created,
       }
-      if (m?.type !== "assistant" || !current) continue
-      // per-message ordinals for text/reasoning: the kit's projection
-      // synthesizes part ids as `${message.id}:${type}:${ordinal}` for
-      // non-tool content (projection.ts contentEntries) - the search
-      // engine targets rows by that scheme
-      const ordinals = { text: 0, reasoning: 0 }
-      for (const c of m.content ?? []) {
-        if (c?.type === "text") {
-          const ordinal = ordinals.text++
-          current.response += (current.response ? "\n\n" : "") + (c.text ?? "")
-          current.ordered.push({ kind: "text", text: c.text ?? "", part: c })
-        } else if (c?.type === "tool") {
-          // the subagent tool's output is the child's final response -
-          // redundant in the share, never shown (even with the toggle on)
-          const isTask = (c.name ?? "") === "subagent"
-          const state = c.state ?? {}
-          const entry: ToolEntry = {
-            kind: "tool",
-            messageID: m.id,
-            tool: c.name ?? "tool",
-            title: String(state.input?.description ?? state.title ?? c.name ?? "tool"),
-            output: isTask ? undefined : toolOutputText(state),
-            input: normalizeInput(state.input),
-            part: c,
-            state,
-            status: state.status,
-          }
-          entry.defaultOpen = isTask ? false : toolDefaultOpen(entry)
-          current.tools.push(entry)
-          current.ordered.push(entry)
-        } else if (c?.type === "reasoning") {
-          const ordinal = ordinals.reasoning++
-          const entry: ReasoningEntry = { kind: "reasoning", text: c.text ?? "", part: c, messageID: m.id, ordinal }
-          current.reasoning.push(entry)
-          current.ordered.push(entry)
+      out.push(current)
+      prevWasUser = true
+      continue
+    }
+    prevWasUser = false
+    if (m?.type === "compaction") {
+      // a compaction boundary inside the timeline: surface it as its own
+      // mini-section so views can mark it
+      if (!current) continue
+      current.ordered.push({ kind: "text", text: `— session compacted —\n\n${m.summary ?? ""}`, part: m })
+      continue
+    }
+    if (m?.type !== "assistant" || !current) continue
+    // per-message ordinals for text/reasoning: the kit's projection
+    // synthesizes part ids as `${message.id}:${type}:${ordinal}` for
+    // non-tool content (projection.ts contentEntries) - the search
+    // engine targets rows by that scheme
+    const ordinals = { text: 0, reasoning: 0 }
+    for (const c of m.content ?? []) {
+      if (c?.type === "text") {
+        const ordinal = ordinals.text++
+        current.response += (current.response ? "\n\n" : "") + (c.text ?? "")
+        current.ordered.push({ kind: "text", text: c.text ?? "", part: c })
+      } else if (c?.type === "tool") {
+        // the subagent tool's output is the child's final response -
+        // redundant in the share, never shown (even with the toggle on)
+        const isTask = (c.name ?? "") === "subagent"
+        const state = c.state ?? {}
+        const entry: ToolEntry = {
+          kind: "tool",
+          messageID: m.id,
+          tool: c.name ?? "tool",
+          title: String(state.input?.description ?? state.title ?? c.name ?? "tool"),
+          output: isTask ? undefined : toolOutputText(state),
+          input: normalizeInput(state.input),
+          part: c,
+          state,
+          status: state.status,
         }
+        entry.defaultOpen = isTask ? false : toolDefaultOpen(entry)
+        current.tools.push(entry)
+        current.ordered.push(entry)
+      } else if (c?.type === "reasoning") {
+        const ordinal = ordinals.reasoning++
+        const entry: ReasoningEntry = { kind: "reasoning", text: c.text ?? "", part: c, messageID: m.id, ordinal }
+        current.reasoning.push(entry)
+        current.ordered.push(entry)
       }
     }
-    return out
-  })
+  }
+  return out
 }
 
 function normalizeInput(input: unknown): Record<string, unknown> {
@@ -306,3 +321,5 @@ export function sessionUsage(data: ShareData, sessionID: string): SessionUsage {
   }
   return u
 }
+
+

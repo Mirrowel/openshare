@@ -135,6 +135,7 @@ export function fold(
         break
       }
     }
+  }
 
   // The kit's message renderer reads `message.model.providerID` unguarded;
   // a producer that omits the model must degrade to an empty label, never
@@ -146,9 +147,10 @@ export function fold(
   }
 
   // resolve subagent labels from the plugin's authoritative stamps (see
-  // the import note at the top) - every entry inherits this at fold time
+  // the import note at the top) - every entry inherits this at fold time.
+  // Once per fold: it walks every message, so inside the item loop it
+  // made folding quadratic in the item count.
   setSubagentData(result)
-  }
   // index placeholders: a message the share indexes but has not sent yet
   // rides as an empty prompt in creation order. Renderers skip them
   // (`_oshUnloaded`); turn grouping, numbering and the scroll spy count
@@ -184,8 +186,25 @@ export function sessionStatus(shareStatus: string): SessionStatus {
 /** Messages of one session in timeline order, with opencode's undo
  * semantics applied (session.revert hides everything from the marker on;
  * the hard delete + tombstones follow on the next prompt). */
+/** One sorted copy per (fold epoch, session): callers used to re-sort
+ * the whole session on every call, several times per render. */
+const sortedCache = new WeakMap<ShareData, Map<string, V2Message[]>>()
+function sortedMessages(data: ShareData, sessionID: string): V2Message[] {
+  let bySid = sortedCache.get(data)
+  if (!bySid) sortedCache.set(data, (bySid = new Map()))
+  let list = bySid.get(sessionID)
+  if (!list) {
+    // ties keep index order (the server sorts by created then id)
+    list = [...(data.message[sessionID] ?? [])]
+    const order = new Map(list.map((m, i) => [m?.id, i]))
+    list.sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0) || (order.get(a?.id) ?? 0) - (order.get(b?.id) ?? 0))
+    bySid.set(sessionID, list)
+  }
+  return list
+}
+
 export function visibleMessages(data: ShareData, sessionID: string): V2Message[] {
-  const msgs = [...(data.message[sessionID] ?? [])].sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0))
+  const msgs = sortedMessages(data, sessionID)
   const info = data.session.find((s) => s.id === sessionID)
   const rev = info?.revert
   if (!rev?.messageID) return msgs
