@@ -789,7 +789,9 @@ function broadcast(shareId: string, frame: unknown) {
 // as the LRU (re-set on hit).
 const DATA_CACHE_MAX_BYTES = 128 * 1024 * 1024
 /** Whole-share renders (unpaged /data, WS first frame, snapshot) stop
- * here; larger shares are read paged. Worker parity. */
+ * here; larger shares are read paged. Bun has no isolate memory limit,
+ * so this is a sanity bound on one response, not the worker's measured
+ * ceiling (8 MB there). */
 const MAX_CACHE_JSON = 25_000_000
 const dataCache = new Map<string, { rev: number; status: string; dataJson: string; frameJson: string; privData?: string; privJson: string; bytes: number }>()
 let dataCacheBytes = 0

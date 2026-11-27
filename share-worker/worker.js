@@ -1192,7 +1192,12 @@ export class ControlDO {
 // memory limit (23 MB of items peaked at 170 MB).
 // ---------------------------------------------------------------------------
 const MAX_ITEM_JSON = 1_500_000
-const MAX_CACHE_JSON = 25_000_000
+/** Whole-share renders (unpaged /data, WS first frame, snapshot) stop
+ * here; larger shares answer 413 and are read paged. A whole-share
+ * render peaks near 7x the serialized size in isolate memory (a 23 MB
+ * share peaked at 170 MB against the 128 MB limit), so the safe body is
+ * well under a quarter of the limit. */
+const MAX_CACHE_JSON = 8_000_000
 
 // Clip the largest string fields (deep) until the item fits the shard cap.
 // The share is a view artifact, not a source of truth — a visible
