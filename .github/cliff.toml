@@ -1,6 +1,15 @@
+# git-cliff configuration for the release kit. `{{ repository_url }}` is
+# replaced textually by the workflow before git-cliff runs (release.yml,
+# "Prepare git-cliff config"); keep it in every link.
+#
+# The notes generator (generate-release-notes.sh) parses the rendered body:
+# one `### <group>` header per group, followed by `- ` entries. A new group
+# must be added to both this file's commit_parsers and the generator's
+# groups list, or the generator folds it into "Other Changes".
 [changelog]
 header = """"""
 body = """
+{% set breaking = commits | filter(attribute="breaking", value=true) -%}
 {% if version -%}
   {% if previous.version -%}
     ## Changes in {{ version }}
@@ -11,19 +20,17 @@ body = """
   ## Recent Changes
 {% endif -%}
 
-{% if breaking_commits %}
+{% if breaking %}
 ### Breaking Changes
-{% for commit in breaking_commits -%}
-- {{ commit.raw_message | split(pat="\n") | first | trim }} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repository_url }}/commit/{{ commit.id }})) by [[{{ commit.id }}|{{ commit.author.email }}|{{ commit.author.name }}]]
+{% for commit in breaking -%}
+- {{ commit.raw_message | split(pat="\n") | first | trim }}{% if commit.breaking_description and commit.breaking_description != commit.message %} - {{ commit.breaking_description | split(pat="\n") | first | trim }}{% endif %} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repository_url }}/commit/{{ commit.id }})) by [[{{ commit.id }}|{{ commit.author.email }}|{{ commit.author.name }}]]
 {% endfor -%}
 {% endif -%}
 
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group }}
-{% for commit in commits -%}
-- {{ commit.raw_message | split(pat="\n") | first | trim }} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repository_url }}/commit/{{ commit.id }})) by [[{{ commit.id }}|{{ commit.author.email }}|{{ commit.author.name }}]]
-{% endfor -%}
-{% endfor -%}
+{% for commit in commits %}{% if not commit.breaking %}- {{ commit.raw_message | split(pat="\n") | first | trim }} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repository_url }}/commit/{{ commit.id }})) by [[{{ commit.id }}|{{ commit.author.email }}|{{ commit.author.name }}]]
+{% endif %}{% endfor %}{% endfor %}
 """
 footer = ""
 
@@ -31,9 +38,21 @@ footer = ""
 conventional_commits = true
 filter_unconventional = false
 split_commits = false
+# Link references in commit subjects. In a TOML single-quoted (literal)
+# string a backslash is literal: '\(' is the escaped paren the regex needs.
+# Doubling it ("\\(" or "\\\\(") makes the regex demand literal backslashes
+# and the rule silently never matches.
 commit_preprocessors = [
-  { pattern = '\\((\\w+\\s)?#([0-9]+)\\)', replace = "([#${2}]({{ repository_url }}/issues/${2}))" },
+  # parenthesised reference: "(#12)", "(fix #12)"
+  { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}]({{ repository_url }}/issues/${2}))" },
+  # bare reference: "closes #34", "#7 and #8". The leading class keeps hex
+  # colors (#fff), line anchors (#L42), URLs (page#9) and references that
+  # are already inside a link ("[#12]") untouched.
+  { pattern = '(^|[^\w./#\[])#([0-9]+)\b', replace = "${1}[#${2}]({{ repository_url }}/issues/${2})" },
 ]
+# Order matters: first match wins. The [skip ci] rule drops the workflow's
+# own release write-back commits; in a double-quoted TOML string "\\[" is
+# the regex's escaped bracket.
 commit_parsers = [
   { message = "^\\[skip ci\\]", skip = true },
   { message = "^Merge pull request", skip = true },
@@ -42,7 +61,10 @@ commit_parsers = [
   { message = "^fix", group = "Fixes" },
   { message = "^perf", group = "Performance" },
   { message = "^refactor", group = "Refactoring" },
+  { message = "^revert", group = "Reverts" },
   { message = "^docs", group = "Documentation" },
+  { message = "^i18n", group = "Localization" },
+  { message = "^style", group = "Styling" },
   { message = "^test", group = "Tests" },
   { message = "^ci", group = "CI" },
   { message = "^build", group = "Build" },

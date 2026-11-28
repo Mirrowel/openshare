@@ -18,8 +18,11 @@ const DEFAULTS = [
 ]
 const repos = process.argv.slice(2).length ? process.argv.slice(2) : DEFAULTS
 
-// files that must match byte-for-byte everywhere
+// files that must match byte-for-byte everywhere. cliff.toml is here
+// because it once drifted per repo with over-escaped regexes that silently
+// disabled its [skip ci] rule and issue links.
 const IDENTICAL = [
+  ".github/cliff.toml",
   ".github/scripts/generate-release-notes.sh",
   ".github/scripts/release-stamp.mjs",
   ".github/scripts/release-kit.sh",

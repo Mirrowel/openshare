@@ -79,7 +79,10 @@ normalize_changelog() {
     "fixes|Fixes"
     "performance|Performance"
     "refactoring|Refactoring"
+    "reverts|Reverts"
     "documentation|Documentation"
+    "localization|Localization"
+    "styling|Styling"
     "tests|Tests"
     "ci|CI"
     "build|Build"
@@ -102,7 +105,10 @@ normalize_changelog() {
         "Fixes") current_group="fixes" ;;
         "Performance") current_group="performance" ;;
         "Refactoring") current_group="refactoring" ;;
+        "Reverts") current_group="reverts" ;;
         "Documentation") current_group="documentation" ;;
+        "Localization") current_group="localization" ;;
+        "Styling") current_group="styling" ;;
         "Tests") current_group="tests" ;;
         "CI") current_group="ci" ;;
         "Build") current_group="build" ;;
@@ -143,6 +149,12 @@ normalize_changelog() {
   rm -rf "$tmp"
 }
 
+# Makes a string safe as the replacement text of a `s|...|...|` sed command:
+# a backslash, the delimiter and & are otherwise metacharacters.
+sed_replacement() {
+  printf '%s' "$1" | tr -d '\n' | sed -e 's/[\\&|]/\\&/g'
+}
+
 resolve_author_placeholders() {
   if ! grep -qE '\[\[[a-f0-9]{40}\|' changes.md 2>/dev/null; then
     return
@@ -155,7 +167,7 @@ resolve_author_placeholders() {
       sha="$(printf '%s' "$entry" | jq -r '.sha')"
       username="$(printf '%s' "$entry" | jq -r '.username')"
       [ -z "$sha" ] || [ -z "$username" ] || [ "$username" = "null" ] && continue
-      sed -i "s|\[\[$sha[^]]*\]\]|@$username|g" changes.md
+      sed -i "s|\[\[$sha[^]]*\]\]|[@$username](https://github.com/$username)|g" changes.md
     done < <(printf '%s' "$author_map" | jq -c '.[]' 2>/dev/null || true)
   fi
 
@@ -165,7 +177,7 @@ resolve_author_placeholders() {
     sha="$(printf '%s' "$placeholder" | sed 's/\[\[\([^|]*\)|.*/\1/')"
     username="$(gh api "repos/$repo/commits/$sha" --jq '.author.login // empty' 2>/dev/null || true)"
     if [ -n "$username" ]; then
-      sed -i "s|\[\[$sha[^]]*\]\]|@$username|g" changes.md
+      sed -i "s|\[\[$sha[^]]*\]\]|[@$username](https://github.com/$username)|g" changes.md
     fi
   done <<< "$remaining"
 
@@ -182,46 +194,83 @@ resolve_author_placeholders() {
       username="${BASH_REMATCH[1]}"
     fi
     if [ -n "$username" ]; then
-      sed -i "s|\[\[$sha[^]]*\]\]|@$username|g" changes.md
+      sed -i "s|\[\[$sha[^]]*\]\]|[@$username](https://github.com/$username)|g" changes.md
     else
-      sed -i "s|\[\[$sha[^]]*\]\]|$name|g" changes.md
+      sed -i "s|\[\[$sha[^]]*\]\]|$(sed_replacement "$name")|g" changes.md
     fi
   done <<< "$remaining"
 }
 
-collect_pr_numbers() {
+# <commit sha><TAB><pr number> for every MERGED pull request that contains a
+# commit of the range. GitHub's own association is the source: GraphQL
+# associatedPullRequests sees merge-commit, rebase and squash merges (the
+# REST pulls-for-a-commit lookup misses some of them). A merge commit's
+# subject is the fallback for when that lookup fails.
+collect_pr_map() {
   git log "$range" --format='%H%x09%s' 2>/dev/null | while IFS=$'\t' read -r sha subject; do
-    printf '%s\n' "$subject" | grep -oE 'Merge pull request #[0-9]+|#[0-9]+' | grep -oE '[0-9]+' || true
+    { printf '%s\n' "$subject" | grep -oE 'Merge pull request #[0-9]+' | grep -oE '[0-9]+' || true; } | awk -v sha="$sha" '{print sha "\t" $0}'
     gh api graphql \
       -f owner="${repo%%/*}" \
       -f name="${repo#*/}" \
       -f oid="$sha" \
-      -f query='query($owner:String!, $name:String!, $oid:GitObjectID!) { repository(owner:$owner, name:$name) { object(oid:$oid) { ... on Commit { associatedPullRequests(first: 10) { nodes { number } } } } } }' \
-      --jq '.data.repository.object.associatedPullRequests.nodes[].number' 2>/dev/null || true
-  done | sort -n | uniq
+      -f query='query($owner:String!, $name:String!, $oid:GitObjectID!) { repository(owner:$owner, name:$name) { object(oid:$oid) { ... on Commit { associatedPullRequests(first: 10) { nodes { number state } } } } } }' \
+      --jq ".data.repository.object.associatedPullRequests.nodes[] | select(.state == \"MERGED\") | .number | \"${sha}\\t\\(.)\"" 2>/dev/null || true
+  done | sort -u
+}
+
+# Appends "in [#N](...)" to every commit entry whose commit belongs to a
+# merged pull request, unless the entry already references that number.
+link_pull_requests() {
+  local sha prs pr links entry
+  [ -z "$pr_map" ] && return 0
+  while read -r sha _; do
+    prs="$(awk -F'\t' -v sha="$sha" '$1 == sha { print $2 }' <<< "$pr_map" | paste -sd ' ' -)"
+    links=""
+    for pr in $prs; do
+      entry="$(grep -F "commit/$sha" changes.md || true)"
+      entry="${entry//"(https://github.com/$repo/commit/$sha)"/}"
+      # already referenced in the subject: "(#12)" or a linkified "[#12](...)"
+      if printf '%s' "$entry" | grep -Eq "#${pr}([^0-9]|$)"; then
+        continue
+      fi
+      links="${links:+$links, }[#$pr](https://github.com/$repo/pull/$pr)"
+    done
+    [ -z "$links" ] && continue
+    awk -v sha="$sha" -v suffix=" in $links" 'index($0, "commit/" sha) { print $0 suffix; next } { print }' changes.md > changes.md.tmp
+    mv changes.md.tmp changes.md
+  done <<< "$(cut -f1 <<< "$pr_map" | uniq)"
 }
 
 generate_community_section() {
-  pr_numbers="$(collect_pr_numbers)"
-  if [ -z "$pr_numbers" ]; then
-    return
-  fi
-
+  # Only outside contributors belong here: the repository owner's own pull
+  # requests are the project's regular work, and bots are not people.
+  local owner="${repo%%/*}" pr pr_json title author url rows=""
+  [ -z "$pr_map" ] && return 0
+  while read -r pr; do
+    [ -z "$pr" ] && continue
+    pr_json="$(gh api "repos/$repo/pulls/$pr" 2>/dev/null || true)"
+    [ -z "$pr_json" ] && continue
+    # tr drops \r too: a Windows jq emits CRLF, which would leave a carriage
+    # return on every value and defeat the owner comparison below.
+    title="$(printf '%s' "$pr_json" | jq -r '.title // empty' | tr -d '\r\n')"
+    author="$(printf '%s' "$pr_json" | jq -r '.user.login // empty' | tr -d '\r\n')"
+    url="$(printf '%s' "$pr_json" | jq -r '.html_url // empty' | tr -d '\r\n')"
+    [ -z "$title" ] || [ -z "$author" ] || [ -z "$url" ] && continue
+    [ "${author,,}" = "${owner,,}" ] && continue
+    [[ "$author" == *"[bot]" ]] && continue
+    # display title without the conventional prefix (feat(viewer):, fix!:, ...)
+    title="$(printf '%s' "$title" | sed -E 's/^(feat|fix|perf|refactor|revert|docs|i18n|style|test|ci|build|chore)(\([^)]*\))?!?:[[:space:]]*//')"
+    rows="${rows}- ${title} ([#${pr}](${url})) by [@${author}](https://github.com/${author})
+"
+  done <<< "$(cut -f2 <<< "$pr_map" | sort -n | uniq)"
+  # A thank-you with nobody under it reads as a glitch: no rows, no section.
+  [ -z "$rows" ] && return 0
   {
     echo "### Community Contributions"
     echo
     echo "Thank you to our community contributors!"
     echo
-    while read -r pr; do
-      [ -z "$pr" ] && continue
-      pr_json="$(gh api "repos/$repo/pulls/$pr" 2>/dev/null || true)"
-      [ -z "$pr_json" ] && continue
-      title="$(printf '%s' "$pr_json" | jq -r '.title // empty')"
-      author="$(printf '%s' "$pr_json" | jq -r '.user.login // empty')"
-      url="$(printf '%s' "$pr_json" | jq -r '.html_url // empty')"
-      [ -z "$title" ] || [ -z "$author" ] || [ -z "$url" ] && continue
-      echo "- $title ([#$pr]($url)) by @$author"
-    done <<< "$pr_numbers"
+    printf '%s' "$rows"
     echo
   } > community.md
 }
@@ -232,6 +281,8 @@ else
   generate_changelog
   normalize_changelog
   resolve_author_placeholders
+  pr_map="$(collect_pr_map)"
+  link_pull_requests
   generate_community_section
 fi
 
@@ -375,7 +426,7 @@ cat >> release-notes.md <<EOF
 ## 🔗 Useful Links
 EOF
 
-docs_url="${RELEASE_DOCS:-https://github.com/$repo/wiki}"
+docs_url="${RELEASE_DOCS:-https://github.com/$repo#readme}"
 echo "- 📖 [Documentation]($docs_url)" >> release-notes.md
 if [ -n "${RELEASE_WEBSITE:-}" ]; then
   echo "- 🌐 [Website]($RELEASE_WEBSITE)" >> release-notes.md
