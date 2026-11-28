@@ -35,6 +35,19 @@ jobs:
           cache: npm
           cache-dependency-path: share-plugin/package-lock.json
 
+      # the kit lives at the repository root; the job default is the package dir
+      - name: Release kit invariants
+        working-directory: ${{ github.workspace }}
+        run: node .github/scripts/kit-check.mjs --self
+
+      - name: Release kit regression tests
+        working-directory: ${{ github.workspace }}
+        run: bash .github/scripts/kit-selftest.sh
+
+      - name: Release kit notes tests
+        working-directory: ${{ github.workspace }}
+        run: bash .github/scripts/kit-notes-test.sh
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
