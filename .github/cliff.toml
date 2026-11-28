@@ -6,6 +6,10 @@
 # one `### <group>` header per group, followed by `- ` entries. A new group
 # must be added to both this file's commit_parsers and the generator's
 # groups list, or the generator folds it into "Other Changes".
+#
+# Deferred by the owner, liked but not built: render each subject as a bold
+# scope plus one emoji per group instead of the raw "type(scope): subject"
+# line (for example "**viewer** file icons and a shared code surface").
 [changelog]
 header = """"""
 body = """
