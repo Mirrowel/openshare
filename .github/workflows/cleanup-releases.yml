@@ -5,10 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       branch_name:
-        description: "Branch name whose prereleases should be cleaned up"
+        description: "Release channel to clean (a branch named dev, alpha, beta, rc or canary). Prereleases of any other branch cannot exist. A protected branch can only be cleaned from here, never by its deletion."
         required: true
         type: string
-        default: dev
       keep_latest:
         description: "Keep newest N matching GitHub prereleases/tags. 0 deletes all matches."
         required: false
@@ -43,13 +42,20 @@ jobs:
         shell: bash
         env:
           PROTECTED_BRANCHES: ${{ steps.kit.outputs.protected }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BRANCH: ${{ github.event.inputs.branch_name }}
+          INPUT_KEEP: ${{ github.event.inputs.keep_latest }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          DELETED_BRANCH: ${{ github.event.ref }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            BRANCH_NAME="${{ github.event.inputs.branch_name }}"
-            KEEP_LATEST="${{ github.event.inputs.keep_latest }}"
-            DRY_RUN="${{ github.event.inputs.dry_run }}"
+          # Every value arrives through the environment. Interpolating inputs
+          # or a ref name straight into this script would run it as shell.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            BRANCH_NAME="$INPUT_BRANCH"
+            KEEP_LATEST="$INPUT_KEEP"
+            DRY_RUN="$INPUT_DRY_RUN"
           else
-            BRANCH_NAME="${{ github.event.ref }}"
+            BRANCH_NAME="$DELETED_BRANCH"
             KEEP_LATEST="0"
             DRY_RUN="false"
           fi
@@ -64,29 +70,38 @@ jobs:
             exit 1
           fi
 
+          # Only a branch named exactly like a release channel owns
+          # prereleases (compute-version.sh refuses every other channel), so
+          # any other name has nothing to clean. The former
+          # lowercase-and-normalise step mapped a deleted `Dev` or `dev.`
+          # branch onto the live `dev` channel and wiped its releases.
+          # shellcheck source=kit-lib.sh
+          . ./.github/scripts/kit-lib.sh
+          if ! [[ "$BRANCH_NAME" =~ ^($KIT_CHANNEL_PATTERN)$ ]]; then
+            echo "Branch '$BRANCH_NAME' is not a release channel; it has no prereleases to clean."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANNEL="$BRANCH_NAME"
+
+          # Protection covers the automatic path only: deleting a protected
+          # branch keeps its prereleases. A manual run names the branch on
+          # purpose and can still clean it.
           is_protected="false"
-          IFS=',' read -ra protected <<< "$PROTECTED_BRANCHES"
-          for item in "${protected[@]}"; do
-            item="$(echo "$item" | xargs)"
-            if [ "$BRANCH_NAME" = "$item" ]; then
-              is_protected="true"
-            fi
-          done
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            IFS=',' read -ra protected <<< "$PROTECTED_BRANCHES"
+            for item in "${protected[@]}"; do
+              item="$(echo "$item" | xargs)"
+              if [ "$BRANCH_NAME" = "$item" ]; then
+                is_protected="true"
+              fi
+            done
+          fi
 
           if [ "$is_protected" = "true" ]; then
-            echo "Branch '$BRANCH_NAME' is protected and cannot be cleaned up." >&2
-            echo "Protected branches: $PROTECTED_BRANCHES" >&2
+            echo "Branch '$BRANCH_NAME' is protected: its prereleases are kept when the branch is deleted." >&2
+            echo "Protected branches: $PROTECTED_BRANCHES (a manual cleanup run can still clean this channel)" >&2
             exit 1
-          fi
-
-          CHANNEL="$(printf '%s' "$BRANCH_NAME" \
-            | tr '[:upper:]' '[:lower:]' \
-            | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')"
-          if [ -z "$CHANNEL" ]; then
-            CHANNEL="branch"
-          fi
-          if printf '%s\n' "$CHANNEL" | grep -Eq '^[0-9]+$'; then
-            CHANNEL="branch-$CHANNEL"
           fi
 
           echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
@@ -100,6 +115,7 @@ jobs:
           echo "Dry run: $DRY_RUN"
 
       - name: Find and delete matching prereleases
+        if: steps.config.outputs.skipped != 'true'
         id: cleanup
         shell: bash
         env:
@@ -173,6 +189,7 @@ jobs:
           fi
 
       - name: Generate summary
+        if: steps.config.outputs.skipped != 'true'
         shell: bash
         env:
           BRANCH_NAME: ${{ steps.config.outputs.branch_name }}

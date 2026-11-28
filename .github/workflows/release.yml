@@ -98,10 +98,11 @@ permissions:
   id-token: write
 
 concurrency:
-  # key on the BRANCH: same-branch dispatches with different channel inputs
-  # would otherwise publish in parallel and then both write back onto the
-  # same branch - a guaranteed rebase conflict after publish
-  group: release-${{ github.ref_name }}
+  # One group for the whole repository. Releases are infrequent and every
+  # run publishes and writes back, so two of them must never overlap. Keying
+  # by branch left one pair unserialized: a dispatch on master with the
+  # channel `dev` against a push to dev, both publishing the dev line.
+  group: release
   cancel-in-progress: false
 
 defaults:
@@ -181,7 +182,7 @@ jobs:
             echo "| --- | --- |"
             echo "| Computed version | \`${{ steps.version.outputs.version }}\` |"
             echo "| Channel | \`${{ steps.version.outputs.channel }}\` |"
-            echo "| Repo pre-stamped | ${{ steps.version.outputs.repo_stamped }} |"
+            echo "| Version already on tip | ${{ steps.version.outputs.repo_stamped }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   gate-approve:
@@ -442,8 +443,8 @@ jobs:
         # records its version on the branch - VERSION (base) + all manifests
         # (full) - so files, tags, and npm always agree. [skip ci] stops the
         # stamp commit from re-triggering this workflow (it touches
-        # paths-filtered files). A locally staged tip (`release-kit.sh stage`)
-        # already matches and makes this a no-op.
+        # paths-filtered files). A tip that already carries the version
+        # makes this a no-op.
         if: inputs.dry_run != true && needs.version.outputs.repo_stamped != 'true'
         working-directory: ${{ github.workspace }}
         run: |

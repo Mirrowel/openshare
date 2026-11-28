@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // Stamp a release version into the repo: the root VERSION file and every
 // package manifest the kit maintains. Used by the release workflow
-// (authoritative, after publish) and by `release-kit.sh stage` (optional
-// local pre-stamp). Idempotent: writing the same version is a no-op in git
-// terms.
+// (authoritative, after publish). Idempotent: writing the same version is a
+// no-op in git terms.
 //
 // VERSION discipline: manifest-carrying repos record the BASE version in
 // VERSION (0.3.0, not 0.3.0-dev.7 - the prerelease suffix is an iteration
@@ -13,7 +12,7 @@
 //
 //   node .github/scripts/release-stamp.mjs <version>
 import { execSync } from "node:child_process"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -31,8 +30,9 @@ const base = version.replace(/(-[a-z0-9.]+)$/, "")
 const conf = readFileSync(join(repo, ".github/scripts/release-kit.conf"), "utf8")
 const manifests = ((conf.match(/^MANIFESTS="([^"]*)"/m)?.[1] ?? "package.json").trim().split(/\s+/)).filter(Boolean)
 
-// two phases: validate and render everything first, then write - a failure
-// never leaves a half-stamped tree
+// Every body is rendered and written to a temp file first; only when all of
+// them exist are the targets replaced by rename. A failure up to that point
+// leaves every target as it was, instead of truncated or half-stamped.
 const versionFileValue = manifests.length > 0 ? base : version
 const writes = [[join(repo, "VERSION"), versionFileValue + "\n"]]
 for (const rel of manifests) {
@@ -51,5 +51,10 @@ for (const rel of manifests) {
     process.exit(1)
   }
 }
-for (const [file, body] of writes) writeFileSync(file, body, "utf8")
+const staged = writes.map(([file, body]) => {
+  const tmp = `${file}.release-stamp.tmp`
+  writeFileSync(tmp, body, "utf8")
+  return [tmp, file]
+})
+for (const [tmp, file] of staged) renameSync(tmp, file)
 console.log(`[release-stamp] VERSION${manifests.length > 0 ? ` (base ${versionFileValue})` : ` (${versionFileValue})`} + ${manifests.length} manifests -> ${version}`)

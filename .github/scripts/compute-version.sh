@@ -31,10 +31,13 @@ set -euo pipefail
 #      stamp keeps it there); prerelease suffixes never enter it as bases.
 #   2. One-shot exact version: dispatch the Release workflow with
 #      target_version=x.y.z - stable and prerelease releases both use exactly
-#      that version for that run.
+#      that version for that run. A target below the channel's current line
+#      is refused: a channel never moves backward by accident. Pass
+#      force_release=true to do it on purpose.
 #   3. One-shot bump override: dispatch with version_bump=major|minor|patch|
 #      none - an explicit human choice, so "major" is honored as-is (not
-#      clamped like computed majors).
+#      clamped like computed majors). On a development channel it also sets
+#      the step taken from the last stable; "auto" keeps MAX_BUMP there.
 #
 # Kit config (.github/scripts/release-kit.conf): STABLE_BRANCHES (which
 # branches release to `latest`; every other branch is a development channel
@@ -190,10 +193,10 @@ if [ -z "$channel" ]; then
   fi
 fi
 
-case "$channel" in
-  latest|dev|alpha|beta|rc|canary) ;;
-  *) echo "Unsupported release channel: $channel" >&2; exit 1 ;;
-esac
+if ! [[ "$channel" =~ ^($KIT_CHANNEL_PATTERN)$ ]]; then
+  echo "Unsupported release channel: $channel" >&2
+  exit 1
+fi
 
 target_version="${TARGET_VERSION:-}"
 if [ -n "$target_version" ]; then
@@ -230,15 +233,17 @@ fi
 # (A fresh dev branch synced to main derives its base the same way:
 # stable + MAX_BUMP, or the VERSION pin when one is set.)
 stable_candidate="$(semver_max "$prerelease_line" "$(bump_version "$stable_version" "$bump")")"
-prerelease_default_bump="$MAX_BUMP"
-prerelease_base="$(semver_max "$prerelease_line" "$(bump_version "$stable_version" "$prerelease_default_bump")")"
+# A development channel sits one MAX_BUMP step above the last stable. An
+# explicit version_bump replaces that step; auto keeps the default, so the
+# conventional-commit bump still only decides the stable version.
+prerelease_step="$MAX_BUMP"
+if [ "$version_bump" != "auto" ]; then
+  prerelease_step="$bump"
+fi
+prerelease_base="$(semver_max "$prerelease_line" "$(bump_version "$stable_version" "$prerelease_step")")"
 
 force_release="${FORCE_RELEASE:-false}"
 require_relevant_changes="${REQUIRE_RELEVANT_CHANGES:-false}"
-if [ -n "$target_version" ]; then
-  stable_candidate="$target_version"
-  prerelease_base="$target_version"
-fi
 
 # Manual pin (VERSION file): the written value's base compared base-vs-base
 # against this branch's current line - stable branches sit on the latest
@@ -254,6 +259,15 @@ fi
 branch_base="$stable_version"
 if [ "$channel" != "latest" ]; then
   branch_base="$(semver_max "$prerelease_line" "$stable_version")"
+fi
+if [ -n "$target_version" ]; then
+  if [ "$force_release" != "true" ] && [ "$target_version" != "$branch_base" ] \
+    && [ "$(printf '%s\n%s\n' "$branch_base" "$target_version" | semver_sort | tail -n 1)" = "$branch_base" ]; then
+    echo "target_version $target_version is below the $channel channel line ($branch_base); moving a channel backward needs force_release=true" >&2
+    exit 1
+  fi
+  stable_candidate="$target_version"
+  prerelease_base="$target_version"
 fi
 intent_base="$intent_version"
 if [ -z "$target_version" ] && [ "$intent_base" != "$branch_base" ] \
@@ -273,7 +287,9 @@ if [ "$channel" != "latest" ]; then
   latest="false"
   base_version="$prerelease_base"
   previous_tag="$(latest_channel_tag "$channel")"
-  if tag_points_at_head "$previous_tag"; then
+  # a manual target or force always means "release", even from a commit that
+  # already carries a channel tag
+  if [ -z "$target_version" ] && [ "$force_release" != "true" ] && tag_points_at_head "$previous_tag"; then
     version="${previous_tag#v}"
     tag="$previous_tag"
     should_release="false"
@@ -296,7 +312,8 @@ else
 fi
 
 release_relevant="true"
-if [ "$require_relevant_changes" = "true" ] && [ "$force_release" != "true" ]; then
+# a manual target, like force, is an explicit instruction to release
+if [ "$require_relevant_changes" = "true" ] && [ "$force_release" != "true" ] && [ -z "$target_version" ]; then
   release_relevant="false"
   if release_relevant_changes "$previous_tag"; then
     release_relevant="true"

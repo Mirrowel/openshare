@@ -21,6 +21,10 @@ NPM_PATHS="${NPM_PATHS:-}"
 NPM_GATE="${NPM_GATE:-off}"
 STABLE_BRANCHES="${STABLE_BRANCHES:-main master}"
 KIT_CHANNELS="${KIT_CHANNELS:-latest dev alpha beta rc canary}"
+# the channels as one regex alternation, and the prerelease ones (without
+# `latest`) on their own
+KIT_CHANNEL_PATTERN="$(printf '%s\n' $KIT_CHANNELS | paste -sd '|' -)"
+KIT_PRERELEASE_CHANNELS="$(printf '%s\n' $KIT_CHANNELS | grep -vx latest | paste -sd '|' -)"
 
 # ---------------------------------------------------------------------------
 # semver helpers
@@ -77,7 +81,7 @@ latest_channel_tag() {
 # semantics); they never fork per channel.
 latest_prerelease_base() {
   git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*-*' \
-    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-(dev|alpha|beta|rc|canary)\.[0-9]+$' \
+    | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+-($KIT_PRERELEASE_CHANNELS)\.[0-9]+$" \
     | sed -E 's/^v([0-9]+\.[0-9]+\.[0-9]+)-.*/\1/' \
     | semver_sort \
     | tail -n 1 || true
@@ -165,10 +169,12 @@ kit_any_match() {
 # The release stamp rewrites every manifest and lockfile version field,
 # so a stamp-only change must never arm a release or a publish - only a
 # diff with lines beyond "version" fields counts as real (a dependency
-# move always has them: ranges, resolved URLs, integrity hashes).
+# move always has them: ranges, resolved URLs, integrity hashes). The
+# field is matched by its line start: any line merely containing the word
+# would also swallow a real change such as a keyword or a nested setting.
 kit_stamp_only() {
   git diff "$1..HEAD" -- "$2" | awk '
-    /^[+-][^+-]/ { if ($0 !~ /"version"/) { real = 1; exit } }
+    /^[+-][^+-]/ { if ($0 !~ /^[+-][[:space:]]*"version"[[:space:]]*:/) { real = 1; exit } }
     END { exit real ? 0 : 1 }'
   # awk 0 = has non-version hunks = real change; invert to "stamp only"
   [ $? -ne 0 ]

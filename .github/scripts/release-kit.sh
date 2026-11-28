@@ -21,20 +21,18 @@ set -euo pipefail
 #                             the repo-root VERSION file (pin semantics in
 #                             compute-version.sh; equal or lower than the
 #                             branch line is inert).
-#   release-kit.sh stage      Optional local pre-stamp: create the release
-#                             commit on the tip so the version ships inside
-#                             your own push (the CI write-back then no-ops).
-#                             No-op when nothing is due or already staged.
+#
+# There is no local pre-stamp command any more. It used to commit the
+# version onto the tip before a push, and did so by committing whatever was
+# staged and then discarding every unstaged tracked file; a failed commit
+# even left the stamp staged. Versioning is CI-automatic: push, and the
+# workflow writes the released version back.
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$DIR/../.." && pwd)"
 cmd="${1:-compute}"
 
 # shellcheck source=kit-lib.sh
 . "$DIR/kit-lib.sh"
-
-manifests_list() {
-  printf '%s\n' "$MANIFESTS" | tr ' ' '\n' | grep -v '^$' || true
-}
 
 compute_dry() {
   # compute contract: runs from the package dir; returns key=value lines.
@@ -66,12 +64,17 @@ check)
   channel="$(field "$out" channel)"
   npm_out="$(cd "$REPO" && bash "$DIR/npm-changed.sh" 2>/dev/null | sed -n 's/^changed=//p' || true)"
   version_file="$(tr -d '[:space:]' < "$REPO/VERSION" 2>/dev/null || printf 'absent')"
-  if [ "$intent_base" != "0.0.0" ] && [ "$intent_base" != "$branch_base" ]; then
+  # same test as compute-version.sh: a pin is live only strictly above the
+  # branch line; equal is the line itself, lower is inert
+  if [ "$intent_base" != "0.0.0" ] && [ "$intent_base" != "$branch_base" ] \
+    && [ "$(printf '%s\n%s\n' "$branch_base" "$intent_base" | semver_sort | tail -n 1)" = "$intent_base" ]; then
     pin_state="pin LIVE (next release on this branch is exactly $intent_base)"
   elif [ "$intent_base" = "0.0.0" ]; then
     pin_state="none"
-  else
+  elif [ "$intent_base" = "$branch_base" ]; then
     pin_state="record only (equals the branch line)"
+  else
+    pin_state="inert (below the branch line $branch_base - auto versioning continues)"
   fi
   echo "branch:        $branch"
   echo "channel:       $channel (line $branch_base)"
@@ -114,49 +117,8 @@ next)
   fi
   ;;
 
-stage)
-  branch="$(git -C "$REPO" branch --show-current)"
-  branch="${branch:-HEAD}"
-  out="$(compute_dry "$branch")"
-  should="$(field "$out" should_release)"
-  version="$(field "$out" version)"
-  if [ "$should" != "true" ]; then
-    echo "nothing to release on $branch - push directly"
-    exit 0
-  fi
-  # staged marker: the primary manifest already carries the computed
-  # version (full, with suffix) on the tip - the same comparison the CI
-  # write-back uses, so a staged tip makes write-back a no-op
-  primary="$(manifests_list | head -n 1)"
-  if [ -n "$primary" ]; then
-    tip_version="$(git -C "$REPO" show "HEAD:$primary" 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).version??"")}catch{console.log("")}})' || true)"
-    if [ "$tip_version" = "$version" ]; then
-      echo "already staged: $version is on the tip - push to ship it"
-      exit 0
-    fi
-  fi
-  node "$DIR/release-stamp.mjs" "$version"
-  # refresh tracked build artifacts that embed the version (openshare's ci
-  # bundle); without this a staged release ships a tarball whose bundle
-  # diverges from the branch, because a staged tip makes the CI write-back
-  # (which normally commits the rebuilt bundle) a no-op
-  if [ -f "$REPO/share-plugin/ci/openshare.js" ] && [ -d "$REPO/share-plugin/node_modules" ]; then
-    (cd "$REPO/share-plugin" && npm run build >/dev/null 2>&1) || echo "note: package build failed - tracked artifacts may lag the stamp" >&2
-  fi
-  git -C "$REPO" add VERSION $(manifests_list | tr '\n' ' ') share-plugin/ci/openshare.js 2>/dev/null || git -C "$REPO" add VERSION $(manifests_list | tr '\n' ' ')
-  if ! git -C "$REPO" commit -m "release: $version"; then
-    # roll the stamp back: an aborted staging must not leave a dirty tree
-    git -C "$REPO" checkout -- VERSION $(manifests_list | tr '\n' ' ') 2>/dev/null || true
-    echo "stage failed: could not create the release commit (user.name/email set?)" >&2
-    exit 1
-  fi
-  # leave a clean worktree (line-ending filters can report residuals)
-  git -C "$REPO" checkout -- . 2>/dev/null || true
-  echo "staged release $version on the tip - push to ship it"
-  ;;
-
 *)
-  echo "usage: release-kit.sh [compute|check|next <version|bump>|stage]" >&2
+  echo "usage: release-kit.sh [compute|check|next <version|bump>]" >&2
   exit 1
   ;;
 esac
