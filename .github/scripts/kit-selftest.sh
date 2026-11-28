@@ -188,5 +188,51 @@ check 'cleanup: shell metacharacters in the input stay data' "0|skipped=true|Bra
 check 'cleanup: automated deletion of a feature branch is skipped' "0|skipped=true|Branch 'feat/icons' is not a release channel; it has no prereleases to clean." "$(run_cfg delete feat/icons)"
 check 'cleanup: keep_latest must be numeric' '1||keep_latest must be a non-negative integer, got: all' "$(run_cfg workflow_dispatch dev all true)"
 
+echo "== kit-check.mjs"
+# A family checkout can be behind or half synced. The report must name it
+# and go on; it must never die on the first missing file. kitcheck/ is a
+# small clean canonical, its copies the broken checkouts. cygpath hands node
+# a Windows path where bash runs under MSYS (elsewhere it does not exist).
+kc="$fixture/kitcheck"; kitp="$(cygpath -w "$kc" 2>/dev/null || echo "$kc")"
+mkdir -p "$kc/twin" "$kc/other/.github" "$kc/other2/.github"
+cp -r "$repo/.github" "$kc/"
+cat > "$kc/.github/scripts/release-kit.conf" <<'EOF'
+MANIFESTS="package.json"
+STABLE_BRANCHES="main"
+MAX_BUMP="minor"
+RELEASE_PATHS="src/** package.json"
+EOF
+cat > "$kc/.github/workflows/release.yml" <<'EOF'
+name: Release
+
+on:
+  push:
+    paths:
+      - src/**
+      - package.json
+EOF
+cp -r "$kc/.github" "$kc/twin/"
+cp -r "$kc/.github/scripts" "$kc/other2/.github/"
+touch "$kc/other/.github/cliff.toml"
+kc_run() { # <cwd> <kit-check args...> (KIT_CANONICAL / KIT_REPOS from the caller) -> "<exit>|<report>|<stack lines>"
+  local out rc dir="$1"; shift
+  out="$(cd "$dir" && node "$kc/.github/scripts/kit-check.mjs" "$@" 2>&1)"; rc=$?
+  printf '%s|%s|%s' "$rc" "$(printf '%s\n' "$out" | grep -E '^(DRIFT|kit-check:)' | tr '\n' ' ' | sed 's/ *$//')" "$(printf '%s\n' "$out" | grep -cE 'ENOENT|^    at ')"
+}
+KC_NO_KIT='missing - this checkout does not carry the kit (behind, or a wrong path)'
+# exported on their own lines: a `VAR=x check "$(kc_run ...)"` prefix applies
+# to check only, after the command substitution has already run without it
+export KIT_CANONICAL="$kitp" KIT_REPOS="$kitp/other"
+check 'kit-check: a family checkout without the kit is reported, not a crash' "1|DRIFT other: .github/scripts/release-kit.conf $KC_NO_KIT kit-check: 1 drift(s)|0" "$(kc_run "$kc")"
+export KIT_REPOS="$kitp/nowhere"
+check 'kit-check: a family path that does not exist is reported' "1|DRIFT nowhere: checkout not found at $kitp/nowhere kit-check: 1 drift(s)|0" "$(kc_run "$kc")"
+export KIT_REPOS="$kitp/other2"
+check 'kit-check: a family checkout missing kit files is reported' '1|DRIFT other2: .github/workflows/release.yml missing DRIFT other2: .github/cliff.toml missing DRIFT other2: .github/workflows/cleanup-releases.yml missing kit-check: 3 drift(s)|0' "$(kc_run "$kc")"
+unset KIT_CANONICAL KIT_REPOS
+check 'kit-check: self mode on a checkout without the kit is reported' "1|DRIFT self: .github/scripts/release-kit.conf $KC_NO_KIT kit-check: 1 drift(s)|0" "$(kc_run "$kc/other" --self)"
+export KIT_CANONICAL="$kitp" KIT_REPOS="$kitp/twin"
+check 'kit-check: a synced family is clean' '0|kit-check: 2 repo(s) clean|0' "$(kc_run "$kc")"
+unset KIT_CANONICAL KIT_REPOS
+
 printf 'kit-selftest: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

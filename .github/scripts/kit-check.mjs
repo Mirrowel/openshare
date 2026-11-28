@@ -41,7 +41,7 @@ const family = selfOnly || canonicalArg !== -1
   ? []
   : process.env.KIT_REPOS
     ? process.env.KIT_REPOS.split(delimiter).filter(Boolean)
-    : ["C:\\Projects\\OC Plugins\\agent-variants", "C:\\Projects\\OC Plugins\\subagent-explorer", "C:\\Projects\\OC Plugins\\opencode-config-studio"]
+    : ["C:\\Projects\\OC Plugins\\agent-variants", "C:\\Projects\\OC Plugins\\subagent-explorer", "C:\\Projects\\OC Plugins\\opencode-config-studio", "C:\\Projects\\OC Plugins\\plugin-repo"]
 
 // files that must match byte-for-byte everywhere. cliff.toml is here
 // because it once drifted per repo with over-escaped regexes that silently
@@ -82,9 +82,25 @@ function workflowPaths(wf) {
   return m[1].split("\n").filter((l) => /^\s+- /.test(l)).map((l) => l.replace(/^\s+- /, "").trim())
 }
 
-function checkPathSync(label, repo) {
-  const conf = readFileSync(join(repo, ".github/scripts/release-kit.conf"), "utf8")
-  const wf = readFileSync(join(repo, ".github/workflows/release.yml"), "utf8")
+// A family checkout can be behind or half synced: a missing file is a
+// line in the report, never a crash that hides every other repo's result.
+function readOpt(repo, rel) {
+  try {
+    return readFileSync(join(repo, rel), "utf8")
+  } catch {
+    return null
+  }
+}
+
+function readOrDrift(label, repo, rel) {
+  const text = readOpt(repo, rel)
+  if (text === null) console.log(`DRIFT ${label}: ${rel} missing`)
+  return text
+}
+
+function checkPathSync(label, repo, conf) {
+  const wf = readOrDrift(label, repo, ".github/workflows/release.yml")
+  if (!wf) return 1
   const declared = confList(conf, "RELEASE_PATHS")
   const trigger = workflowPaths(wf)
   if (!declared || !trigger) {
@@ -105,10 +121,10 @@ function checkPathSync(label, repo) {
 // A root-package repo (KIT_DEFAULT_PART in its conf) must keep the
 // root-layout compute-version.sh. The monorepo variant cd's into
 // share-plugin/ and reads ../VERSION; neither exists here.
-function checkLayout(label, repo) {
-  const conf = readFileSync(join(repo, ".github/scripts/release-kit.conf"), "utf8")
+function checkLayout(label, repo, conf) {
   if (!/^KIT_DEFAULT_PART=/m.test(conf)) return 0
-  const script = readFileSync(join(repo, ".github/scripts/compute-version.sh"), "utf8")
+  const script = readOrDrift(label, repo, ".github/scripts/compute-version.sh")
+  if (!script) return 1
   const problems = []
   if (script.includes("share-plugin")) problems.push("compute-version.sh carries the monorepo package dir (share-plugin)")
   if (!script.includes('PKG_DIR="$(cd "$(dirname "$0")/../.." && pwd)"')) problems.push("compute-version.sh does not resolve the repo root as its package dir")
@@ -130,10 +146,22 @@ function checkRetired(label, repo) {
 }
 
 function checkRepo(label, repo, against) {
-  let failures = checkPathSync(label, repo) + checkRetired(label, repo) + checkLayout(label, repo)
+  // Without the conf nothing can be located or compared: one line says so,
+  // instead of a "missing" line for every file of the kit.
+  const conf = readOpt(repo, ".github/scripts/release-kit.conf")
+  if (conf === null) {
+    console.log(`DRIFT ${label}: .github/scripts/release-kit.conf missing - this checkout does not carry the kit (behind, or a wrong path)`)
+    return 1
+  }
+  let failures = checkPathSync(label, repo, conf) + checkRetired(label, repo) + checkLayout(label, repo, conf)
   if (!against) return failures
   for (const rel of IDENTICAL) {
-    const a = readFileSync(join(against, rel), "utf8")
+    const a = readOpt(against, rel)
+    if (a === null) {
+      console.log(`DRIFT ${label}: ${rel} missing from the canonical checkout`)
+      failures++
+      continue
+    }
     let b
     try {
       b = readFileSync(join(repo, rel), "utf8")
@@ -165,6 +193,11 @@ if (selfOnly) {
     failures += checkRepo(repoName(self), self, canonical)
   }
   for (const repo of family) {
+    if (!existsSync(repo)) {
+      console.log(`DRIFT ${repoName(repo)}: checkout not found at ${repo}`)
+      failures++
+      continue
+    }
     failures += checkRepo(repoName(repo), repo, canonical)
   }
   console.log(failures === 0 ? `kit-check: ${family.length + 1 + (canonicalArg !== -1 ? 1 : 0)} repo(s) clean` : `kit-check: ${failures} drift(s)`)
