@@ -10,7 +10,7 @@ import { WindowedEntries, WindowedSections } from "../section-window"
 import { dismissSearchKey, searchKeyDismissed, searchOwnsDisclosure } from "../search-state"
 import { PromptNav } from "../hover-rail"
 import { registerPromptNav } from "../prompt-nav"
-import { findParentTurn } from "../parent-link"
+import { findParentTurn, parentHash } from "../parent-link"
 import { viewSupportsPaged } from "./registry"
 import { ViewProvider, type ViewContextValue } from "./view-context"
 import { copySessionMarkdown } from "../copy-markdown"
@@ -182,11 +182,12 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
   })
 
   const back = () => {
-    // turn-anchored return: land on the parent turn that spawned this
-    // child, not the session top (the plugin's metadata.sessionID stamp
-    // resolves it; client-side by construction)
+    // card-anchored return: land on the parent task call that spawned
+    // this child (parentHash: the card when known, the turn otherwise;
+    // the plugin's metadata.sessionID stamp resolves it; client-side by
+    // construction)
     const turn = parentTurn()
-    const hash = turn ? `#${turn.userID}` : ""
+    const hash = turn ? parentHash(turn) : ""
     window.history.pushState({}, "", `/s/${props.source.shareID}${hash}`)
     window.dispatchEvent(new PopStateEvent("popstate"))
   }

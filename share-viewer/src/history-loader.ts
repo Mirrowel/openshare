@@ -66,9 +66,10 @@ export function transition(state: HistoryState, event: HistoryEvent): HistoryTra
     if (state.status !== "loading") return { state, effects: none }
     if (!event.more || !event.progressed) return { state: { status: "exhausted" }, effects: none }
     if (state.reason === "fill") {
+      // filled counts FILL pages this idle period; the probe re-issues
+      // loads while the view underflows, so the counter is the ONLY bound
+      // (without it a one-turn narrow document paged the whole history)
       const filled = state.filled + 1
-      if (filled >= FILL_PAGE_LIMIT) return { state: { status: "idle", filled }, effects: none }
-      // keep filling: the caller probes again with fresh geometry
       return { state: { status: "idle", filled }, effects: none }
     }
     return { state: { status: "idle", filled: state.filled }, effects: none }
@@ -99,6 +100,11 @@ export function transition(state: HistoryState, event: HistoryEvent): HistoryTra
       return { state: { status: "idle", filled: 0 }, effects: none }
     }
     if (state.status === "failed") return { state, effects: none }
+    // the fill budget: after FILL_PAGE_LIMIT pages the auto-fill stands
+    // down (the banner stays; the reader's wheel-at-top or a seek resets
+    // it). Without this the probe — which ignores `filled` — paged the
+    // whole history into an underflowing one-turn document
+    if (state.status === "idle" && state.filled >= FILL_PAGE_LIMIT) return { state, effects: none }
     const filled = state.status === "idle" ? state.filled : 0
     return { state: { status: "loading", reason: "fill", filled }, effects: [{ type: "load", reason: "fill" }] }
   }

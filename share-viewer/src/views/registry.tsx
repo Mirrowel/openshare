@@ -137,15 +137,21 @@ export function viewSupportsPaged(id: string): boolean {
   return v?.paged !== false
 }
 
-// which session a route renders (main or subagent /N) - shared with the
-// classic chrome so every view lands on the same session
-export function resolveSessionID(data: ShareData, sub: number | undefined): string {
+// which session a route renders (main or subagent). A session-id route
+// (`/s/<share>/ses_...`) resolves by identity and never moves; the legacy
+// numeric route (`/s/<share>/3`) resolves against children(), whose order
+// is task-appearance over the LOADED root messages and so drifts as
+// history pages land — kept only so old links land somewhere. Shared with
+// the classic chrome so every view lands on the same session
+export function resolveSessionID(data: ShareData, sub: SubRoute | undefined): string {
   if (sub == null) return data.sessionID
+  if (typeof sub === "string") return children(data).some((s) => s.sessionID === sub) ? sub : data.sessionID
   const hit = children(data).find((s) => s.index === sub)
   return hit ? hit.sessionID : data.sessionID
 }
 
 import { children } from "../fold"
+import type { SubRoute } from "../data-source"
 import { terminalSkin } from "./terminal"
 import { casefileSkin } from "./casefile"
 import { blueprintSkin } from "./blueprint"

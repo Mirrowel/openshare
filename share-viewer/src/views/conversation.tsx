@@ -15,11 +15,11 @@ import { Icon } from "@opencode/ui/icon"
 import { ProviderIcon } from "@opencode/ui/provider-icon"
 import { Mark } from "@opencode/ui/logo"
 import { DateTime } from "luxon"
-import { visibleMessages, sessionStatus } from "../fold"
+import { visibleMessages, sessionStatus, sessionStatusFor } from "../fold"
 import { buildTurns, leaderOf, groupOfLeader } from "../turns"
 import { VirtualTimeline } from "../timeline-v2"
 import { registerPromptNav } from "../prompt-nav"
-import { findParentTurn } from "../parent-link"
+import { findParentTurn, parentHash } from "../parent-link"
 import { TurnNav } from "./conversation-nav"
 import { AppHeader } from "./conversation-header"
 import { useSessionSections } from "./session-data"
@@ -86,20 +86,44 @@ export function ConversationView(props: ViewProps) {
   const goParent = () => {
     const t = parentTurn()
     const share = props.source.shareID
-    // parent session page: drop the /N sub segment, keep the turn anchor
-    window.history.pushState({}, "", `/s/${share}${t ? `#${t.userID}` : ""}`)
+    // parent session page: drop the /N sub segment, keep the anchor - the
+    // spawning task call's card when known (parentHash), else the turn
+    window.history.pushState({}, "", `/s/${share}${t ? parentHash(t) : ""}`)
     window.dispatchEvent(new PopStateEvent("popstate"))
   }
   // arriving with #<messageID> jumps to that turn. A snapshot's compound
   // child-route hash carries the sub page and a prompt anchor
   // (n<index>:<msgID>) - strip the sub-page prefix (app.tsx's hashJump
-  // does the same)
+  // does the same). A `#p:<messageID>:<partID>` (back-to-parent's card
+  // anchor) resolves the ASSISTANT message to its containing turn: this
+  // view's timeline has no part-level jump, but landing the turn beats
+  // landing nothing (the old leaderOf-only path never matched a `p:` id
+  // and the back chip did nothing here). Consumed ONCE per session+hash:
+  // the effect reads turnGroups(), so every data refold re-ran it and
+  // re-issued the jump (the reader scrolled away, a page landed, the view
+  // yanked them back)
+  const consumedHashes = new Set<string>()
   createEffect(() => {
-    props.sessionID
-    const id = decodeURIComponent(location.hash.slice(1).replace(/^n\d+:/, ""))
+    const sid = props.sessionID
+    const raw = location.hash.slice(1).replace(/^n\d+:/, "")
+    if (!raw) return
+    let id = decodeURIComponent(raw)
+    const part = /^p:([^:]+):(.+)$/.exec(raw)
+    if (part) {
+      const msgID = decodeURIComponent(part[1])
+      const all = messages()
+      const idx = all.findIndex((m) => m?.id === msgID)
+      const group = idx >= 0 ? turnGroups().find((g) => idx >= g.startIdx && idx < g.endIdx) : undefined
+      if (!group) return
+      id = group.leader.id
+    }
     // a hash may point at any prompt of a burst; the group jumps as one
     const leader = leaderOf(turnGroups(), id)
-    if (id && leader) queueMicrotask(() => timeline?.scrollToMessage(leader.id))
+    if (!leader) return
+    const mark = `${sid}:${raw}`
+    if (consumedHashes.has(mark)) return
+    consumedHashes.add(mark)
+    queueMicrotask(() => timeline?.scrollToMessage(leader.id))
   })
 
   // the model of the ACTIVE turn: user metadata first (stamped at
@@ -179,7 +203,10 @@ export function ConversationView(props: ViewProps) {
   const document = createMemo(() => ({
     sessionID: props.sessionID,
     messages: messages() as any,
-    status: sessionStatus(props.source.status()),
+    // per-session status: a finished child of a live share reads finished
+    // here too, exactly like the classic view (the share status only
+    // describes the root)
+    status: sessionStatusFor(props.source.status(), props.data, props.sessionID),
     diffs: [],
   }))
   // A focused turn includes every response up to the next prompt: the
@@ -314,7 +341,14 @@ export function ConversationView(props: ViewProps) {
       />
       <div class="relative flex flex-col flex-1 min-w-0 min-h-0">
         <div class="flex flex-1 min-h-0" style={focused() ? { visibility: "hidden" } : undefined}>
-          <Transcript />
+          {/* keyed per session: the timeline freezes its mountKey (and its
+              history machine, snapshots, disclosure state) at mount, so an
+              in-page root↔subagent switch must remount it, exactly like
+              the classic column — a frozen instance carried the child's
+              rows under the root's snapshot key and never loaded history */}
+          <Show when={props.sessionID} keyed>
+            <Transcript />
+          </Show>
         </div>
         <Show when={focused() ? activeMessage()?.id : undefined} keyed>
           {(id) => (

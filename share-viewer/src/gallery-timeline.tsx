@@ -14,7 +14,7 @@ import { DialogProvider } from "@opencode/ui/context/dialog"
 import { FileComponentProvider } from "@opencode/ui/context/file"
 import { File } from "@opencode/session-ui/file"
 import { createStore } from "solid-js/store"
-import { sessionStatus, type ShareData } from "./fold"
+import { sessionStatusFor, type ShareData } from "./fold"
 import { buildTimelineDetail } from "./timeline-detail"
 import type { OshSettings } from "./settings"
 
@@ -29,7 +29,7 @@ export function GalleryTimeline(props: {
     <DataProvider
       data={{
         session: (d()?.session ?? []) as never,
-        session_status: Object.fromEntries((d()?.session ?? []).map((s) => [s.id, sessionStatus(d()?.status ?? "live")])),
+        session_status: Object.fromEntries((d()?.session ?? []).map((s) => [s.id, sessionStatusFor(d()?.status ?? "live", d()!, s.id)])),
         session_diff: (d()?.session_diff ?? {}) as never,
         provider: d()?.provider ?? { all: new Map(), default: {}, connected: [] },
       }}

@@ -18,6 +18,55 @@ if (import.meta.env.DEV) (window as any).__oshOutStats = outStats
 
 const scrollerOf = (card: Element | null) => card?.querySelector<HTMLElement>("[data-osh-scroll]") ?? null
 
+// Reader state that lives in a card's DOM: the drag height and the scroll
+// position of the card's body. Rows leave the virtual window as the reader
+// scrolls and come back as NEW elements, which reset both. Remembered per
+// card identity (row + part + kind) for the life of the page only - like
+// the drag itself, never persisted.
+type CardMemory = { h?: number; top?: number }
+const cardMemory = new Map<string, CardMemory>()
+const memoryKey = (card: Element) => {
+  const row = card.closest("[data-row-key]")?.getAttribute("data-row-key")
+  const part = card.closest("[data-timeline-part-id]")?.getAttribute("data-timeline-part-id")
+  return row && part ? `${row}\n${part}\n${card.getAttribute("data-osh-out") ?? ""}` : undefined
+}
+const remember = (card: Element, patch: CardMemory) => {
+  const key = memoryKey(card)
+  if (!key) return
+  if (!cardMemory.has(key) && cardMemory.size >= 400) cardMemory.delete(cardMemory.keys().next().value as string)
+  cardMemory.set(key, { ...cardMemory.get(key), ...patch })
+}
+// the drag height plus the thinking panel's reserved height
+const setDragHeight = (card: HTMLElement, next: number) => {
+  card.style.setProperty("--osh-out-h", `${Math.round(next)}px`)
+  // the thinking panel's reserved height rides --osh-anim-h on the
+  // reasoning PART (the content element is unmounted when collapsed);
+  // keep it in step so the grown body is not clipped
+  if (card.getAttribute("data-osh-out") === "think") {
+    const sc = scrollerOf(card)
+    const part = card.closest("[data-component='reasoning-part']")
+    if (sc && part instanceof HTMLElement) {
+      const cap = parseFloat(getComputedStyle(sc).maxHeight) || next
+      part.style.setProperty("--osh-anim-h", `${Math.min(sc.scrollHeight, Math.max(cap, next))}px`)
+    }
+  }
+}
+// a card that comes back into the window resumes where it was left
+const restoreCard = (card: Element, sc: HTMLElement, tries = 0) => {
+  const saved = cardMemory.get(memoryKey(card) ?? "")
+  if (!saved) return
+  if (saved.h !== undefined && card instanceof HTMLElement) setDragHeight(card, saved.h)
+  if (saved.top) sc.scrollTop = saved.top
+  syncCard(card)
+  // pierre paints file bodies into their shadow root after the card
+  // opens: the body cannot hold the position before it has content
+  if (saved.top && Math.abs(sc.scrollTop - saved.top) > 2 && tries < 8) {
+    requestAnimationFrame(() => {
+      if (sc.isConnected) restoreCard(card, sc, tries + 1)
+    })
+  }
+}
+
 type CardState = { clipped: boolean; up: boolean; down: boolean }
 
 /** Read-only: one layout read per card, no writes. */
@@ -104,18 +153,8 @@ export function installOutputResize() {
     (e) => {
       if (!card) return
       const next = Math.max(MIN, Math.min(maxHeight(), startH + (e.clientY - startY)))
-      card.style.setProperty("--osh-out-h", `${Math.round(next)}px`)
-      // the thinking panel's reserved height rides --osh-anim-h on the
-      // reasoning PART (the content element is unmounted when collapsed);
-      // keep it in step so the grown body is not clipped
-      if (card.getAttribute("data-osh-out") === "think") {
-        const sc = scrollerOf(card)
-        const part = card.closest("[data-component='reasoning-part']")
-        if (sc && part instanceof HTMLElement) {
-          const cap = parseFloat(getComputedStyle(sc).maxHeight) || next
-          part.style.setProperty("--osh-anim-h", `${Math.min(sc.scrollHeight, Math.max(cap, next))}px`)
-        }
-      }
+      setDragHeight(card, next)
+      remember(card, { h: next })
       syncCard(card)
     },
     true,
@@ -137,6 +176,7 @@ export function installOutputResize() {
       if (!owner) return
       e.preventDefault()
       owner.style.removeProperty("--osh-out-h")
+      remember(owner, { h: undefined })
       if (owner.getAttribute("data-osh-out") === "think") {
         const sc = scrollerOf(owner)
         const part = owner.closest("[data-component='reasoning-part']")
@@ -157,7 +197,9 @@ export function installOutputResize() {
       const sc = e.target as Element | null
       if (!sc?.hasAttribute?.("data-osh-scroll")) return
       const owner = sc.closest("[data-osh-out]")
-      if (owner) syncCard(owner)
+      if (!owner) return
+      remember(owner, { top: sc.scrollTop })
+      syncCard(owner)
     },
     true,
   )
@@ -236,6 +278,7 @@ export function installOutputResize() {
       return
     }
     pending.delete(card)
+    restoreCard(card, sc)
     // scoped structural watch: pierre mounts its shadow shell and rows
     // after the card opens, and none of that reaches the document-level
     // observer — a per-card MutationObserver (scroller subtree + every

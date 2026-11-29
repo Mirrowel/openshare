@@ -26,6 +26,23 @@ function buildVersion() {
   return { version, full }
 }
 const ver = buildVersion()
+
+// @tanstack/virtual-core resolves to the VENDORED copy carrying opencode's
+// own virtualizer patch (scripts/vendor-virtual-core.mjs): the stock core
+// anchors a prepend only for `anchorTo: "end"`, so every page loaded above
+// the reader shifted the row under their eyes. The marker export exists
+// only in the patched module; a missing or stale vendor fails here, in
+// every build path, instead of silently shipping the stock core.
+const VIRTUAL_CORE = path.resolve(__dirname, "vendor/virtual-core/index.js")
+const virtualCorePatched = (() => {
+  try {
+    return readFileSync(VIRTUAL_CORE, "utf8").includes("export const __OSH_VC_PATCHED = true")
+  } catch {
+    return false
+  }
+})()
+if (!virtualCorePatched) throw new Error("[openshare] vendor/virtual-core is missing or unpatched: run `node scripts/vendor-virtual-core.mjs`")
+
 export default defineConfig(({ command }) => ({
   plugins: [solid(), tailwindcss()],
   define: {
@@ -42,6 +59,7 @@ export default defineConfig(({ command }) => ({
       // exact match only - solid-js/web & friends keep resolving to the
       // real package (a plain string alias would also match subpaths)
       { find: /^solid-js$/, replacement: path.resolve(__dirname, `vendor/solid/${command === "build" ? "solid" : "dev"}.js`) },
+      { find: /^@tanstack\/virtual-core$/, replacement: VIRTUAL_CORE },
     ],
   },
   build: {
@@ -56,8 +74,10 @@ export default defineConfig(({ command }) => ({
   // ?worker&url natively (markdown + pierre diff workers). The copied
   // node_modules instances of our vendored packages must NOT go through
   // the dep optimizer: esbuild cannot parse their `?worker&url` imports.
+  // @tanstack/solid-virtual stays out too, or the optimizer inlines the
+  // STOCK virtual-core into its prebundled chunk and the alias never applies.
   optimizeDeps: {
-    exclude: ["@opencode/session-ui", "@opencode/ui", "@opencode/client", "@opencode/util"],
+    exclude: ["@opencode/session-ui", "@opencode/ui", "@opencode/client", "@opencode/util", "@tanstack/solid-virtual"],
     // deps of the excluded packages that need esbuild's interop (lru_map
     // ships ESM without a default export while @pierre/diffs imports one)
     include: ["@pierre/diffs", "lru_map"],

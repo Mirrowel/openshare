@@ -1006,6 +1006,15 @@ html[data-color-scheme="light"] {
      applied), and a reserved gutter is what makes a thumb press a REAL
      scrollbar press that can never start a text selection under it */
   scrollbar-gutter: stable;
+  /* the virtualizer owns every scroll correction. Native scroll anchoring
+     picks its own anchor row (DOM order, not visual order) and corrected a
+     second time on top of ours when the history banner left the flow */
+  overflow-anchor: none;
+}
+/* the scroller takes focus only by script, when the row that held it
+   leaves the virtual window: no ring on the transcript itself */
+[data-transcript-scroll]:focus {
+  outline: none;
 }
 /* Markdown tables: the frame hugs the table (narrow tables don't stretch
    a full-width box); 2px column separators; and cells WRAP instead of

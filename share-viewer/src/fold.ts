@@ -146,6 +146,34 @@ export function fold(
     }
   }
 
+  // A part still marked "running" on a share that is NOT live is stale:
+  // the engine is gone (interrupted) or suspended (paused), so nothing
+  // can be running. Left as-is it animated forever - four subagent cards
+  // spinning on a share whose last turn was interrupted days ago. Map it
+  // to the interrupted presentation, naming which one; a live share
+  // never lands here, and an unpause re-syncs the parts as running.
+  // COPIES, never in-place mutation: the message objects are the store's
+  // item bodies - overwriting them would bake "error" in and an unpause
+  // could never restore "running".
+  if (status !== "live") {
+    for (const [sid, list] of Object.entries(result.message)) {
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i] as Record<string, any>
+        const content = m?.content
+        if (!Array.isArray(content)) continue
+        let mapped = false
+        const nextContent = content.map((part) => {
+          if (part?.type === "tool" && part.state && part.state.status === "running") {
+            mapped = true
+            return { ...part, state: { ...part.state, status: "error", error: { type: "interrupted", message: status === "paused" ? "paused" : "interrupted" } } }
+          }
+          return part
+        })
+        if (mapped) list[i] = { ...m, content: nextContent }
+      }
+    }
+  }
+
   // resolve subagent labels from the plugin's authoritative stamps (see
   // the import note at the top) - every entry inherits this at fold time.
   // Once per fold: it walks every message, so inside the item loop it
@@ -183,6 +211,20 @@ export function sessionStatus(shareStatus: string): SessionStatus {
   return shareStatus === "live" ? { type: "busy" } : { type: "idle" }
 }
 
+/** Per-session status: the ROOT follows the share; a child session is
+ * busy only while the share is live AND its own last assistant message
+ * is incomplete (genuinely mid-run). The share status never fans out to
+ * children — a live root said nothing about a subagent that finished
+ * hours ago, and every card on an interrupted share span forever. */
+export function sessionStatusFor(shareStatus: string, data: ShareData, sid: string): SessionStatus {
+  if (sid === data.sessionID) return sessionStatus(shareStatus)
+  if (shareStatus !== "live") return { type: "idle" }
+  const list = data.message[sid]
+  const last = list?.[list.length - 1] as Record<string, any> | undefined
+  // an unloaded placeholder body is no evidence of anything
+  if (!last || last._oshUnloaded || last.type !== "assistant" || last.time?.completed) return { type: "idle" }
+  return { type: "busy" }
+}
 /** Messages of one session in timeline order, with opencode's undo
  * semantics applied (session.revert hides everything from the marker on;
  * the hard delete + tombstones follow on the next prompt). */

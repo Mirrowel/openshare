@@ -32,7 +32,7 @@ import { Icon } from "@opencode/ui/icon"
 import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { createStore } from "solid-js/store"
-import { useShareSource, isEmbeddedShare, type Branding } from "./data-source"
+import { useShareSource, isEmbeddedShare, type Branding, type SubRoute } from "./data-source"
 import { buildTurns, leaderOf, groupOfLeader } from "./turns"
 import { copySessionMarkdown } from "./copy-markdown"
 import { downloadSessionExport } from "./export-session"
@@ -47,7 +47,7 @@ import { VirtualTimeline } from "./timeline-v2"
 import { buildTimelineDetail } from "./timeline-detail"
 import { fullStamp, timezoneHint, toggleLocalTime, useLocalTime } from "./timefmt"
 import { promptNavKey, registerPromptNav } from "./prompt-nav"
-import { findParentTurn } from "./parent-link"
+import { findParentTurn, parentHash } from "./parent-link"
 import { createMediaQuery } from "@solid-primitives/media"
 import { InfoPanel } from "./views/info-panel"
 import { findView, resolveSessionID, applyCodeSurface } from "./views/registry"
@@ -61,7 +61,7 @@ function FullPageView(props: {
   updateSettings: (patch: Partial<OshSettings>) => void
   search: string
   onSearch: (v: string) => void
-  sub: () => number | undefined
+  sub: () => SubRoute | undefined
 }) {
   const view = createMemo(() => findView(props.settings.view))
   // the SDK code surface is opt-in per view (registry entries); the
@@ -106,11 +106,16 @@ function FullPageView(props: {
     </>
   )
 }
-import { children, sessionStatus, visibleMessages, type ShareData } from "./fold"
+import { children, sessionStatus, sessionStatusFor, visibleMessages, type ShareData } from "./fold"
 import { applySettings, pagedFor, readSettings, writeSettings, type OshSettings } from "./settings"
 
 // scroll memory for in-page session switching: restore on return
 const scrollMemory = new Map<string, number>()
+
+// jump-target nonce: module-level and monotonic for the page's life. The
+// timeline's consumedJumps set is module-level too; a per-component counter
+// restarts on remount and collides with already-consumed nonces
+let jumpNonce = 1
 
 const iife = <T,>(fn: () => T): T => fn()
 
@@ -216,6 +221,7 @@ const STATUS_DOT: Record<string, string> = {
   completed: "#3b82f6",
   error: "#ef4444",
   interrupted: "#eab308",
+  paused: "#eab308",
   gone: "#6b7280",
   cached: "#8b5cf6",
   waiting: "#eab308",
@@ -248,9 +254,11 @@ function SessionView(props: {
   updateSettings: (patch: Partial<OshSettings>) => void
   search: string
   onSearch: (v: string) => void
-  sub: () => number | undefined
+  sub: () => SubRoute | undefined
 }) {
-  // resolve which session this page renders (main or subagent /N)
+  // resolve which session this page renders (main or a subagent). A
+  // session-id route resolves by identity (stable); the legacy numeric
+  // route resolves against children()'s load-dependent order
   // (the subagent label rewrite lives in fold() now - every entry
   // inherits it there, not just whichever mounts this component)
   const target = createMemo(() => {
@@ -258,7 +266,7 @@ function SessionView(props: {
     const subs = children(data)
     const n = props.sub()
     if (n == null) return { sessionID: data.sessionID, isSub: false }
-    const hit = subs.find((s) => s.index === n)
+    const hit = typeof n === "string" ? subs.find((s) => s.sessionID === n) : subs.find((s) => s.index === n)
     return hit
       ? { sessionID: hit.sessionID, isSub: true }
       : { sessionID: data.sessionID, isSub: false }
@@ -305,7 +313,19 @@ function SessionView(props: {
               // offline snapshots cannot rely on clicking through the whole
               // transcript: everything starts open so the record reads as one
               const autoExpandOpen = (tool: { name: string }) => props.settings.autoExpand.includes(tool.name)
-              const firstUserMessage = createMemo(() => userTurns().at(0))
+              const firstUserMessage = createMemo(() => {
+                const turns = userTurns()
+                const first = turns.at(0)
+                if (!first) return first
+                // the oldest turn of a paged share is a placeholder until
+                // its page loads: the narrow paged view opens on this
+                // default and would mount a BLANK page whose fill then
+                // walks the whole history. Fall back to the newest turn
+                // (the desktop's boot position is the end anyway; the
+                // scroll spy corrects the active row on the first event)
+                const unloaded = props.source.unloaded?.(sessionID()) ?? []
+                return unloaded.includes(first.id) ? turns.at(-1) : first
+              })
               const activeMessage = createMemo(() => userTurns().find((m: any) => m.id === store.messageId) ?? firstUserMessage())
               function setActiveMessage(message: any) {
                 setStore("messageId", message ? message.id : undefined)
@@ -328,6 +348,13 @@ function SessionView(props: {
                 // page and a prompt anchor (n<index>:<msgID>); only the
                 // message id is a jump target
                 const raw = location.hash.slice(1).replace(/^n\d+:/, "")
+                // back-to-parent part anchor: the spawning task call's
+                // card (`p:<messageID>:<partID>`)
+                const part = /^p:([^:]+):(.+)$/.exec(raw)
+                if (part) {
+                  jumpToPart(decodeURIComponent(part[1]), decodeURIComponent(part[2]))
+                  return
+                }
                 const id = decodeURIComponent(raw)
                 // a hash may point at any prompt of a burst; the group jumps as one
                 const leader = leaderOf(turnGroups(), id)
@@ -346,7 +373,11 @@ function SessionView(props: {
                 setActiveMessage(m)
                 setFocused(true)
               }
-              const focusIndex = () => userTurns().findIndex((m: any) => m.id === activeMessage()?.id)
+              // the active turn's index among the turns, computed ONCE per
+              // change: the nav reads it six times per turn row, so an
+              // unmemoized findIndex there is quadratic in the turn count
+              const activeIndex = createMemo(() => userTurns().findIndex((m: any) => m.id === activeMessage()?.id))
+              const focusIndex = activeIndex
               // Esc exits focus (the bar's back button and Esc both work)
               const onFocusKey = (e: KeyboardEvent) => {
                 if (e.key === "Escape" && focused()) setFocused(false)
@@ -355,8 +386,11 @@ function SessionView(props: {
               onCleanup(() => window.removeEventListener("keydown", onFocusKey))
               // continuous-mode fast-skip: the rail's jump target for the
               // VirtualTimeline (nonce so repeat jumps to the same message
-              // re-fire)
-              let jumpNonce = 1
+              // re-fire). MODULE-level: the timeline's consumedJumps set
+              // outlives this component, and a component-local counter
+              // restarts at 1 on every view switch / auth-gate remount,
+              // colliding with nonces the previous mount already consumed
+              // (the first nav click after the switch silently did nothing)
               const [jumpTarget, setJumpTarget] = createSignal<{ id: string; nonce: number; behavior?: ScrollBehavior; force?: boolean }>()
               // one prompt-nav implementation for classic: always jump the
               // virtualizer - classic has no paged mode,
@@ -365,7 +399,6 @@ function SessionView(props: {
               // everywhere - the timeline's 4-viewport cap is bypassed)
               const jumpBehavior = () => (props.settings.smoothScroll === "instant" ? ("auto" as const) : ("smooth" as const))
               const jumpForce = () => props.settings.smoothScroll === "always"
-              const activeIndex = () => userTurns().findIndex((m: any) => m.id === activeMessage()?.id)
               registerPromptNav({
                 next: () => {
                   const i = Math.min(activeIndex() + 1, userTurns().length - 1)
@@ -410,7 +443,7 @@ function SessionView(props: {
               const document = createMemo(() => ({
                 sessionID: sessionID(),
                 messages: messages() as any,
-                status: sessionStatus(props.source.status()),
+                status: sessionStatusFor(props.source.status(), props.data, sessionID()),
                 diffs: diffs() as any,
               }))
               // paged (classic) mode: one turn — the active group's span,
@@ -478,10 +511,11 @@ function SessionView(props: {
                         title={`back to parent: ${parentTurn()!.label}`}
                         onClick={() => {
                           scrollMemory.set(location.pathname, window.scrollY)
-                          // turn-anchored return: the parent turn that
-                          // spawned this child, not the session top
+                          // card-anchored return: the parent task call that
+                          // spawned this child (the prompt when the part
+                          // identity is unknown - old shares)
                           const turn = parentTurn()!
-                          window.history.pushState({}, "", `/s/${props.source.shareID}#${turn.userID}`)
+                          window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(turn)}`)
                           window.dispatchEvent(new PopStateEvent("popstate"))
                         }}
                       >
@@ -589,6 +623,20 @@ function SessionView(props: {
                   force: instant ? false : jumpForce(),
                 })
               }
+              // back-to-parent lands on the spawning task call's card:
+              // `id` names the assistant MESSAGE, `partID` its task part.
+              // Instant: this is a position return, not a scroll trip
+              const jumpToPart = (id: string, partID: string) => {
+                if (!id || !partID) return
+                if (narrow()) {
+                  // the narrow paged view shows one turn: settle for the
+                  // turn that contains the card
+                  const leader = leaderOf(turnGroups(), id)
+                  if (leader) setActiveMessage(leader)
+                  return
+                }
+                setJumpTarget({ id, partID, nonce: jumpNonce++, behavior: "auto", force: false })
+              }
               // session-keyed like the desktop column: a subagent switch
               // under a stale paged virtualizer clamps the carried
               // scrollTop into the shorter child transcript
@@ -605,7 +653,8 @@ function SessionView(props: {
                   shellToolDefaultOpen={false}
                   editToolDefaultOpen={false}
                   toolDefaultOpen={autoExpandOpen}
-
+                  unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
+                  loadOlder={(toward) => props.source.loadOlder?.(sessionID(), toward) ?? Promise.resolve(false)}
                   timelineDetail={timelineDetail() as any}
                   anchor="start"
                   header={<div class="px-4 py-6">{title()}</div>}
@@ -716,11 +765,11 @@ function SessionView(props: {
                           <Show when={userTurns().length >= NAV_MIN_TURNS}>
                             <PromptNav
                               only="narrow"
-                              count={userTurns().length}
-                              active={userTurns().findIndex((m: any) => m.id === activeMessage()?.id)}
-                              variant={props.settings.promptNav}
+                               count={userTurns().length}
+                               active={activeIndex()}
+                               variant={props.settings.promptNav}
                               onSetVariant={(promptNav) => props.updateSettings({ promptNav })}
-                              parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}#${t.userID}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
+                              parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(t)}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
                               label={(i) => {
                                 const t = userTurns()[i]?.text
                                 return typeof t === "string" ? t.trim().split("\n")[0] : undefined
@@ -744,7 +793,7 @@ function SessionView(props: {
                               <PromptNav
                                 only="desktop"
                                 count={userTurns().length}
-                                active={/* both modes: paged selection or the tracked reading position */ userTurns().findIndex((m: any) => m.id === activeMessage()?.id)}
+                                active={/* both modes: paged selection or the tracked reading position */ activeIndex()}
                                 variant={props.settings.promptNav}
                                 pillGhost={props.settings.pillGhost}
                                 onSetPillGhost={(pillGhost) => props.updateSettings({ pillGhost })}
@@ -753,7 +802,7 @@ function SessionView(props: {
                                 onResize={(turnNavWidth) => props.updateSettings({ turnNavWidth })}
                                 previewLines={{ prompt: props.settings.previewPromptLines ?? 2, response: props.settings.previewResponseLines ?? 4 }}
                                 onSetPreviewLines={({ prompt: previewPromptLines, response: previewResponseLines }) => props.updateSettings({ previewPromptLines, previewResponseLines })}
-                                parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}#${t.userID}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
+                                parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(t)}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
                                 label={(i) => {
                                   const t = userTurns()[i]?.text
                                   return typeof t === "string" ? t.trim().split("\n")[0] : undefined
@@ -924,11 +973,11 @@ function SessionView(props: {
                         <Show when={userTurns().length >= NAV_MIN_TURNS}>
                           <PromptNav
                             only="narrow"
-                            count={userTurns().length}
-                            active={userTurns().findIndex((m: any) => m.id === activeMessage()?.id)}
-                            variant={props.settings.promptNav}
+                             count={userTurns().length}
+                             active={activeIndex()}
+                             variant={props.settings.promptNav}
                             onSetVariant={(promptNav) => props.updateSettings({ promptNav })}
-                            parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}#${t.userID}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
+                            parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(t)}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
                             label={(i) => {
                               const t = userTurns()[i]?.text
                               return typeof t === "string" ? t.trim().split("\n")[0] : undefined
@@ -974,7 +1023,7 @@ function SessionView(props: {
               // wire data cast to the v2 summaries — the fold guarantees
               // the fields the renderers actually read
               session: props.data.session as any,
-              session_status: Object.fromEntries(props.data.session.map((s) => [s.id, sessionStatus(props.source.status())])),
+              session_status: Object.fromEntries(props.data.session.map((s) => [s.id, sessionStatusFor(props.source.status(), props.data, s.id)])),
               session_diff: props.data.session_diff as any,
               provider: props.data.provider,
             }}
@@ -1008,13 +1057,12 @@ function subHref(source: ReturnType<typeof useShareSource>, childSessionID: stri
   if (!d) return undefined
   const subs = children(d)
   const hit = subs.find((s) => s.sessionID === childSessionID)
-  if (!hit) return undefined
-  // a snapshot file cannot rewrite its path: its hrefs are in-page hashes
-  // (middle/ctrl-click then opens the same file at the right sub-page);
-  // the prompt anchor rides INSIDE the n-hash (n<index>:<msgID>) because
-  // a fragment cannot hold two hashes
-  if (isEmbeddedShare()) return `#n${hit.index}${anchor ? `:${anchor}` : ""}`
-  return `/s/${source.shareID}/${hit.index}${anchor ? `#${anchor}` : ""}`
+  // the session id is the stable address: the positional index is the
+  // task-appearance order over the LOADED root messages, so a link built
+  // at one load state pointed at a DIFFERENT subagent once history paged
+  // in (and every saved/shared /N URL drifted after a re-sync)
+  if (isEmbeddedShare()) return `#n${hit?.index ?? ""}${anchor ? `:${anchor}` : ""}`
+  return `/s/${source.shareID}/${childSessionID}${anchor ? `#${anchor}` : ""}`
 }
 
 // serialize the visible session to markdown (clipboard)
@@ -1032,7 +1080,7 @@ function MinimalTimeline(props: { source: ReturnType<typeof useShareSource> }) {
           <DataProvider
             data={{
               session: d.session as any,
-              session_status: Object.fromEntries(d.session.map((s) => [s.id, sessionStatus(props.source.status())])),
+              session_status: Object.fromEntries(d.session.map((s) => [s.id, sessionStatusFor(props.source.status(), d, s.id)])),
               session_diff: d.session_diff as any,
               provider: d.provider,
             }}
@@ -1064,7 +1112,7 @@ function MinimalTimeline(props: { source: ReturnType<typeof useShareSource> }) {
 
 export function App() {
   const source = useShareSource()
-  const [sub, setSub] = createSignal<number | undefined>(source.sub)
+  const [sub, setSub] = createSignal<SubRoute | undefined>(source.sub)
   const [settings, setSettings] = createSignal<OshSettings>(readSettings())
   // ONE search query for the whole page: the palette engine (marks, scopes,
   // jump) and every skin's filter read this store. The old page-local
@@ -1159,29 +1207,6 @@ export function App() {
     setTimeout(() => document.documentElement.removeAttribute("data-osh-boot"), 400)
   })
 
-  // SMART-SYNC scroll continuity: a real data update (rev bump) rebuilds
-  // the projection; even with in-place row updates the page height can shift
-  // under the reader mid-rebuild and the browser clamps scroll toward the
-  // top. Same capture/reapply as settings changes, driven by data instead:
-  // restore the transcript offset AND the window position unless the reader
-  // is following live at the bottom (the effect above owns that). Uses
-  // the same SAME-LAYOUT scroller selection as the settings restore -
-  // after a layout crossing the first scroller in the DOM can be the
-  // wrong document.
-  createEffect(() => {
-    source.rev()
-    const restore = () => {
-      const scrollers = [...document.querySelectorAll<HTMLElement>("[data-transcript-scroll]")]
-      const el = scrollers.find((s) => !!s.closest(".osh-narrow-col") === lastTranscriptNarrow)
-      if (el && lastTranscriptOffset != null) el.scrollTop = lastTranscriptOffset
-    }
-    requestAnimationFrame(() => {
-      restore()
-      requestAnimationFrame(restore)
-      setTimeout(restore, 120)
-    })
-  })
-
   // in-page navigation (popstate) re-parses the sub segment (a snapshot
   // file navigates subagent pages via `#n<N>` — its path never changes)
   window.addEventListener("popstate", () => {
@@ -1190,7 +1215,8 @@ export function App() {
     // n<index> routes to the child page; n<index>:<msgID> additionally
     // anchors its paired prompt (snapshot subagent-card links)
     const hashSub = /^n(\d+)(?::.+)?$/.exec(location.hash.slice(1))
-    const n = i >= 0 && parts[i + 2] && /^\d+$/.test(parts[i + 2]) ? Number(parts[i + 2]) : hashSub ? Number(hashSub[1]) : undefined
+    const seg = i >= 0 ? parts[i + 2] : undefined
+    const n: SubRoute | undefined = seg && /^ses_/.test(seg) ? seg : seg && /^\d+$/.test(seg) ? Number(seg) : hashSub ? Number(hashSub[1]) : undefined
     setSub(n)
     requestAnimationFrame(() => {
       const saved = scrollMemory.get(location.pathname)
@@ -1249,7 +1275,7 @@ export function App() {
                 <DataProvider
                   data={{
                     session: (source.data()?.session ?? []) as any,
-                    session_status: Object.fromEntries((source.data()?.session ?? []).map((s) => [s.id, sessionStatus(source.status())])),
+                    session_status: Object.fromEntries((source.data()?.session ?? []).map((s) => [s.id, sessionStatusFor(source.status(), source.data()!, s.id)])),
                     session_diff: (source.data()?.session_diff ?? {}) as any,
                     provider: (source.data()?.provider ?? { all: {}, default: {}, connected: {} }) as any,
                   }}

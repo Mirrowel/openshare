@@ -34,7 +34,7 @@ export type Branding = {
 export type Source = {
   mode: "live" | "local"
   shareID: string
-  sub: number | undefined
+  sub: SubRoute | undefined
   data: () => ShareData | undefined
   ready: () => boolean
   status: () => string
@@ -67,11 +67,20 @@ export type Source = {
 
 export type MessageIndexEntry = [id: string, created: number, bytes: number, role: string, tools: number]
 
-function parsePath(): { shareID: string; sub: number | undefined } {
+/** The subagent page a route addresses. A session id is the STABLE form
+ * (`/s/<share>/ses_...`): it survives history pages loading, re-syncs and
+ * children being added. A bare number is the legacy positional form
+ * (`/s/<share>/3`): its position is the task-appearance order over the
+ * LOADED root messages, so it drifts as history loads — kept only so old
+ * links still land somewhere. */
+export type SubRoute = string | number
+
+function parsePath(): { shareID: string; sub: SubRoute | undefined } {
   const parts = location.pathname.split("/").filter(Boolean)
   const i = parts.indexOf("s")
   const id = i >= 0 && parts[i + 1] ? parts[i + 1] : (parts.at(-1) ?? "")
-  const sub = i >= 0 && parts[i + 2] && /^\d+$/.test(parts[i + 2]) ? Number(parts[i + 2]) : undefined
+  const seg = i >= 0 ? parts[i + 2] : undefined
+  const sub = seg && /^ses_/.test(seg) ? seg : seg && /^\d+$/.test(seg) ? Number(seg) : undefined
   // a snapshot file lives at file://<path> — the URL carries NO share id
   // (the filename would leak in as one) and subagent pages move to a
   // `#n<N>` hash because file:// paths cannot be rewritten by pushState
@@ -281,12 +290,20 @@ function liveSource(ctx: any): Source {
    * skeleton, and the page of bodies; record where older pages start. */
   const applyPaged = (body: any) => {
     if (body.index) {
-      setIndex(body.index.messages ?? {})
+      // MERGE per session: every session's index rides the first page,
+      // and a later page (a child's own first page) must not wipe the
+      // ones already adopted
+      const incoming = body.index.messages ?? {}
+      setIndex((prev) => {
+        const next: Record<string, MessageIndexEntry[]> = { ...(prev ?? {}) }
+        for (const [s, list] of Object.entries(incoming) as Array<[string, MessageIndexEntry[]]>) next[s] = list
+        return next
+      })
       replaceSkeleton(body.index.skeleton ?? [])
     }
     merge(body.data ?? [])
     const sid = ctx.sessionID()
-    setCursors((prev) => ({ ...prev, [sid]: body.cursor ?? null }))
+    if (body.cursor !== undefined) setCursors((prev) => ({ ...prev, [sid]: body.cursor ?? null }))
   }
 
   /** Keep the index in step with live deltas: a new message appends to
@@ -325,11 +342,20 @@ function liveSource(ctx: any): Source {
   /** Older bodies for a session: one page per call. With `toward`, the
    * page ENDING at that message is fetched first (a far jump is one
    * request), then the gap between it and the already-loaded rows fills
-   * in the background toward newer messages. */
+   * in the background toward newer messages. A session whose cursor is
+   * UNDEFINED was never fetched (a subagent page entered cold): its
+   * newest page is the first page — the same request, no cursor. */
   const loadOlder = async (sid: string, toward?: string): Promise<boolean> => {
-    const cursor = cursors()[sid]
+    const cursorRaw = cursors()[sid]
     const target = toward && index()?.[sid]?.find((t) => t[0] === toward)
-    if (!target && (cursor === null || cursor === undefined)) return false
+    if (!target && cursorRaw === null) return false
+    // A seek whose target is ALREADY LOADED needs no request: the at=
+    // answer would be an already-loaded page (fresh 0) whose "empty"
+    // result nulls this session's cursor — read as exhausted, killing
+    // all future history loads — while the landing works fine on the
+    // row already in the projection. This fires when a seek is armed
+    // before the boot frame merges (a mount can race the first data).
+    if (target && !(unloadedBySid()[sid] ?? []).includes(toward)) return true
     if (loading()[sid]) return false
     setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: true }))
     const isRoot = sid === ctx.sessionID()
@@ -353,14 +379,34 @@ function liveSource(ctx: any): Source {
         if (!body) return false
         const fresh = freshCount(body.data ?? [])
         merge(body.data ?? [])
+        if (body.index?.messages) {
+          // a seek's answer carries no index (it has a cursor/at param),
+          // but a defensive merge costs nothing if a server sends one
+          setIndex((prev) => {
+            const next: Record<string, MessageIndexEntry[]> = { ...(prev ?? {}) }
+            for (const [s, list] of Object.entries(body.index.messages) as Array<[string, MessageIndexEntry[]]>) next[s] = list
+            return next
+          })
+        }
         setCursors((prev: Record<string, number | null>) => ({ ...prev, [sid]: body.cursor ?? null }))
         void fillGap(sid, at)
         return fresh > 0
       }
-      const body = await fetchPage(`&cursor=${cursor}`)
+      const query = cursorRaw === undefined || cursorRaw === null ? "" : `&cursor=${cursorRaw}`
+      const body = await fetchPage(query)
       if (!body) return false
       const fresh = freshCount(body.data ?? [])
       merge(body.data ?? [])
+      if (body.index?.messages) {
+        // a first page (no cursor) carries every session's index again:
+        // merge, never replace (the sessions already adopted stay)
+        setIndex((prev) => {
+          const next: Record<string, MessageIndexEntry[]> = { ...(prev ?? {}) }
+          for (const [s, list] of Object.entries(body.index.messages) as Array<[string, MessageIndexEntry[]]>) next[s] = list
+          return next
+        })
+        replaceSkeleton(body.index.skeleton ?? [])
+      }
       // progress is measured by the oldest loaded message moving: a page
       // that added nothing means the server has no more for this cursor
       const next = body.cursor ?? null

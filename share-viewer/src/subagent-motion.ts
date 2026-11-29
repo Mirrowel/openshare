@@ -40,24 +40,31 @@ export function installSubagentMotion() {
     { rootMargin: "120px" },
   )
 
-  const register = (root: ParentNode) => {
-    for (const el of root.querySelectorAll<HTMLElement>(".osh-task-wrap")) {
-      if (el.dataset.oshWatched) continue
-      el.dataset.oshWatched = "1"
-      io.observe(el)
-      relock(el)
+  const watch = (el: HTMLElement) => {
+    if (el.dataset.oshWatched) return
+    el.dataset.oshWatched = "1"
+    io.observe(el)
+    relock(el)
+  }
+  const forget = (el: HTMLElement) => {
+    // the observer holds its targets: a card whose row left the virtual
+    // window must be released, or its whole subtree stays pinned
+    io.unobserve(el)
+    delete el.dataset.oshWatched
+  }
+  // only the changed subtrees are scanned: rows mount and unmount
+  // constantly while the reader scrolls, and a whole-document walk per
+  // mutation ran on every scroll frame
+  const scan = (node: Node, visit: (el: HTMLElement) => void) => {
+    if (!(node instanceof Element)) return
+    if (node instanceof HTMLElement && node.matches(".osh-task-wrap")) visit(node)
+    for (const el of node.querySelectorAll<HTMLElement>(".osh-task-wrap")) visit(el)
+  }
+  new MutationObserver((records) => {
+    for (const r of records) {
+      for (const n of r.addedNodes) scan(n, watch)
+      for (const n of r.removedNodes) scan(n, forget)
     }
-  }
-
-  let scheduled = false
-  const schedule = () => {
-    if (scheduled) return
-    scheduled = true
-    requestAnimationFrame(() => {
-      scheduled = false
-      register(document)
-    })
-  }
-  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true })
-  register(document)
+  }).observe(document.body, { childList: true, subtree: true })
+  for (const el of document.querySelectorAll<HTMLElement>(".osh-task-wrap")) watch(el)
 }

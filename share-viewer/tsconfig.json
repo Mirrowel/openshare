@@ -19,7 +19,8 @@
       "@opencode/session-ui/*": ["./vendor/session-ui-v2/src/*"],
       "@opencode/ui/*": ["./vendor/ui-v2/src/*"],
       "@opencode/client/promise": ["./vendor/client-v2/promise/index.ts"],
-      "@opencode/util/*": ["./vendor/util-v2/src/*"]
+      "@opencode/util/*": ["./vendor/util-v2/src/*"],
+      "@tanstack/virtual-core": ["./vendor/virtual-core/index.d.ts"]
     }
   },
   "include": ["src", "vendor/session-ui-v2/src", "vendor/ui-v2/src", "vendor/client-v2", "vendor/util-v2/src", "scripts"]
