@@ -548,10 +548,13 @@ export default {
         if (!r.ok) return new Response("gone", { status: 404 })
         const ogMeta = await r.json()
         const cached = ogPngCache.get(id)
-        if (cached && cached.rev === ogMeta.rev) return new Response(cached.bytes, { status: 200, headers: ogPngHeaders(String(ogMeta.rev)) })
+        // keyed on rev AND status: pause changes the card's status without
+        // a rev bump (the cache lives in this isolate, the ShareDO cannot
+        // invalidate it)
+        if (cached && cached.rev === ogMeta.rev && cached.status === ogMeta.status) return new Response(cached.bytes, { status: 200, headers: ogPngHeaders(String(ogMeta.rev)) })
         try {
           const bytes = await renderOgPng({ title: ogMeta.gated ? undefined : ogMeta.title, status: ogMeta.status, stats: ogMeta.stats ?? {}, branding: resolveBrandingObj(env), style: env.OG_STYLE })
-          ogPngCache.set(id, { rev: ogMeta.rev, bytes })
+          ogPngCache.set(id, { rev: ogMeta.rev, status: ogMeta.status, bytes })
           if (ogPngCache.size > 8) ogPngCache.delete(ogPngCache.keys().next().value)
           return new Response(bytes, { status: 200, headers: ogPngHeaders(String(ogMeta.rev)) })
         } catch (e) {

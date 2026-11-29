@@ -356,7 +356,10 @@ function liveSource(ctx: any): Source {
     // row already in the projection. This fires when a seek is armed
     // before the boot frame merges (a mount can race the first data).
     if (target && !(unloadedBySid()[sid] ?? []).includes(toward)) return true
-    if (loading()[sid]) return false
+    // BUSY is not "no more history": returning false here read as an
+    // empty page and exhausted the session's history machine for good.
+    // Throw instead - the caller's cooldown path retries
+    if (loading()[sid]) throw new Error("history load already in flight")
     setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: true }))
     const isRoot = sid === ctx.sessionID()
     const sessionParam = isRoot ? "" : `&session=${encodeURIComponent(sid)}`
@@ -376,7 +379,7 @@ function liveSource(ctx: any): Source {
         // seek: the page ending at the target
         const at = (index()?.[sid] ?? []).findIndex((t) => t[0] === toward) + 1
         const body = await fetchPage(`&at=${at}`)
-        if (!body) return false
+        if (!body) throw new Error("history page unavailable")
         const fresh = freshCount(body.data ?? [])
         merge(body.data ?? [])
         if (body.index?.messages) {
@@ -394,7 +397,10 @@ function liveSource(ctx: any): Source {
       }
       const query = cursorRaw === undefined || cursorRaw === null ? "" : `&cursor=${cursorRaw}`
       const body = await fetchPage(query)
-      if (!body) return false
+      // a failed fetch (network, 5xx, 413) is a FAILED page, not an empty
+      // one: swallowing it as false exhausted the history machine and
+      // the document could never load older pages again
+      if (!body) throw new Error("history page unavailable")
       const fresh = freshCount(body.data ?? [])
       merge(body.data ?? [])
       if (body.index?.messages) {
@@ -412,8 +418,10 @@ function liveSource(ctx: any): Source {
       const next = body.cursor ?? null
       setCursors((prev: Record<string, number | null>) => ({ ...prev, [sid]: fresh === 0 ? null : next }))
       return fresh > 0
-    } catch {
-      return false
+    } catch (e) {
+      // a transient fetch failure propagates: the history machine cools
+      // down and retries; it must never read as "no more history"
+      throw e
     } finally {
       setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: false }))
     }
@@ -562,6 +570,7 @@ function liveSource(ctx: any): Source {
   /** Every remaining body of a session, oldest pages first. Bounded by
    * the index: a page that adds nothing ends the walk (stall rule). */
   const loadAll = async (sid: string): Promise<void> => {
+    let failures = 0
     for (let i = 0; i < 5000; i++) {
       const list = index()?.[sid]
       if (!list) return
@@ -580,7 +589,18 @@ function liveSource(ctx: any): Source {
         await new Promise((r) => setTimeout(r, 60))
         continue
       }
-      const more = await loadOlder(sid)
+      // a failed page (thrown) is retried after a pause, bounded by the
+      // loop: search/copy over an unreliable network must not abort the
+      // whole walk on one bad response
+      let more: boolean
+      try {
+        more = await loadOlder(sid)
+      } catch {
+        await new Promise((r) => setTimeout(r, 400))
+        failures++
+        if (failures >= 5) return
+        continue
+      }
       if (!more) return
     }
   }

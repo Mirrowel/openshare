@@ -219,8 +219,11 @@ export function sessionStatus(shareStatus: string): SessionStatus {
 export function sessionStatusFor(shareStatus: string, data: ShareData, sid: string): SessionStatus {
   if (sid === data.sessionID) return sessionStatus(shareStatus)
   if (shareStatus !== "live") return { type: "idle" }
-  const list = data.message[sid]
-  const last = list?.[list.length - 1] as Record<string, any> | undefined
+  // the SORTED view: a raw store list is only sorted when placeholders
+  // were added, and a child whose older page merged after its newest one
+  // has an old message last in raw order
+  const list = visibleMessages(data, sid)
+  const last = list[list.length - 1] as Record<string, any> | undefined
   // an unloaded placeholder body is no evidence of anything
   if (!last || last._oshUnloaded || last.type !== "assistant" || last.time?.completed) return { type: "idle" }
   return { type: "busy" }

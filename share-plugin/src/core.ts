@@ -119,6 +119,9 @@ type RemoteState = {
   socketSeq: number
   initTimer: ReturnType<typeof setTimeout> | null
   initWasAttach: boolean
+  /** what this server last reported for the pause gate (init-ok / ack):
+   * the engine's gate is the union over remotes - see reconcilePause */
+  serverPaused: boolean | undefined
   backoff: number
   /** deferred backoff reset: released after 30s of socket stability or a
    * second acked sync — never right after init (init-then-drop servers
@@ -595,6 +598,7 @@ export function createEngine(deps: EngineDeps): Engine {
         socketSeq: 0,
         initTimer: null,
         initWasAttach: false,
+        serverPaused: undefined,
         backoff: 1000,
         backoffResetTimer: null,
         spoolSaveTimer: null,
@@ -1306,6 +1310,18 @@ export function createEngine(deps: EngineDeps): Engine {
     const nextPaused = resolvedFor(st).paused?.value === true
     if (nextPaused !== st.paused) st.pausedChangedAt = Date.now()
     st.paused = nextPaused
+    // the gate transition is handled BEFORE the opts-unchanged
+    // short-circuit: the resolved pause can change through the config
+    // tier while the binding opts stay identical, and that path used to
+    // skip the arm/disarm and the drain of what the pause parked
+    if (wasPaused && !st.paused) {
+      st.pausedParkLogged = false
+      disarmParkedProbe(st)
+      for (const r of st.remotes.values()) r.pausedRemote = false
+      drainRemotes(st)
+    } else if (!wasPaused && st.paused) {
+      armParkedProbe(st)
+    }
     if (prev === JSON.stringify(opts)) return
     for (const [url, r] of st.remotes) {
       if (!r.shareId || !r.secret || !r.wsReady) continue
@@ -1315,14 +1331,6 @@ export function createEngine(deps: EngineDeps): Engine {
       if (ttl) attach.ttlHours = ttl
       const sent = wsSend(r, { op: "init", attach })
       if (sent) logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`)
-    }
-    if (wasPaused && !st.paused) {
-      st.pausedParkLogged = false
-      disarmParkedProbe(st)
-      for (const r of st.remotes.values()) r.pausedRemote = false
-      drainRemotes(st)
-    } else if (!wasPaused && st.paused) {
-      armParkedProbe(st)
     }
   }
 
@@ -1693,21 +1701,27 @@ export function createEngine(deps: EngineDeps): Engine {
    * after it the server wins again (the PATCH landed, or failed). */
   const reconcilePause = (st: SessionState, r: RemoteState, serverPaused: unknown, via: "init-ok" | "ack") => {
     if (typeof serverPaused !== "boolean") return
+    // remember what THIS server said: with several servers the gate is a
+    // union - parked while ANY server still reports paused - so one
+    // server's answer never unparks the engine against another's
+    r.serverPaused = serverPaused
+    const anyPaused = [...st.remotes.values()].some((x) => x.serverPaused === true)
     // server-side-only pause (a nack parked this remote while the local
     // tiers say live): the probe reports the lift - nothing to reconcile
     // in the local gate, but the standing refusal is over and the parked
     // frames must go
-    if (serverPaused === false && r.pausedRemote && !st.paused) {
+    if (!anyPaused && r.pausedRemote && !st.paused) {
       r.pausedRemote = false
       disarmParkedProbe(st)
       drainRemotes(st)
       return
     }
-    if (serverPaused === st.paused) return
+    const nextPaused = anyPaused
+    if (nextPaused === st.paused) return
     if (Date.now() - st.pausedChangedAt < PAUSE_LOCAL_GRACE_MS) return
     const wasPaused = st.paused
-    st.paused = serverPaused
-    if (!serverPaused) {
+    st.paused = nextPaused
+    if (!nextPaused) {
       st.pausedParkLogged = false
       disarmParkedProbe(st)
       // a server-side pause nack no longer stands
@@ -1716,14 +1730,17 @@ export function createEngine(deps: EngineDeps): Engine {
       armParkedProbe(st)
     }
     if (st.opts) {
-      if (serverPaused) (st.opts as Record<string, unknown>).paused = true
+      if (nextPaused) (st.opts as Record<string, unknown>).paused = true
       else delete (st.opts as Record<string, unknown>).paused
     }
     try {
-      saveShareOverrides(st.sid, { paused: serverPaused ? true : undefined })
+      saveShareOverrides(st.sid, { paused: nextPaused ? true : undefined })
     } catch {}
-    scheduleBindingWrite(st)
-    logStatus(`pause state reconciled from ${r.url.slice(0, 24)} (${via}): ${wasPaused ? "paused" : "live"} -> ${serverPaused ? "paused" : "live"}`)
+    // IMMEDIATE, not debounced: the binding mirror is re-read by applyOpts
+    // on the next session.updated, and a stale `paused:true` sitting there
+    // for the 30s debounce re-parked the engine after every reconcile
+    chain = chain.then(() => writeBinding(st)).catch(() => {})
+    logStatus(`pause state reconciled from ${r.url.slice(0, 24)} (${via}): ${wasPaused ? "paused" : "live"} -> ${nextPaused ? "paused" : "live"}`)
     // an unpause drains what the pause parked (the init-ok path drains
     // itself right after; the ack path has no such step)
     if (wasPaused && !st.paused && via === "ack") drainRemotes(st)
@@ -1898,7 +1915,9 @@ export function createEngine(deps: EngineDeps): Engine {
       // Server-side they land in the private block, readable with share
       // auth. Idempotent upsert; rides no shared frame so fan-out
       // remotes with mixed identity each get exactly their due.
-      if (credOf(r.url).credential) {
+      if (credOf(r.url).credential && !st.paused) {
+        // (not while paused: the write would be refused 423 and re-arm
+        // the pausedRemote flag right before the pending replay decision)
         const priv: Record<string, string> = {}
         const dir = (deps.directory ?? "") as string
         if (dir) priv.directory = dir
@@ -1954,9 +1973,6 @@ export function createEngine(deps: EngineDeps): Engine {
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
       // a write landed: the share is writable again
       r.pausedRemote = false
-      // a steady-state socket learns an out-of-band pause change here and
-      // nowhere else (it never re-inits)
-      reconcilePause(st, r, frame.paused, "ack")
       // a second acked sync also proves the socket stable — release the
       // backoff reset timer early (complements the 30s-alive timer)
       if (r.backoffResetTimer) {
@@ -1972,6 +1988,11 @@ export function createEngine(deps: EngineDeps): Engine {
       } else {
         r.pending = []
       }
+      // a steady-state socket learns an out-of-band pause change here and
+      // nowhere else (it never re-inits). AFTER the seq retirement: the
+      // reconcile may drain pending, and the chunk this ack just applied
+      // must not be re-sent
+      reconcilePause(st, r, frame.paused, "ack")
       scheduleSpoolSave(st, r)
       scheduleBindingWrite(st)
       return
@@ -2221,11 +2242,18 @@ export function createEngine(deps: EngineDeps): Engine {
    * While parked, a slow status-less empty sync asks the server; its ack
    * carries the pause state and the ack handler reconciles (an empty sync
    * is not refused by the pause gate: it carries no data and no status). */
-  const PARKED_PROBE_MS = 30000
+  const PARKED_PROBE_MS = Math.max(1000, Number(process.env.OPENSHARE_PARKED_PROBE_MS) || 30000)
   const syncPaused = (st: SessionState) => {
     for (const r of st.remotes.values()) {
       if (r.frozenRemote) continue
       if (!r.shareId || !r.secret) continue
+      // turn-mode drops the socket after a turn settles: a probe into a
+      // closed socket asks nobody. Reconnect (the init-ok ack carries the
+      // pause state too, so the reconnect itself is the probe)
+      if (!r.wsReady) {
+        if (!r.connecting && !r.reconnectTimer) queueConnect(st, r)
+        continue
+      }
       const seq = ++nextSeq
       wsSend(r, { op: "sync", items: [], status: undefined, seq })
     }

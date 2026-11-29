@@ -1391,6 +1391,7 @@ function createEngine(deps) {
         socketSeq: 0,
         initTimer: null,
         initWasAttach: false,
+        serverPaused: undefined,
         backoff: 1000,
         backoffResetTimer: null,
         spoolSaveTimer: null,
@@ -1943,6 +1944,15 @@ function createEngine(deps) {
     if (nextPaused !== st.paused)
       st.pausedChangedAt = Date.now();
     st.paused = nextPaused;
+    if (wasPaused && !st.paused) {
+      st.pausedParkLogged = false;
+      disarmParkedProbe(st);
+      for (const r of st.remotes.values())
+        r.pausedRemote = false;
+      drainRemotes(st);
+    } else if (!wasPaused && st.paused) {
+      armParkedProbe(st);
+    }
     if (prev === JSON.stringify(opts))
       return;
     for (const [url, r] of st.remotes) {
@@ -1957,15 +1967,6 @@ function createEngine(deps) {
       const sent = wsSend(r, { op: "init", attach });
       if (sent)
         logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`);
-    }
-    if (wasPaused && !st.paused) {
-      st.pausedParkLogged = false;
-      disarmParkedProbe(st);
-      for (const r of st.remotes.values())
-        r.pausedRemote = false;
-      drainRemotes(st);
-    } else if (!wasPaused && st.paused) {
-      armParkedProbe(st);
     }
   };
   const deleteAbandoned = (r) => {
@@ -2271,19 +2272,22 @@ function createEngine(deps) {
   const reconcilePause = (st, r, serverPaused, via) => {
     if (typeof serverPaused !== "boolean")
       return;
-    if (serverPaused === false && r.pausedRemote && !st.paused) {
+    r.serverPaused = serverPaused;
+    const anyPaused = [...st.remotes.values()].some((x) => x.serverPaused === true);
+    if (!anyPaused && r.pausedRemote && !st.paused) {
       r.pausedRemote = false;
       disarmParkedProbe(st);
       drainRemotes(st);
       return;
     }
-    if (serverPaused === st.paused)
+    const nextPaused = anyPaused;
+    if (nextPaused === st.paused)
       return;
     if (Date.now() - st.pausedChangedAt < PAUSE_LOCAL_GRACE_MS)
       return;
     const wasPaused = st.paused;
-    st.paused = serverPaused;
-    if (!serverPaused) {
+    st.paused = nextPaused;
+    if (!nextPaused) {
       st.pausedParkLogged = false;
       disarmParkedProbe(st);
       r.pausedRemote = false;
@@ -2291,16 +2295,16 @@ function createEngine(deps) {
       armParkedProbe(st);
     }
     if (st.opts) {
-      if (serverPaused)
+      if (nextPaused)
         st.opts.paused = true;
       else
         delete st.opts.paused;
     }
     try {
-      saveShareOverrides(st.sid, { paused: serverPaused ? true : undefined });
+      saveShareOverrides(st.sid, { paused: nextPaused ? true : undefined });
     } catch {}
-    scheduleBindingWrite(st);
-    logStatus(`pause state reconciled from ${r.url.slice(0, 24)} (${via}): ${wasPaused ? "paused" : "live"} -> ${serverPaused ? "paused" : "live"}`);
+    chain = chain.then(() => writeBinding(st)).catch(() => {});
+    logStatus(`pause state reconciled from ${r.url.slice(0, 24)} (${via}): ${wasPaused ? "paused" : "live"} -> ${nextPaused ? "paused" : "live"}`);
     if (wasPaused && !st.paused && via === "ack")
       drainRemotes(st);
   };
@@ -2431,7 +2435,7 @@ function createEngine(deps) {
       } else if (frame.auth === true) {
         r.warnedNoGate = false;
       }
-      if (credOf(r.url).credential) {
+      if (credOf(r.url).credential && !st.paused) {
         const priv = {};
         const dir = deps.directory ?? "";
         if (dir)
@@ -2473,7 +2477,6 @@ function createEngine(deps) {
       }
       r.ackedRev = frame.rev ?? r.ackedRev;
       r.pausedRemote = false;
-      reconcilePause(st, r, frame.paused, "ack");
       if (r.backoffResetTimer) {
         clearTimeout(r.backoffResetTimer);
         r.backoffResetTimer = null;
@@ -2484,6 +2487,7 @@ function createEngine(deps) {
       } else {
         r.pending = [];
       }
+      reconcilePause(st, r, frame.paused, "ack");
       scheduleSpoolSave(st, r);
       scheduleBindingWrite(st);
       return;
@@ -2681,13 +2685,18 @@ function createEngine(deps) {
     if (httpWork)
       httpWork.catch((e) => logError("unpause drain error", e?.message || e));
   };
-  const PARKED_PROBE_MS = 30000;
+  const PARKED_PROBE_MS = Math.max(1000, Number(process.env.OPENSHARE_PARKED_PROBE_MS) || 30000);
   const syncPaused = (st) => {
     for (const r of st.remotes.values()) {
       if (r.frozenRemote)
         continue;
       if (!r.shareId || !r.secret)
         continue;
+      if (!r.wsReady) {
+        if (!r.connecting && !r.reconnectTimer)
+          queueConnect(st, r);
+        continue;
+      }
       const seq = ++nextSeq;
       wsSend(r, { op: "sync", items: [], status: undefined, seq });
     }

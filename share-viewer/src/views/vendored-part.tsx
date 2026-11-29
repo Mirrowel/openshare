@@ -10,7 +10,7 @@ import { DataProvider } from "@opencode/session-ui/context"
 import { DialogProvider } from "@opencode/ui/context/dialog"
 import { FileComponentProvider } from "@opencode/ui/context/file"
 import { File } from "@opencode/session-ui/file"
-import { sessionStatus, type ShareData } from "../fold"
+import { sessionStatus, sessionStatusFor, type ShareData } from "../fold"
 import { armToggleAnchor, settleToggleAnchor } from "../toggle-anchor"
 import { claimDisclosure, disclosureOwned, dismissSearchKey, engineClicking, releaseDisclosure, searchKeyDismissed, searchOwnsDisclosure } from "../search-state"
 import { createStore } from "solid-js/store"
@@ -54,7 +54,7 @@ export function VendoredPart(props: { entry: ToolEntry; settings: OshSettings; d
     <DataProvider
       data={{
         session: (data()?.session ?? []) as any,
-        session_status: Object.fromEntries((data()?.session ?? []).map((s) => [s.id, sessionStatus(data()?.status ?? "live")])),
+        session_status: Object.fromEntries((data()?.session ?? []).map((s) => [s.id, sessionStatusFor(data()?.status ?? "live", data()!, s.id)])),
         session_diff: (data()?.session_diff ?? {}) as any,
         provider: data()?.provider ?? { all: new Map(), default: {}, connected: [] },
       }}

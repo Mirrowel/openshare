@@ -635,6 +635,9 @@ export function VirtualTimeline(props: {
         for (const cancel of restoreCleanups.splice(0)) {
           try { cancel() } catch {}
         }
+        // a newer seek supersedes an in-flight one: the token bump ends
+        // the older target's landing loops, the slot carries this target
+        seekToken++
         pendingSeek = { id, behavior, force, token: seekToken }
         runHistory({ type: "seek", needed: true })
       }
@@ -710,6 +713,7 @@ export function VirtualTimeline(props: {
         for (const cancel of restoreCleanups.splice(0)) {
           try { cancel() } catch {}
         }
+        seekToken++
         pendingSeek = { id: messageID, partID, token: seekToken }
         runHistory({ type: "seek", needed: true })
       }
@@ -1338,11 +1342,13 @@ export function VirtualTimeline(props: {
     const t0 = performance.now()
     const assertRow = () => {
       if (cancelled) return
+      // a row outside the mounted window has no element to assert; the
+      // loop simply waits for it to mount (the virtualizer brings it in
+      // as the offset bootstrap lands) or gives up at the window's end
       const entry = rowEls.get(key)
       if (entry?.el?.isConnected) {
         const d = entry.el.getBoundingClientRect().top - (el.getBoundingClientRect().top + delta)
         if (Math.abs(d) > 1) el.scrollTop += d
-      } else {
       }
       if (performance.now() - t0 < ms) requestAnimationFrame(assertRow)
       else detach()
@@ -1368,11 +1374,14 @@ export function VirtualTimeline(props: {
       if (seek) {
         // the rows a seek jumped over fill in behind it: the data source
         // runs the gap fill in the background, inserting below the reader
-        pendingSeek = undefined
-        // input or a newer jump during the network await superseded this
-        // seek (the token it was armed with no longer matches): landing
-        // it would yank the reader back to a target they left
-        if (seek.token !== seekToken) {
+        // Clear ONLY this seek: a NEWER seek (a second nav click during the
+        // load) replaced pendingSeek, and clearing it dropped that click
+        // on the floor while the older target landed
+        if (pendingSeek === seek) pendingSeek = undefined
+        // superseded: direct input bumped the token, or a newer seek took
+        // the slot. Landing this one would yank the reader to a target
+        // they left (or to the older of two clicks)
+        if (seek.token !== seekToken || (pendingSeek !== undefined && pendingSeek !== seek)) {
           runHistory({ type: "page.loaded", progressed, more: unloadedIds().length > 0 })
           if (pendingSeek) runHistory({ type: "seek", needed: true })
           return
@@ -1441,22 +1450,26 @@ export function VirtualTimeline(props: {
    * copy, export). Rows stream in above the reader, anchored by the core.
    * Ends when a page adds nothing. */
   const loadAllHistory = async (): Promise<void> => {
+    let failures = 0
     for (let i = 0; i < 5000 && props.loadOlder; i++) {
       const oldestBefore = rowKeys()[0]
       let ok = false
       try {
         ok = await props.loadOlder()
-      } catch {
-        return
-      }
-      if (!ok && history.status === "loading") {
-        // "busy", not "exhausted": a fill page is already in flight; a
-        // false return here ended the walk and search reported nothing
-        // for history it never loaded
-        await new Promise((r) => setTimeout(r, 60))
+      } catch (e) {
+        // "busy" (a fill page in flight) waits and retries; a failed
+        // page retries a bounded number of times before the walk gives up
+        if (/in flight/.test(String((e as Error)?.message ?? e))) {
+          await new Promise((r) => setTimeout(r, 60))
+          i--
+          continue
+        }
+        if (++failures >= 5) return
+        await new Promise((r) => setTimeout(r, 400))
         i--
         continue
       }
+      failures = 0
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       if (!ok || rowKeys()[0] === oldestBefore) return
     }

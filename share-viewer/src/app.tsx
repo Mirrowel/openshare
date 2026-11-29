@@ -1057,11 +1057,14 @@ function subHref(source: ReturnType<typeof useShareSource>, childSessionID: stri
   if (!d) return undefined
   const subs = children(d)
   const hit = subs.find((s) => s.sessionID === childSessionID)
+  // no link until the child's session item exists: the route resolves an
+  // unknown child back to the root, so a premature href opened the parent
+  if (!hit) return undefined
   // the session id is the stable address: the positional index is the
   // task-appearance order over the LOADED root messages, so a link built
   // at one load state pointed at a DIFFERENT subagent once history paged
   // in (and every saved/shared /N URL drifted after a re-sync)
-  if (isEmbeddedShare()) return `#n${hit?.index ?? ""}${anchor ? `:${anchor}` : ""}`
+  if (isEmbeddedShare()) return `#n${hit.index}${anchor ? `:${anchor}` : ""}`
   return `/s/${source.shareID}/${childSessionID}${anchor ? `#${anchor}` : ""}`
 }
 

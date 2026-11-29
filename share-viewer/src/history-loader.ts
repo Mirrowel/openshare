@@ -60,7 +60,15 @@ export function createHistoryState(): HistoryState {
 export function transition(state: HistoryState, event: HistoryEvent): HistoryTransition {
   if (event.type === "reset") return { state: { status: "idle", filled: 0 }, effects: none }
   if (state.status === "inactive") return { state, effects: none }
-  if (state.status === "exhausted") return { state, effects: none }
+  // exhausted is not terminal while the reader keeps asking: a page that
+  // added nothing (a busy or failed load read as empty, before those were
+  // distinguished) must not kill history loading for the mount. An
+  // explicit request - the reader scrolling to the top, a nav seek -
+  // revives the machine and is then handled as usual
+  if (state.status === "exhausted") {
+    if (event.type !== "scroll.top" && event.type !== "seek") return { state, effects: none }
+    state = { status: "idle", filled: 0 }
+  }
 
   if (event.type === "page.loaded") {
     if (state.status !== "loading") return { state, effects: none }
