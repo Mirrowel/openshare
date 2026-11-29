@@ -741,6 +741,14 @@ try {
       const failId = failUrl.split("/").pop()
       const failed = await waitForShareData(failId, (parsed) => (parsed.status === "error" ? parsed : undefined), "S10: hard failure ends error")
       check("S10: terminal failure -> error status", failed.status === "error", `status=${failed.status}`)
+    } catch (error) {
+      // S10 spans three serves and a raw `opencode run`; name the failing
+      // step so a "fetch failed" under matrix load is attributable
+      const s10Lines = stServe.output().split("\n").filter((l) => l.includes("[openshare]")).slice(-25).join("\n")
+      console.log("--- S10 serve [openshare] log ---")
+      console.log(s10Lines || "(none)")
+      console.log("--- S10 error:", String(error?.stack ?? error).split("\n").slice(0, 8).join(" <- "), "| cause:", String((error?.cause?.code ?? "") + " " + (error?.cause?.message ?? error?.cause ?? "")).slice(0, 200))
+      throw error
     } finally {
       await stopServe(stServe)
     }
@@ -872,7 +880,7 @@ try {
     const s15Project = join(s15Sandbox, "project")
     mkdirSync(s15Project, { recursive: true })
     const s15UrlFile = join(s15Sandbox, "share-url.txt")
-    const s15Serve = await startServe({ name: "paused", path: PKG }, s15Sandbox, s15Project, { OPENSHARE_URL_FILE: s15UrlFile, OPENSHARE_DEBUG_EVENTS: "1" })
+    const s15Serve = await startServe({ name: "paused", path: PKG }, s15Sandbox, s15Project, { OPENSHARE_URL_FILE: s15UrlFile, OPENSHARE_DEBUG_EVENTS: "1", OPENSHARE_PARKED_PROBE_MS: "2000", OPENSHARE_BINDING_WRITE_MS: "1000" })
     try {
       const sid = await createAndPrompt(s15Serve, "pause probe")
       const url = (await waitFor(() => readUrlFile(s15UrlFile), "S15: share created")).trim().split("\n").at(-1)
@@ -945,7 +953,7 @@ try {
     const s16Project = join(s16Sandbox, "project")
     mkdirSync(s16Project, { recursive: true })
     const s16UrlFile = join(s16Sandbox, "share-url.txt")
-    const s16Serve = await startServe({ name: "oobunpause", path: PKG }, s16Sandbox, s16Project, { OPENSHARE_URL_FILE: s16UrlFile })
+    const s16Serve = await startServe({ name: "oobunpause", path: PKG }, s16Sandbox, s16Project, { OPENSHARE_URL_FILE: s16UrlFile, OPENSHARE_BINDING_WRITE_MS: "1000", OPENSHARE_PARKED_PROBE_MS: "2000" })
     try {
       const sid = await createAndPrompt(s16Serve, "oob unpause probe")
       const url = (await waitFor(() => readUrlFile(s16UrlFile), "S16: share created")).trim().split("\n").at(-1)

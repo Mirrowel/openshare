@@ -231,9 +231,12 @@ try {
   // growth must pay for itself by deleting/merging time elsewhere. The
   // budgets sit above observed run-to-run variance so a hit means a real
   // regression, not a busy box: typical waves are ~55-75s quick /
-  // ~130-160s full (real-host suites inflate ~1.5-2x in-wave vs solo).
+  // ~145-200s full (real-host suites inflate ~1.5-2x in-wave vs solo).
+  // The full figure moved up from 165s when the manual engine shards
+  // started running their checks again (S9-S16 were silently absent):
+  // engine2 alone is ~145s (pause probes, finalize windows, mock turns).
   // OSH_MATRIX_BUDGET_S overrides (0 disables) for one-off diagnostics.
-  const budget = Number(process.env.OSH_MATRIX_BUDGET_S ?? (requested.length ? 90 : 165))
+  const budget = Number(process.env.OSH_MATRIX_BUDGET_S ?? (requested.length ? 90 : 215))
   if (budget > 0 && waveS > budget) {
     console.error(`[matrix] BUDGET EXCEEDED: wave ${waveS.toFixed(1)}s > ${budget}s budget - trim suites or move coverage to on-demand runs`)
     process.exitCode = 1

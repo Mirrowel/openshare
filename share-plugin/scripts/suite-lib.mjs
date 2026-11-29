@@ -34,7 +34,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const httpGet = async (url, init = {}) => {
   // 30s default: a fresh sandbox's first request spins the instance,
   // including provider-npm resolution, and 8s aborts mid-init
-  return fetch(url, { ...init, signal: AbortSignal.timeout(init.timeoutMs ?? 30000) })
+  const method = String(init.method ?? "GET").toUpperCase()
+  // a shared worker under full-matrix load resets connections now and
+  // then (DO isolate recycling). A GET is idempotent, so one retry turns
+  // that transient into a slower request instead of a dead suite; a
+  // write is never retried (the reset may have landed after it applied)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(url, { ...init, signal: AbortSignal.timeout(init.timeoutMs ?? 30000) })
+    } catch (error) {
+      const transient = error?.cause?.code === "ECONNRESET" || error?.cause?.code === "ECONNREFUSED"
+      if (method !== "GET" || !transient || attempt >= 2) throw error
+      await sleep(500 * (attempt + 1))
+    }
+  }
 }
 
 /** Fast TCP probe (~1ms) — the gate for every sweep below. The unconditional
