@@ -189,7 +189,7 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { PAGE_ITEMS, PAGE_BYTES, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage } from "../tools/share-index.mjs"
+import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage } from "../tools/share-index.mjs"
 
 // OG card render cache: PNG bytes per share at its rev (bounded LRU-ish;
 // the ?v=<rev> URL makes crawler caches self-busting anyway)
@@ -633,6 +633,15 @@ export default {
 
 function bearer(req) {
   return req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? ""
+}
+
+/** Presentation status at every read boundary: a paused share reports
+ * "paused" as its own state (freeze-parity, self-served) instead of a
+ * live share with a hidden flag. The STORED status stays untouched, so
+ * unpause returns to it, and the finalize backstop keeps exempting
+ * paused shares. */
+function displayStatus(meta) {
+  return meta.paused && meta.status === "live" ? "paused" : meta.status
 }
 
 function cookieToken(req, shareId) {
@@ -1097,6 +1106,7 @@ export class ControlDO {
             // resolved gate state AFTER the attach applied any update -
             // the plugin warns when it asked for a gate and none exists
             auth: body.auth === true,
+            paused: body.paused === true,
           })
         }
         return send({ op: "init", ok: false, error: "init needs create|attach" })
@@ -1414,10 +1424,10 @@ export class ShareDO {
         const meta2 = meta
         const rev = meta2.rev ?? 0
         if (Number.isFinite(since) && since === rev) {
-          pair[1].send(JSON.stringify({ op: "frame", rev, status: meta2.status, items: [] }))
+          pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: [] }))
         } else if (wantsDelta && Number.isFinite(since) && since >= 0 && since < rev) {
           const delta = redactItems(await this.itemsSince(since), meta.private)
-          pair[1].send(JSON.stringify({ op: "frame", rev, status: meta2.status, items: delta, kind: "delta" }))
+          pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: delta, kind: "delta" }))
         } else if (url.searchParams.get("paged") === "1") {
           // paged first frame: the skeleton, the message index and the
           // newest body page; the viewer fetches older pages over HTTP.
@@ -1427,15 +1437,24 @@ export class ShareDO {
           const body = await this.messagePage(meta2, sid, null)
           const skeleton = await this.skeletonItems(meta2)
           // every session's index rides the first frame: subagent pages
-          // page their own session without a second handshake
+          // page their own session without a second handshake (capped:
+          // an absent index reads as "never fetched" viewer-side)
           const indexes = {}
-          for (const it of skeleton) {
-            const s = it.type === "session" ? (it.data?.id ?? "") : ""
-            if (s && indexes[s] === undefined) indexes[s] = (await this.indexFor(s)) ?? []
+          {
+            const rootIdx = (await this.indexFor(sid)) ?? []
+            indexes[sid] = rootIdx
+            let tuples = rootIdx.length
+            for (const it of skeleton) {
+              const s = it.type === "session" ? (it.data?.id ?? "") : ""
+              if (!s || indexes[s] !== undefined) continue
+              const list = (await this.indexFor(s)) ?? []
+              indexes[s] = list
+              tuples += list.length
+              if (tuples > INDEX_TUPLE_CAP) break
+            }
           }
-          if (indexes[sid] === undefined) indexes[sid] = (await this.indexFor(sid)) ?? []
           pair[1].send(JSON.stringify({
-            op: "frame", rev, status: meta2.status, kind: "paged",
+            op: "frame", rev, status: displayStatus(meta2), kind: "paged",
             items: body.items,
             index: { skeleton, messages: indexes },
             cursor: body.cursor, total: body.total,
@@ -1448,11 +1467,11 @@ export class ShareDO {
           // frame says so and the viewer reloads paged.
           const whole = (await this.indexFor(meta2.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
           if (whole > MAX_CACHE_JSON) {
-            pair[1].send(JSON.stringify({ op: "frame", rev, status: meta2.status, items: [], paged: true, error: "share exceeds the single-response limit" }))
+            pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: [], paged: true, error: "share exceeds the single-response limit" }))
           } else {
             const items = redactItems(await this.loadItems(), meta.private)
             const itemsJson = JSON.stringify(items)
-            const prefix = `{"op":"frame",${meta2.title ? `"title":${JSON.stringify(meta2.title)},` : ""}"status":${JSON.stringify(meta2.status)},"rev":${rev}`
+            const prefix = `{"op":"frame",${meta2.title ? `"title":${JSON.stringify(meta2.title)},` : ""}"status":${JSON.stringify(displayStatus(meta2))},"rev":${rev}`
             pair[1].send(meta.auth ? `${prefix},"private":${JSON.stringify(meta2.private ?? {})},"items":${itemsJson}}` : `${prefix},"items":${itemsJson}}`)
           }
         }
@@ -1581,9 +1600,14 @@ export class ShareDO {
       return json(200, {
         ok: true,
         rev: meta.rev ?? 0,
-        status: meta.status,
+        status: displayStatus(meta),
         sessionID: meta.sessionID,
         auth: !!meta.auth,
+        // the server is the source of truth for the pause gate: the plugin
+        // reconciles its local gate against this at every init-ok (a pause
+        // cleared out-of-band - the osh console, a PATCH - otherwise left
+        // the plugin parked forever, flushing every frame into pending)
+        paused: !!meta.paused,
       })
     }
 
@@ -1628,10 +1652,27 @@ export class ShareDO {
       }
       // write-pause (freeze-parity, self-served): data writes reject while
       // paused; PATCH stays open so the same flag unpauses. No rev bump -
-      // viewers keep the last status and content until the owner resumes.
+      // viewers get a status-only frame so the page says "paused" (and
+      // back to the stored status) without touching content
       if (body.paused !== undefined) {
+        const wasPaused = !!meta.paused
         meta.paused = body.paused === true ? true : undefined
         console.log("[set-opts] paused", !!meta.paused)
+        if (wasPaused !== !!meta.paused) {
+          await this.broadcast({ op: "frame", status: displayStatus(meta), rev: meta.rev ?? 0, items: [] })
+          if (wasPaused && !meta.paused && meta.status === "live") {
+            // unpause with the plugin gone: re-arm the finalize clock
+            // (the backstop stood down for the whole pause; without this
+            // an unpaused dead share stays "live" forever)
+            const after = resolvePolicy(this.env).finalizeAfterMs
+            if (after > 0 && (meta.pluginSeen ?? meta.createdAt ?? 0) + after <= Date.now()) {
+              const at = Date.now() + after
+              await this.state.storage.put("finalizeAt", at)
+              const cur = await this.state.storage.getAlarm()
+              if (cur === null || cur > at) await this.state.storage.setAlarm(at)
+            }
+          }
+        }
       }
       await this.state.storage.put("meta", meta)
       // keep the KV index record honest when labels changed
@@ -1733,9 +1774,9 @@ export class ShareDO {
         const since = Number(sinceRaw)
         if (Number.isFinite(since)) {
           if (since === (meta.rev ?? 0)) {
-            return json(200, { v: 2, data: [], status: meta.status, rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
+            return json(200, { v: 2, data: [], status: displayStatus(meta), rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
           }
-          return json(200, { v: 2, data: redactItems(await this.itemsSince(since), meta.private), status: meta.status, rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
+          return json(200, { v: 2, data: redactItems(await this.itemsSince(since), meta.private), status: displayStatus(meta), rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
         }
       }
       // Paged read (`paged=1`): the skeleton plus the message index come
@@ -1761,14 +1802,34 @@ export class ShareDO {
         const payload = {
           v: 2,
           data: body.items,
-          status: meta.status,
+          status: displayStatus(meta),
           rev: meta.rev ?? 0,
           cursor: body.cursor,
           total: body.total,
           ...(meta.title ? { title: meta.title } : {}),
         }
-        if (cursorRaw === null && sid === (meta.sessionID ?? "")) {
-          payload.index = { skeleton: await this.skeletonItems(meta), messages: { [sid]: (await this.indexFor(sid)) ?? [] } }
+        if (cursorRaw === null && at === null) {
+          // first page of ANY session: every session's index rides along
+          // (a subagent page pages its own session with no second
+          // handshake — the viewer adopts the index it needs), capped so
+          // pathological shares fall back to per-session on demand (an
+          // absent index reads as "never fetched" viewer-side)
+          const skeleton = await this.skeletonItems(meta)
+          const indexes = {}
+          let tuples = 0
+          if (sid) {
+            indexes[sid] = (await this.indexFor(sid)) ?? []
+            tuples += indexes[sid].length
+          }
+          for (const it of skeleton) {
+            const s = it.type === "session" ? (it.data?.id ?? "") : ""
+            if (!s || indexes[s] !== undefined) continue
+            const list = (await this.indexFor(s)) ?? []
+            indexes[s] = list
+            tuples += list.length
+            if (tuples > INDEX_TUPLE_CAP) break
+          }
+          payload.index = { skeleton, messages: indexes }
           if (meta.auth) payload.private = meta.private ?? {}
         }
         return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } })
@@ -1782,7 +1843,7 @@ export class ShareDO {
         return json(413, { error: "share exceeds the single-response limit", bytes: whole, paged: true })
       }
       const items = redactItems(await this.loadItems(), meta.private)
-      const dataStr = `{"v":2,${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"data":${JSON.stringify(items)},"status":${JSON.stringify(meta.status)},"rev":${meta.rev ?? 0}`
+      const dataStr = `{"v":2,${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"data":${JSON.stringify(items)},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0}`
       const privJson = meta.auth && meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
       return new Response(dataStr + privJson + "}", { status: 200, headers: { "content-type": "application/json" } })
     }
@@ -1813,8 +1874,8 @@ export class ShareDO {
       // already authenticated, so the private block always rides the island.
       const islandBody = JSON.stringify(items).replace(/</g, "\\u003c")
       const privJson = meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
-      const island = `{"items":${islandBody},"status":${JSON.stringify(meta.status)},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${privJson},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
-      return json(200, { ok: true, island, status: meta.status, rev: meta.rev ?? 0, sessionID })
+      const island = `{"items":${islandBody},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${privJson},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
+      return json(200, { ok: true, island, status: displayStatus(meta), rev: meta.rev ?? 0, sessionID })
     }
 
     if (path === "/og") {
@@ -1825,7 +1886,7 @@ export class ShareDO {
       if (!meta) return json(404, { ok: false })
       const gated = !!meta.auth
       if (gated) {
-        return json(200, { ok: true, gated: true, title: "", status: meta.status, rev: meta.rev ?? 0, stats: {} })
+        return json(200, { ok: true, gated: true, title: "", status: displayStatus(meta), rev: meta.rev ?? 0, stats: {} })
       }
       // counts come from the message index and the skeleton rows: no
       // message body is loaded for a stat line
@@ -1853,7 +1914,7 @@ export class ShareDO {
       }
       // sticky custom title wins over the live session title
       if (meta.title) title = meta.title
-      return json(200, { ok: true, gated, title: title || "shared session", status: meta.status, rev: meta.rev ?? 0, stats: { turns, tools, durationMs: first && last ? last - first : 0, model } })
+      return json(200, { ok: true, gated, title: title || "shared session", status: displayStatus(meta), rev: meta.rev ?? 0, stats: { turns, tools, durationMs: first && last ? last - first : 0, model } })
     }
 
 
@@ -1883,7 +1944,7 @@ export class ShareDO {
         ok: true,
         sessionID: meta.sessionID,
         title: meta.title ?? null,
-        status: meta.status,
+        status: displayStatus(meta),
         rev: meta.rev ?? 0,
         createdAt: meta.createdAt,
         lastActive: meta.lastActive,
@@ -2065,6 +2126,13 @@ export class ShareDO {
     if (meta.paused && ((body.data ?? []).length || body.status)) {
       return [423, { ok: false, error: "share paused" }]
     }
+    // a PROBE sync (no items, no status) is the parked plugin asking
+    // "still paused?": answer from meta as a read. It must not bump rev,
+    // write a row, count as plugin contact (that would keep a parked+dead
+    // share alive forever) or rebroadcast - the probe repeats every 30s
+    if (!(body.data ?? []).length && !body.status) {
+      return [200, { ok: true, rev: meta.rev ?? 0, status: displayStatus(meta), paused: !!meta.paused, probe: true }]
+    }
     const rev = (meta.rev ?? 0) + 1
     // One op per key: first-arrival position, last-arrival action, so the
     // broadcast order can never contradict the storage last-wins result
@@ -2190,8 +2258,11 @@ export class ShareDO {
     if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
     await this.state.storage.put("meta", meta)
     const batch = [...ops.values()].map((op) => op.it)
-    await this.broadcast({ op: "frame", status: meta.status, rev, items: redactItems(batch, meta.private) })
-    return [200, { ok: true, rev, status: meta.status }]
+    await this.broadcast({ op: "frame", status: displayStatus(meta), rev, items: redactItems(batch, meta.private) })
+    // `paused` rides every ack: a steady-state socket never re-inits, so
+    // an out-of-band unpause (the osh console, a PATCH) would otherwise
+    // go unnoticed until the next reconnect. The plugin reconciles on it.
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused }]
   }
 
   /** One-time session summaries for shares created before summaries were

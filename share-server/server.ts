@@ -592,6 +592,12 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   if (share.paused && ((body.data ?? []).length || body.status)) {
     return { status: 423, body: { ok: false, error: "share paused" } }
   }
+  // a PROBE sync (no items, no status) is the parked plugin asking
+  // "still paused?": answer as a read - no rev bump, no row write, no
+  // plugin-contact stamp, no broadcast (worker parity)
+  if (!(body.data ?? []).length && !body.status) {
+    return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true } }
+  }
   const rev = share.rev + 1
   const batch: unknown[] = []
   const tx = db.transaction(() => {
@@ -683,8 +689,10 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   })
   tx()
   const updated = q.share(shareId)!
-  broadcast(shareId, { op: "frame", status: updated.status, rev, items: redactItems(batch, privateFacts(share)) })
-  return { status: 200, body: { ok: true, rev, status: updated.status } }
+  broadcast(shareId, { op: "frame", status: displayStatus(updated), rev, items: redactItems(batch, privateFacts(share)) })
+  // `paused` rides every ack (worker parity): a steady-state socket never
+  // re-inits, so an out-of-band unpause would go unnoticed until reconnect
+  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused } }
 }
 
 function shareData(share: ShareRow) {
@@ -776,6 +784,14 @@ function broadcast(shareId: string, frame: unknown) {
   for (const ws of set) try { ws.send(s) } catch {}
 }
 
+/** Presentation status at every read boundary (worker parity): a paused
+ * share reports "paused" as its own state. The STORED status stays
+ * untouched, so unpause returns to it and the finalize sweeper keeps
+ * exempting paused shares. */
+function displayStatus(share: { paused?: number; status: string }) {
+  return share.paused && share.status === "live" ? "paused" : share.status
+}
+
 // per-rev /data render cache (worker parity): a polling viewer hits /data
 // every 5s — rebuilding + re-serializing the full share per request is
 // pure CPU burn when nothing changed. One slot per share holding BOTH
@@ -817,14 +833,14 @@ function dataCacheSet(share: ShareRow, dataJson: string, frameJson: string) {
   const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
   const privJson = share.private || "{}"
   const privData = Object.keys(priv).length ? dataJson.slice(0, -1) + ',"private":' + JSON.stringify(priv) + "}" : undefined
-  dataCache.set(share.id, { rev: share.rev, status: share.status, dataJson, frameJson, privData, privJson, bytes: dataJson.length + frameJson.length + privJson.length + (privData?.length ?? 0) })
+  dataCache.set(share.id, { rev: share.rev, status: displayStatus(share), dataJson, frameJson, privData, privJson, bytes: dataJson.length + frameJson.length + privJson.length + (privData?.length ?? 0) })
   dataCacheBytes += dataJson.length + frameJson.length
   dataCacheTrim()
 }
 /** Cached /data body for the share at its current rev. */
 function renderData(share: ShareRow): string {
   const hit = dataCache.get(share.id)
-  if (hit && hit.rev === share.rev && hit.status === share.status) {
+  if (hit && hit.rev === share.rev && hit.status === displayStatus(share)) {
     // LRU touch: reinsertion moves the key to the freshest position
     dataCache.delete(share.id)
     dataCache.set(share.id, hit)
@@ -832,8 +848,8 @@ function renderData(share: ShareRow): string {
   }
   const body = JSON.stringify(redactItems(shareData(share), privateFacts(share)))
   const titleJson = share.title ? `"title":${JSON.stringify(share.title)},` : ""
-  const dataJson = `{"v":2,${titleJson}"data":${body},"status":${JSON.stringify(share.status)},"rev":${share.rev}}`
-  const frameJson = `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(share.status)},"rev":${share.rev},"items":${body}}`
+  const dataJson = `{"v":2,${titleJson}"data":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev}}`
+  const frameJson = `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"items":${body}}`
   if (dataJson.length <= MAX_CACHE_JSON) dataCacheSet(share, dataJson, frameJson)
   else if (hit) {
     dataCache.delete(share.id)
@@ -844,7 +860,7 @@ function renderData(share: ShareRow): string {
 /** Cached WS first-frame body (same slot, same rev). */
 function renderFrame(share: ShareRow): string {
   const hit = dataCache.get(share.id)
-  if (hit && hit.rev === share.rev && hit.status === share.status) {
+  if (hit && hit.rev === share.rev && hit.status === displayStatus(share)) {
     dataCache.delete(share.id)
     dataCache.set(share.id, hit)
     return hit.frameJson
@@ -853,7 +869,7 @@ function renderFrame(share: ShareRow): string {
   renderData(share)
   const fresh = dataCache.get(share.id)
   const titleJson = share.title ? `"title":${JSON.stringify(share.title)},` : ""
-  return fresh ? fresh.frameJson : `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(share.status)},"rev":${share.rev},"items":${JSON.stringify(redactItems(shareData(share)))}}`
+  return fresh ? fresh.frameJson : `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"items":${JSON.stringify(redactItems(shareData(share)))}}`
 }
 
 function json(code: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -945,7 +961,7 @@ async function httpHandler(req: Request): Promise<Response> {
       }
     }
     const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const island = `{"items":${body},"status":${JSON.stringify(share.status)},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""}}`
+    const island = `{"items":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""}}`
     const dl = new URL(url.toString())
     dl.searchParams.set("download", "1")
     return serveSnapshot(dl, ps[1], island)
@@ -1005,7 +1021,7 @@ async function httpHandler(req: Request): Promise<Response> {
     const ttlH = share.ttlHours || Math.floor((share.ttlDays ?? 90) * 24)
     return json(200, {
       ok: true,
-      id: share.id, sessionID: share.sessionID, status: share.status, rev: share.rev,
+      id: share.id, sessionID: share.sessionID, status: displayStatus(share), rev: share.rev,
       title: share.title ?? null, paused: !!share.paused,
       createdAt: share.createdAt, lastActive: share.lastActive, pluginSeen: share.pluginSeen,
       ownerId: share.ownerId, creatorTokenId: share.creatorTokenId ?? null,
@@ -1035,10 +1051,10 @@ async function httpHandler(req: Request): Promise<Response> {
       const since = Number(sinceRaw)
       if (Number.isFinite(since)) {
         if (since === share.rev) {
-          return json(200, { v: 2, data: [], status: share.status, rev: share.rev, ...(share.title ? { title: share.title } : {}) })
+          return json(200, { v: 2, data: [], status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
         }
         const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
-        return json(200, { v: 2, data: delta.map((r) => JSON.parse(r.item)), status: share.status, rev: share.rev, ...(share.title ? { title: share.title } : {}) })
+        return json(200, { v: 2, data: delta.map((r) => JSON.parse(r.item)), status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
       }
     }
     // paged read (worker parity): skeleton + message index whole, bodies
@@ -1058,19 +1074,29 @@ async function httpHandler(req: Request): Promise<Response> {
       const from = at !== null && Number.isFinite(at) ? Math.max(1, Math.min(at, messageIndex(share, sid).length || 1)) : Number.isFinite(cursor) ? cursor : null
       const body = messagePage(share, sid, from, forward)
       const payload: Record<string, unknown> = {
-        v: 2, data: body.items, status: share.status, rev: share.rev, cursor: body.cursor, total: body.total,
+        v: 2, data: body.items, status: displayStatus(share), rev: share.rev, cursor: body.cursor, total: body.total,
         ...(share.title ? { title: share.title } : {}),
       }
-      if (cursorRaw === null && sid === share.sessionID) {
+      if (cursorRaw === null && at === null) {
         const skeleton = skeletonItems(share)
-        // every session's index rides the first page: subagent pages page
-        // their own session without a second handshake
+        // every session's index rides the first page of ANY session: a
+        // subagent page pages its own session with no second handshake
+        // (capped: an absent index reads as "never fetched" viewer-side)
         const messages: Record<string, number[][]> = {}
+        let tuples = 0
+        {
+          const own = messageIndex(share, sid)
+          messages[sid] = own
+          tuples += own.length
+        }
         for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
           const s = it.type === "session" ? (it.data?.id ?? "") : ""
-          if (s && messages[s] === undefined) messages[s] = messageIndex(share, s)
+          if (!s || messages[s] !== undefined) continue
+          const list = messageIndex(share, s)
+          messages[s] = list
+          tuples += list.length
+          if (tuples > INDEX_TUPLE_CAP) break
         }
-        if (messages[share.sessionID] === undefined) messages[share.sessionID] = messageIndex(share, share.sessionID)
         payload.index = { skeleton, messages }
         if (share.auth) payload.private = JSON.parse(share.private || "{}")
       }
@@ -1121,7 +1147,7 @@ async function httpHandler(req: Request): Promise<Response> {
       sessionID = s?.data?.id ?? ""
     }
     const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const island = `{"items":${body},"status":${JSON.stringify(share.status)},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${share.title ? `,"title":${JSON.stringify(share.title)}` : ""}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""},"branding":${JSON.stringify({
+    const island = `{"items":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${share.title ? `,"title":${JSON.stringify(share.title)}` : ""}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""},"branding":${JSON.stringify({
       name: process.env.BRAND_NAME ?? "", logoUrl: process.env.BRAND_LOGO_URL ?? "", wordmarkUrl: process.env.BRAND_WORDMARK_URL ?? "", linkUrl: process.env.BRAND_LINK_URL ?? "", accent: process.env.BRAND_ACCENT ?? "", faviconUrl: process.env.BRAND_FAVICON_URL ?? "", backgroundUrl: process.env.BRAND_BACKGROUND_URL ?? "", description: process.env.BRAND_DESCRIPTION ?? "", ogTitle: process.env.BRAND_OG_TITLE ?? "", ogImage: process.env.BRAND_OG_IMAGE ?? "",
     })}}`
     return serveSnapshot(url, id, island)
@@ -1215,8 +1241,25 @@ async function httpHandler(req: Request): Promise<Response> {
       console.log("[patch] title", t ? "set" : "cleared")
     }
     if (patch.paused !== undefined) {
+      const wasPaused = !!share.paused
       db.query("UPDATE shares SET paused = ? WHERE id = ?").run(patch.paused ? 1 : 0, id)
       console.log("[patch] paused", !!patch.paused)
+      const updated2 = q.share(id)!
+      if (wasPaused !== !!updated2.paused) {
+        // status-only frame: the page says "paused" (and back to the
+        // stored status) without touching content or the rev
+        broadcast(id, { op: "frame", status: displayStatus(updated2), rev: updated2.rev, items: [] })
+        dataCacheInvalidate(id)
+        ogPngCache.delete(id)
+        if (wasPaused && !updated2.paused && updated2.status === "live") {
+          // unpause with the plugin gone: re-arm the finalize clock (the
+          // sweeper stood down for the whole pause)
+          const after = resolvePolicy().finalizeAfterMs
+          if (after > 0 && (updated2.pluginSeen ?? updated2.createdAt) + after <= Date.now()) {
+            db.query("UPDATE shares SET finalizeAt = ? WHERE id = ?").run(Date.now() + after, id)
+          }
+        }
+      }
     }
     const updated = q.share(id)!
     return json(200, { ok: true, id, ttlHours: ttlHoursOf(updated), auth: !!updated.auth, custom: JSON.parse(updated.custom || "{}"), title: updated.title ?? "", paused: !!updated.paused })
@@ -1710,14 +1753,14 @@ function htmlEscape(s: string): string {
 // Bun imports the wasm module natively)
 import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { tupleOf, pageBefore, pageAfter, indexOfMessage } from "../tools/share-index.mjs"
+import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP } from "../tools/share-index.mjs"
 
 const ogPngCache = new Map<string, { rev: number; bytes: Uint8Array }>()
 
 /** Share stats for crawler tags (worker ShareDO /og parity): counted
  * from the message index and the skeleton rows, no body loaded. */
 function ogMetaOf(share: ShareRow) {
-  if (share.auth) return { ok: true as const, gated: true, status: share.status, rev: share.rev }
+  if (share.auth) return { ok: true as const, gated: true, status: displayStatus(share), rev: share.rev }
   const skeleton = skeletonItems(share) as Array<{ type: string; sessionID?: string; data?: any }>
   const root = share.sessionID
   let title = ""
@@ -1738,7 +1781,7 @@ function ogMetaOf(share: ShareRow) {
   }
   // sticky custom title wins over the live session title
   if (share.title) title = share.title
-  return { ok: true as const, gated: false, title: title || "shared session", status: share.status, rev: share.rev, stats: { turns, tools, durationMs: first && last ? last - first : 0, model } }
+  return { ok: true as const, gated: false, title: title || "shared session", status: displayStatus(share), rev: share.rev, stats: { turns, tools, durationMs: first && last ? last - first : 0, model } }
 }
 
 /** Frozen self-contained HTML snapshot (worker serveSnapshot parity):
@@ -1950,7 +1993,7 @@ async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
         data.earlySyncs = []
         // no `data` payload (worker parity): the plugin backfills from the
         // host and ignores attach data
-        return send({ op: "init", ok: true, id: share.id, secret: data.attachSecret, rev: updated.rev, status: updated.status, policy: resolvePolicy(), auth: !!updated.auth })
+        return send({ op: "init", ok: true, id: share.id, secret: data.attachSecret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused })
       }
       return send({ op: "init", ok: false, error: "init needs create|attach" })
     }
@@ -2081,10 +2124,10 @@ const server = Bun.serve<WsData>({
           // frame as the full set).
           const since = Number(ws.data.since)
           if (Number.isFinite(since) && since === share.rev) {
-            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: share.status, rev: share.rev, items: [] })) } catch {}
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: [] })) } catch {}
           } else if (ws.data.delta === "1" && Number.isFinite(since) && since >= 0 && since < share.rev) {
             const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
-            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: share.status, rev: share.rev, items: delta.map((r) => JSON.parse(r.item)), kind: "delta" })) } catch {}
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: delta.map((r) => JSON.parse(r.item)), kind: "delta" })) } catch {}
           } else if (ws.data.paged === "1") {
             // paged first frame (worker parity): skeleton, message index
             // and the newest body page; older pages come over HTTP
@@ -2092,14 +2135,24 @@ const server = Bun.serve<WsData>({
               const body = messagePage(share, share.sessionID, null)
               const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
               const skeleton = skeletonItems(share)
+              // every session's index (capped: an absent index reads as
+              // "never fetched" viewer-side)
               const messages: Record<string, number[][]> = {}
-              for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
-                const s = it.type === "session" ? (it.data?.id ?? "") : ""
-                if (s && messages[s] === undefined) messages[s] = messageIndex(share, s)
+              {
+                const rootIdx = messageIndex(share, share.sessionID)
+                messages[share.sessionID] = rootIdx
+                let tuples = rootIdx.length
+                for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
+                  const s = it.type === "session" ? (it.data?.id ?? "") : ""
+                  if (!s || messages[s] !== undefined) continue
+                  const list = messageIndex(share, s)
+                  messages[s] = list
+                  tuples += list.length
+                  if (tuples > INDEX_TUPLE_CAP) break
+                }
               }
-              if (messages[share.sessionID] === undefined) messages[share.sessionID] = messageIndex(share, share.sessionID)
               ws.send(JSON.stringify({
-                v: 2, op: "frame", status: share.status, rev: share.rev, kind: "paged",
+                v: 2, op: "frame", status: displayStatus(share), rev: share.rev, kind: "paged",
                 items: body.items,
                 index: { skeleton, messages },
                 cursor: body.cursor, total: body.total,
@@ -2110,7 +2163,7 @@ const server = Bun.serve<WsData>({
           } else if (messageBytes(share) > MAX_CACHE_JSON) {
             // unpaged first frame for a share past the single-response
             // ceiling: say so instead of building it (worker parity)
-            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: share.status, rev: share.rev, items: [], paged: true, error: "share exceeds the single-response limit" })) } catch {}
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: [], paged: true, error: "share exceeds the single-response limit" })) } catch {}
           } else {
             try {
               if (share.auth) {

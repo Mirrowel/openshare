@@ -19,6 +19,10 @@
 export const PAGE_ITEMS = 400
 /** Serialized bytes per page; the binding cap on real sessions. */
 export const PAGE_BYTES = 1_500_000
+/** Tuple cap for shipping every session's index on a first frame: past
+ * this, remaining sessions are omitted and the viewer pages them on
+ * demand (it treats an absent index as "never fetched"). */
+export const INDEX_TUPLE_CAP = 20_000
 
 const MSG = "message/"
 

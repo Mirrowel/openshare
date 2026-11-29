@@ -1204,7 +1204,7 @@ var redactionLedger = new Map;
 function createEngine(deps) {
   let cfg = loadConfig(deps.pluginDir, deps.options);
   const mode = resolveShareMode(cfg, deps);
-  if (mode === "manual")
+  if (mode === "manual" && !process.env.OPENSHARE_DEBUG_EVENTS)
     stderrInfoAllowed = false;
   const wantAnnounce = () => cfg.announceStderr === "all" || cfg.announceStderr === "url";
   const logStatus = (...a) => {
@@ -1493,6 +1493,9 @@ function createEngine(deps) {
     optOuts: new Set,
     opts: undefined,
     paused: false,
+    pausedParkLogged: false,
+    pausedChangedAt: 0,
+    parkedProbe: null,
     activated: false,
     wroteBinding: false,
     everConnected: false,
@@ -1532,6 +1535,8 @@ function createEngine(deps) {
     st.activated = true;
     st.opts = opts;
     st.paused = resolvedFor(st).paused?.value === true;
+    if (st.paused)
+      setTimeout(() => armParkedProbe(st), 0);
     st.sentHash.clear();
     const gated = mode === "manual" || opts2?.gated === true;
     if (gated) {
@@ -1934,7 +1939,10 @@ function createEngine(deps) {
     const prev = st.opts ? JSON.stringify(st.opts) : "";
     const wasPaused = st.paused;
     st.opts = opts;
-    st.paused = resolvedFor(st).paused?.value === true;
+    const nextPaused = resolvedFor(st).paused?.value === true;
+    if (nextPaused !== st.paused)
+      st.pausedChangedAt = Date.now();
+    st.paused = nextPaused;
     if (prev === JSON.stringify(opts))
       return;
     for (const [url, r] of st.remotes) {
@@ -1951,9 +1959,13 @@ function createEngine(deps) {
         logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`);
     }
     if (wasPaused && !st.paused) {
+      st.pausedParkLogged = false;
+      disarmParkedProbe(st);
       for (const r of st.remotes.values())
         r.pausedRemote = false;
       drainRemotes(st);
+    } else if (!wasPaused && st.paused) {
+      armParkedProbe(st);
     }
   };
   const deleteAbandoned = (r) => {
@@ -2255,6 +2267,43 @@ function createEngine(deps) {
       queueConnect(st, r);
     }
   };
+  const PAUSE_LOCAL_GRACE_MS = 15000;
+  const reconcilePause = (st, r, serverPaused, via) => {
+    if (typeof serverPaused !== "boolean")
+      return;
+    if (serverPaused === false && r.pausedRemote && !st.paused) {
+      r.pausedRemote = false;
+      disarmParkedProbe(st);
+      drainRemotes(st);
+      return;
+    }
+    if (serverPaused === st.paused)
+      return;
+    if (Date.now() - st.pausedChangedAt < PAUSE_LOCAL_GRACE_MS)
+      return;
+    const wasPaused = st.paused;
+    st.paused = serverPaused;
+    if (!serverPaused) {
+      st.pausedParkLogged = false;
+      disarmParkedProbe(st);
+      r.pausedRemote = false;
+    } else {
+      armParkedProbe(st);
+    }
+    if (st.opts) {
+      if (serverPaused)
+        st.opts.paused = true;
+      else
+        delete st.opts.paused;
+    }
+    try {
+      saveShareOverrides(st.sid, { paused: serverPaused ? true : undefined });
+    } catch {}
+    scheduleBindingWrite(st);
+    logStatus(`pause state reconciled from ${r.url.slice(0, 24)} (${via}): ${wasPaused ? "paused" : "live"} -> ${serverPaused ? "paused" : "live"}`);
+    if (wasPaused && !st.paused && via === "ack")
+      drainRemotes(st);
+  };
   const handleFrame = async (st, r, frame) => {
     if (frame.op === "authed") {
       r.authWaiter?.();
@@ -2361,6 +2410,7 @@ function createEngine(deps) {
         applyPolicy(frame.policy, r.url);
       r.intentionalClose = false;
       touch(st);
+      reconcilePause(st, r, frame.paused, "init-ok");
       const ackTtl = typeof frame.ttlHours === "number" ? frame.ttlHours : typeof frame.ttlDays === "number" ? frame.ttlDays * 24 : undefined;
       if (typeof ackTtl === "number") {
         const wanted = ttlFor(st, r);
@@ -2417,8 +2467,13 @@ function createEngine(deps) {
       return;
     }
     if (frame.op === "ack") {
+      if (frame.probe === true) {
+        reconcilePause(st, r, frame.paused, "ack");
+        return;
+      }
       r.ackedRev = frame.rev ?? r.ackedRev;
       r.pausedRemote = false;
+      reconcilePause(st, r, frame.paused, "ack");
       if (r.backoffResetTimer) {
         clearTimeout(r.backoffResetTimer);
         r.backoffResetTimer = null;
@@ -2451,6 +2506,8 @@ function createEngine(deps) {
         }
         if (/paused/i.test(errText)) {
           r.pausedRemote = true;
+          if (!st.paused)
+            armParkedProbe(st);
           return;
         }
         if (/frozen/i.test(errText)) {
@@ -2522,8 +2579,13 @@ function createEngine(deps) {
         r.pending.push(cf);
         spoolAppend(st, r, cf);
       }
-      if (st.paused)
+      if (st.paused) {
+        if (!st.pausedParkLogged) {
+          st.pausedParkLogged = true;
+          logStatus(`paused - ${r.pending.length} frame(s) queued, syncing resumes on unpause`);
+        }
         continue;
+      }
       if (r.ws && !r.wsReady)
         continue;
       if (r.wsReady) {
@@ -2618,6 +2680,30 @@ function createEngine(deps) {
     }
     if (httpWork)
       httpWork.catch((e) => logError("unpause drain error", e?.message || e));
+  };
+  const PARKED_PROBE_MS = 30000;
+  const syncPaused = (st) => {
+    for (const r of st.remotes.values()) {
+      if (r.frozenRemote)
+        continue;
+      if (!r.shareId || !r.secret)
+        continue;
+      const seq = ++nextSeq;
+      wsSend(r, { op: "sync", items: [], status: undefined, seq });
+    }
+  };
+  const armParkedProbe = (st) => {
+    if (st.parkedProbe || st.closed)
+      return;
+    st.parkedProbe = setInterval(() => syncPaused(st), PARKED_PROBE_MS);
+    if (debugEvents)
+      log(`parked probe armed sid=${st.sid.slice(0, 18)}`);
+  };
+  const disarmParkedProbe = (st) => {
+    if (!st.parkedProbe)
+      return;
+    clearInterval(st.parkedProbe);
+    st.parkedProbe = null;
   };
   const scheduleFlush = (st) => {
     if (st.timer)
@@ -2865,9 +2951,12 @@ function createEngine(deps) {
         if (!target)
           continue;
         const dmeta = target.data.metadata ??= {};
-        if (dmeta.toolCallID !== call.part.id) {
+        const parentMsgID = typeof call.parent.data?.id === "string" ? call.parent.data.id : undefined;
+        if (dmeta.toolCallID !== call.part.id || dmeta.toolMessageID !== parentMsgID) {
           dmeta.toolCallID = call.part.id;
           dmeta.toolSessionID = call.parent.sid;
+          if (parentMsgID !== undefined)
+            dmeta.toolMessageID = parentMsgID;
           reEnqueueMessage(target);
         }
       }
@@ -3079,6 +3168,7 @@ function createEngine(deps) {
     st.activated = false;
     if (st.timer)
       clearTimeout(st.timer);
+    disarmParkedProbe(st);
     if (st.metaTimer)
       clearTimeout(st.metaTimer);
     if (st.completedTimer) {
@@ -3393,6 +3483,9 @@ function createEngine(deps) {
     if (info)
       enqueue(st, itemFor("session", stripLocalFacts(redact(info)), sid));
     if (t === "session.updated" && st.activated && !st.closed) {
+      const flag = shareFlag(info);
+      if (flag.opts)
+        applyOpts(st, flag.opts);
       chain = chain.then(() => refreshOptOuts(st)).catch(() => {});
     }
   };
@@ -3569,6 +3662,7 @@ function createEngine(deps) {
           if (st.timer)
             clearTimeout(st.timer);
           st.timer = null;
+          disarmParkedProbe(st);
           for (const r of st.remotes.values()) {
             if (r.initTimer) {
               clearTimeout(r.initTimer);

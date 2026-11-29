@@ -46,7 +46,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import { homedir } from "node:os"
 import { createHash } from "node:crypto"
 import { isAbsolute, join } from "node:path"
-import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOverrides, loadConfig, resolveShareMode, spoolDirFor, URL_FILE_NONE, resolveServer, saveServerToken, type ShareConfig, type ShareMode, type ServerEntry } from "./config.js"
+import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOverrides, loadConfig, resolveShareMode, spoolDirFor, URL_FILE_NONE, resolveServer, saveServerToken, saveShareOverrides, type ShareConfig, type ShareMode, type ServerEntry } from "./config.js"
 import { resolveFor } from "./share-settings.js"
 import { pairPromptID, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
@@ -178,6 +178,15 @@ type SessionState = {
   /** per-share pause flag (resolved from the share-settings tier at
    * activation and on every opts change) */
   paused: boolean
+  /** the "frames queued under pause" line printed once per pause */
+  pausedParkLogged: boolean
+  /** when the owner's own settings last set the pause gate (applyOpts):
+   * the server reconcile stands down for PAUSE_LOCAL_GRACE_MS after it */
+  pausedChangedAt: number
+  /** slow probe while parked: the server pushes nothing to the plugin's
+   * socket, so this is how a parked engine learns of an out-of-band
+   * unpause (the ack carries the pause state) */
+  parkedProbe: ReturnType<typeof setInterval> | null
   activated: boolean
   wroteBinding: boolean
   /** any remote completed a handshake — used to detect LATER creates
@@ -373,7 +382,7 @@ export function createEngine(deps: EngineDeps): Engine {
   let cfg = loadConfig(deps.pluginDir, deps.options)
   const mode: ShareMode = resolveShareMode(cfg, deps)
   // Stderr = errors only when the TUI part exists (the TUI surfaces URLs)
-  if (mode === "manual") stderrInfoAllowed = false
+  if (mode === "manual" && !process.env.OPENSHARE_DEBUG_EVENTS) stderrInfoAllowed = false
   // The ladder controls two line classes independently: announce lines
   // (live:, url file:) print at all/url; status lines (mode banner,
   // enrollment, adoption notes) print at all/status. "status" is the
@@ -710,6 +719,9 @@ export function createEngine(deps: EngineDeps): Engine {
     /** per-share pause (share-settings tier): flushes keep queueing into
      * pending+spool but no frame is sent until the flag clears */
     paused: false,
+    pausedParkLogged: false,
+    pausedChangedAt: 0,
+    parkedProbe: null,
     activated: false,
     wroteBinding: false,
     everConnected: false,
@@ -755,6 +767,10 @@ export function createEngine(deps: EngineDeps): Engine {
     st.activated = true
     st.opts = opts
     st.paused = resolvedFor(st).paused?.value === true
+    // a session that boots already parked starts asking the server right
+    // away (the arm/disarm helpers are consts declared below; this runs
+    // at event time, long after setup)
+    if (st.paused) setTimeout(() => armParkedProbe(st), 0)
     // re-activation re-backfills the whole session (unshare -> share
     // again): the enqueue dedupe must not skip the returning content
     st.sentHash.clear()
@@ -1287,7 +1303,9 @@ export function createEngine(deps: EngineDeps): Engine {
     const prev = st.opts ? JSON.stringify(st.opts) : ""
     const wasPaused = st.paused
     st.opts = opts
-    st.paused = resolvedFor(st).paused?.value === true
+    const nextPaused = resolvedFor(st).paused?.value === true
+    if (nextPaused !== st.paused) st.pausedChangedAt = Date.now()
+    st.paused = nextPaused
     if (prev === JSON.stringify(opts)) return
     for (const [url, r] of st.remotes) {
       if (!r.shareId || !r.secret || !r.wsReady) continue
@@ -1299,8 +1317,12 @@ export function createEngine(deps: EngineDeps): Engine {
       if (sent) logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`)
     }
     if (wasPaused && !st.paused) {
+      st.pausedParkLogged = false
+      disarmParkedProbe(st)
       for (const r of st.remotes.values()) r.pausedRemote = false
       drainRemotes(st)
+    } else if (!wasPaused && st.paused) {
+      armParkedProbe(st)
     }
   }
 
@@ -1431,9 +1453,9 @@ export function createEngine(deps: EngineDeps): Engine {
     // old connect() returned after merely SENDING init, a second socket
     // raced it, and the loser's late init-ok poisoned the winner's state
     // (duplicate shares, mismatch storms, empty pages).
-    r.connecting = true
-    r.socketSeq += 1
-    const seq = r.socketSeq
+      r.connecting = true
+      r.socketSeq += 1
+      const seq = r.socketSeq
     // supersede any previous socket: its frames are dead to us now
     if (r.ws) {
       const old = r.ws
@@ -1649,6 +1671,64 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
+  /** How long a local pause change outranks the server's answer: the TUI
+   * writes the config tier and the binding, then PATCHes the server; an
+   * ack that predates that PATCH must not revert the owner's action. */
+  const PAUSE_LOCAL_GRACE_MS = 15000
+  /** The server is the source of truth for the pause gate. The gate lives
+   * in three places (the server's meta, the session binding's opts, the
+   * config's shares{} tier) and the TUI writes all three - but a pause
+   * cleared out-of-band (the osh console, a raw PATCH) leaves the plugin
+   * parked forever: every flush goes to pending, every init-ok replay is
+   * skipped, and the share silently freezes while the page says "live".
+   * The server reports its state on every init-ok and every ack; on
+   * disagreement the server wins in BOTH directions (a server-side pause
+   * parks us too - safer than streaming into a 423 loop), and the
+   * correction persists so the TUI shows the truth.
+   *
+   * ONE exception: a RECENT local change is the owner acting right now
+   * (the TUI writes local first, PATCHes second, and that PATCH may still
+   * be in flight) - a stale server answer must not undo it. The grace
+   * window bounds how long a local change is trusted over the server;
+   * after it the server wins again (the PATCH landed, or failed). */
+  const reconcilePause = (st: SessionState, r: RemoteState, serverPaused: unknown, via: "init-ok" | "ack") => {
+    if (typeof serverPaused !== "boolean") return
+    // server-side-only pause (a nack parked this remote while the local
+    // tiers say live): the probe reports the lift - nothing to reconcile
+    // in the local gate, but the standing refusal is over and the parked
+    // frames must go
+    if (serverPaused === false && r.pausedRemote && !st.paused) {
+      r.pausedRemote = false
+      disarmParkedProbe(st)
+      drainRemotes(st)
+      return
+    }
+    if (serverPaused === st.paused) return
+    if (Date.now() - st.pausedChangedAt < PAUSE_LOCAL_GRACE_MS) return
+    const wasPaused = st.paused
+    st.paused = serverPaused
+    if (!serverPaused) {
+      st.pausedParkLogged = false
+      disarmParkedProbe(st)
+      // a server-side pause nack no longer stands
+      r.pausedRemote = false
+    } else {
+      armParkedProbe(st)
+    }
+    if (st.opts) {
+      if (serverPaused) (st.opts as Record<string, unknown>).paused = true
+      else delete (st.opts as Record<string, unknown>).paused
+    }
+    try {
+      saveShareOverrides(st.sid, { paused: serverPaused ? true : undefined })
+    } catch {}
+    scheduleBindingWrite(st)
+    logStatus(`pause state reconciled from ${r.url.slice(0, 24)} (${via}): ${wasPaused ? "paused" : "live"} -> ${serverPaused ? "paused" : "live"}`)
+    // an unpause drains what the pause parked (the init-ok path drains
+    // itself right after; the ack path has no such step)
+    if (wasPaused && !st.paused && via === "ack") drainRemotes(st)
+  }
+
   const handleFrame = async (st: SessionState, r: RemoteState, frame: Record<string, unknown>) => {
     if (frame.op === "authed") {
       // frame-auth handshake ack: release the init (the auth and init
@@ -1781,6 +1861,11 @@ export function createEngine(deps: EngineDeps): Engine {
       if (frame.policy) applyPolicy(frame.policy, r.url)
       r.intentionalClose = false
       touch(st)
+      // PAUSE RECONCILIATION runs at every handshake AND every ack (see
+      // reconcilePause): a steady-state socket never re-inits, so the ack
+      // is the only place a long-running engine learns of an out-of-band
+      // unpause.
+      reconcilePause(st, r, frame.paused, "init-ok")
       // the ack carries the RESOLVED ttl: surface a server/token clamp to
       // the binding once, and a successful handshake clears any stale
       // refusal reason the TUI may be showing
@@ -1859,9 +1944,19 @@ export function createEngine(deps: EngineDeps): Engine {
       return
     }
     if (frame.op === "ack") {
+      // a PROBE ack (the parked plugin's "still paused?" question) carries
+      // the pause state and nothing else happened: reconcile the gate and
+      // touch nothing - no rev advance, no write-landed bookkeeping
+      if (frame.probe === true) {
+        reconcilePause(st, r, frame.paused, "ack")
+        return
+      }
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
       // a write landed: the share is writable again
       r.pausedRemote = false
+      // a steady-state socket learns an out-of-band pause change here and
+      // nowhere else (it never re-inits)
+      reconcilePause(st, r, frame.paused, "ack")
       // a second acked sync also proves the socket stable — release the
       // backoff reset timer early (complements the 30s-alive timer)
       if (r.backoffResetTimer) {
@@ -1905,8 +2000,12 @@ export function createEngine(deps: EngineDeps): Engine {
           // writes are refused until it resumes. Like a freeze, stop
           // sending and keep the spool — but this is a normal standing
           // state, not a fault, so nothing is logged and no reconnect is
-          // scheduled. Unpause clears the flag here and drains.
+          // scheduled. Unpause clears the flag here and drains. A pause
+          // the LOCAL tiers do not know about (server-side only) has no
+          // local gate to lift it: arm the probe so this engine learns
+          // when the server lifts the pause.
           r.pausedRemote = true
+          if (!st.paused) armParkedProbe(st)
           return
         }
         if (/frozen/i.test(errText)) {
@@ -2006,7 +2105,16 @@ export function createEngine(deps: EngineDeps): Engine {
       // reconnects. The init-ok handler flushes pending itself.
       // PAUSED sessions stop here: pending+spool keep accumulating, no
       // frame leaves the machine until the pause clears (then drainRemotes).
-      if (st.paused) continue
+      if (st.paused) {
+        // say it ONCE per pause: a parked engine with frames queued is the
+        // one state a reader cannot see from the page ("live" there, frozen
+        // data here) - the pause must be visible where the sharer looks
+        if (!st.pausedParkLogged) {
+          st.pausedParkLogged = true
+          logStatus(`paused - ${r.pending.length} frame(s) queued, syncing resumes on unpause`)
+        }
+        continue
+      }
       if (r.ws && !r.wsReady) continue
       if (r.wsReady) {
         for (const cf of fresh) sendSync(r, cf)
@@ -2104,7 +2212,33 @@ export function createEngine(deps: EngineDeps): Engine {
       const viaHttp = flushViaHttp(st, r)
       if (viaHttp) httpWork = (httpWork ?? Promise.resolve()).then(() => viaHttp)
     }
-    if (httpWork) void httpWork.catch((e) => logError("unpause drain error", (e as Error)?.message || e))
+    if (httpWork) void httpWork.catch((e) => logError("unpause drain error", (e)?.message || e))
+  }
+
+  /** A parked engine sends nothing, and the server pushes nothing to the
+   * plugin's socket (its status frames reach viewers only) - so an
+   * out-of-band unpause would go unnoticed until the next reconnect.
+   * While parked, a slow status-less empty sync asks the server; its ack
+   * carries the pause state and the ack handler reconciles (an empty sync
+   * is not refused by the pause gate: it carries no data and no status). */
+  const PARKED_PROBE_MS = 30000
+  const syncPaused = (st: SessionState) => {
+    for (const r of st.remotes.values()) {
+      if (r.frozenRemote) continue
+      if (!r.shareId || !r.secret) continue
+      const seq = ++nextSeq
+      wsSend(r, { op: "sync", items: [], status: undefined, seq })
+    }
+  }
+  const armParkedProbe = (st: SessionState) => {
+    if (st.parkedProbe || st.closed) return
+    st.parkedProbe = setInterval(() => syncPaused(st), PARKED_PROBE_MS)
+    if (debugEvents) log(`parked probe armed sid=${st.sid.slice(0, 18)}`)
+  }
+  const disarmParkedProbe = (st: SessionState) => {
+    if (!st.parkedProbe) return
+    clearInterval(st.parkedProbe)
+    st.parkedProbe = null
   }
 
   const scheduleFlush = (st: SessionState) => {
@@ -2405,9 +2539,15 @@ export function createEngine(deps: EngineDeps): Engine {
         const target = child.find((c) => String(c.data.id) === promptID)
         if (!target) continue
         const dmeta = ((target.data as any).metadata ??= {})
-        if (dmeta.toolCallID !== call.part.id) {
+        const parentMsgID = typeof call.parent.data?.id === "string" ? call.parent.data.id : undefined
+        if (dmeta.toolCallID !== call.part.id || dmeta.toolMessageID !== parentMsgID) {
           dmeta.toolCallID = call.part.id
           dmeta.toolSessionID = call.parent.sid
+          // the parent MESSAGE carrying the call: the viewer's
+          // back-to-parent lands on the exact card, cold child links
+          // included (the prompt's own body is the only thing a child
+          // page can rely on having loaded)
+          if (parentMsgID !== undefined) dmeta.toolMessageID = parentMsgID
           reEnqueueMessage(target)
         }
       }
@@ -2626,6 +2766,7 @@ export function createEngine(deps: EngineDeps): Engine {
     st.closed = true
     st.activated = false
     if (st.timer) clearTimeout(st.timer)
+    disarmParkedProbe(st)
     if (st.metaTimer) clearTimeout(st.metaTimer)
     if (st.completedTimer) {
       clearTimeout(st.completedTimer)
@@ -2993,6 +3134,14 @@ export function createEngine(deps: EngineDeps): Engine {
     if (!st) return
     if (info) enqueue(st, itemFor("session", stripLocalFacts(redact(info)), sid))
     if (t === "session.updated" && st.activated && !st.closed) {
+      // binding opts apply in all-mode too (manual mode does this at its
+      // own session.updated site): the dashboard writes the pause gate,
+      // TTL, auth and title into the binding's opts, and an all-mode
+      // engine that ignores them parks only server-side (423 nacks) with
+      // no local gate - nothing then cleared the nack flag on unpause,
+      // and the share stayed frozen until a reconnect
+      const flag = shareFlag(info)
+      if (flag.opts) applyOpts(st, flag.opts)
       chain = chain.then(() => refreshOptOuts(st)).catch(() => {})
     }
   }
@@ -3222,6 +3371,7 @@ export function createEngine(deps: EngineDeps): Engine {
           }
           if (st.timer) clearTimeout(st.timer)
           st.timer = null
+          disarmParkedProbe(st)
           for (const r of st.remotes.values()) {
             if (r.initTimer) {
               clearTimeout(r.initTimer)
