@@ -424,13 +424,20 @@ try {
     const d40c = await (await fetch(`${W1}/api/share/${g40.json.id}/data`)).json()
     ok("T40e cleared title leaves the envelope", d40c.title === undefined, JSON.stringify(d40c.title))
 
-    // pause: data writes refuse, status untouched, finalize stands down
+    // pause: data writes refuse, the page SAYS paused, finalize stands down
     const pz = await req(W1, "PATCH", `/api/share/${g40.json.id}`, { body: { secret: g40.json.secret, paused: true } })
     ok("T40f pause", pz.json?.paused === true, JSON.stringify(pz.json))
     const blocked = await req(W1, "POST", `/api/share/${g40.json.id}/sync`, { body: { secret: g40.json.secret, status: "completed", data: t40Items("paused edit") } })
     ok("T40g paused data write 423", blocked.status === 423, `${blocked.status}`)
     const d40d = await (await fetch(`${W1}/api/share/${g40.json.id}/data`)).json()
-    ok("T40h page untouched while paused", d40d.status === "live" && !JSON.stringify(d40d.data).includes("paused edit"), `${d40d.status}`)
+    ok("T40h page says paused, data untouched", d40d.status === "paused" && !JSON.stringify(d40d.data).includes("paused edit"), `${d40d.status}`)
+    // the parked plugin's probe (empty items, no status) is a READ while
+    // paused: answered with the pause state, no rev bump, no plugin contact
+    const probe40 = () => req(W1, "POST", `/api/share/${g40.json.id}/sync`, { body: { secret: g40.json.secret, data: [] } })
+    const pr1 = await probe40()
+    ok("T40h2 probe while paused answers paused:true as a read", pr1.status === 200 && pr1.json?.paused === true && pr1.json?.rev === d40d.rev && pr1.json?.probe === true, `${pr1.status} ${JSON.stringify(pr1.json)}`)
+    const pr1b = await probe40()
+    ok("T40h3 repeated probes never bump rev", pr1b.json?.rev === d40d.rev, `${pr1b.json?.rev} vs ${d40d.rev}`)
 
     // arm the finalize backstop (plugin-gone: attach then drop the socket)
     // and outlive it: the 2.4s suite finalize window must NOT flip a paused
@@ -442,9 +449,16 @@ try {
     ws40.close()
     await new Promise((r) => setTimeout(r, 3400))
     const d40e = await (await fetch(`${W1}/api/share/${g40.json.id}/data`)).json()
-    ok("T40i finalize stands down while paused", d40e.status === "live", `${d40e.status}`)
+    ok("T40i finalize stands down while paused", d40e.status === "paused", `${d40e.status}`)
 
-    ok("T40j unpause", (await req(W1, "PATCH", `/api/share/${g40.json.id}`, { body: { secret: g40.json.secret, paused: false } })).json?.paused === false)
+    const u40 = await req(W1, "PATCH", `/api/share/${g40.json.id}`, { body: { secret: g40.json.secret, paused: false } })
+    ok("T40j unpause returns to live", u40.json?.paused === false, `${u40.status} ${JSON.stringify(u40.json).slice(0, 140)}`)
+    const d40f = await (await fetch(`${W1}/api/share/${g40.json.id}/data`)).json()
+    ok("T40j2 unpause restores the live status", d40f.status === "live", `${d40f.status}`)
+    // the probe now reports the lift: this ack is what reconciles a parked
+    // plugin whose local gate still says paused (cleared out-of-band)
+    const pr2 = await probe40()
+    ok("T40j3 probe after unpause answers paused:false", pr2.status === 200 && pr2.json?.paused === false && pr2.json?.rev === d40f.rev, `${pr2.status} ${JSON.stringify(pr2.json)}`)
     ok("T40k writes resume after unpause", (await sync40(t40Items("live session title"))).status === 200)
     const meta40 = await req(W1, "GET", `/api/share/${g40.json.id}/meta`, { token: E })
     const m40 = meta40.json ?? {}

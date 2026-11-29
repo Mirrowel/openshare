@@ -188,8 +188,12 @@ try {
     "enroll-public": 50,
     "regression-tests": 50,
     "tui-flow-tests": 55,
-    "manual-engine1": 10,
-    "manual-engine2": 9,
+    // the engine shards run S9 (undo/revert) and S11-S16 (turn sockets,
+    // finalize, pause, out-of-band unpause): ~100-150s each. They used to
+    // be estimated at 9-10s because the shard gate excluded them and they
+    // ran zero checks
+    "manual-engine1": 110,
+    "manual-engine2": 150,
     "big-tests": 18,
     "v2-mock-tests": 35,
   }

@@ -54,8 +54,10 @@ const watchdog = setTimeout(() => {
 }, WATCHDOG_MS)
 
 const failures = []
+let checks = 0
 const T0 = Date.now()
 const check = (label, ok, detail) => {
+  checks++
   const mark = `+${((Date.now() - T0) / 1000).toFixed(1)}s`
   if (ok) console.log(`PASS ${label} [${mark}]`)
   else {
@@ -459,9 +461,13 @@ try {
   }
   } // end allmode shard
 
-  if (shardRuns("engine")) {
+  // the outer gate must open for the names the matrix actually passes
+  // (engine1/engine2): it used to test only the literal "engine", so BOTH
+  // engine shards ran zero checks and still reported "all checks passed"
+  // - S9-S16 were silently absent from every matrix run
   const engineA = SHARD === "all" || SHARD === "engine" || SHARD === "engine1"
   const engineB = SHARD === "all" || SHARD === "engine" || SHARD === "engine2"
+  if (engineA || engineB) {
   if (engineA) {
   // S9: undo tombstones — revert marks (viewer hides), the NEXT prompt
   // hard-deletes the reverted range (message.removed / part.removed).
@@ -866,7 +872,7 @@ try {
     const s15Project = join(s15Sandbox, "project")
     mkdirSync(s15Project, { recursive: true })
     const s15UrlFile = join(s15Sandbox, "share-url.txt")
-    const s15Serve = await startServe({ name: "paused", path: PKG }, s15Sandbox, s15Project, { OPENSHARE_URL_FILE: s15UrlFile })
+    const s15Serve = await startServe({ name: "paused", path: PKG }, s15Sandbox, s15Project, { OPENSHARE_URL_FILE: s15UrlFile, OPENSHARE_DEBUG_EVENTS: "1" })
     try {
       const sid = await createAndPrompt(s15Serve, "pause probe")
       const url = (await waitFor(() => readUrlFile(s15UrlFile), "S15: share created")).trim().split("\n").at(-1)
@@ -903,6 +909,10 @@ try {
       await promptSession(s15Serve, sid, "turn while paused")
       await sleep(3000) // past the turn-end flush: the gate must hold
       const frozen = await shareJson()
+      if (frozen.rev !== revBase) {
+        // content stayed (users unchanged) but a frame applied: show which
+        console.log(`  S15 plugin trace (rev moved ${revBase}->${frozen.rev} while paused):\n${(s15Serve.output?.() ?? "").split(/\r?\n/).filter((l) => /openshare/.test(l) && /frame:|send raw|send sync|nack|refused|paus|park|reconcil|ack/.test(l)).slice(-25).join("\n")}`)
+      }
       check("S15: page frozen while paused", frozen.rev === revBase && userCount(frozen) === usersBase, `rev ${frozen.rev} vs ${revBase}, users ${userCount(frozen)} vs ${usersBase}`)
       await patchOpts({ paused: undefined })
       const s15Unpause = await fetch(`${WORKER_URL}/api/share/${s15Entry?.id}`, {
@@ -911,10 +921,73 @@ try {
         body: JSON.stringify({ secret: s15Entry?.secret, paused: false }),
       })
       check("S15: unpause PATCH ok", s15Unpause.ok, `${s15Unpause.status}`)
-      const caughtUp = await waitForShareData(id, (p) => (userCount(p) > usersBase && p.rev > revBase ? p : undefined), "S15: backfill after unpause")
+      const caughtUp = await waitForShareData(id, (p) => (userCount(p) > usersBase && p.rev > revBase ? p : undefined), "S15: backfill after unpause").catch((e) => {
+        // the pause machinery is engine-internal: on failure, surface the
+        // plugin's own event trace so the cause is in the failure, not in
+        // a deleted sandbox
+        console.log(`  S15 plugin trace (pause-relevant):\n${(s15Serve.output?.() ?? "").split(/\r?\n/).filter((l) => /openshare/.test(l) && /paus|park|reconcil|nack|refused|probe|flush skip|frame:|send raw|opening|init/.test(l)).slice(-70).join("\n")}`)
+        throw e
+      })
       check("S15: unpause backfilled the paused turn", userCount(caughtUp) > usersBase && caughtUp.rev > revBase, `rev ${caughtUp.rev} vs ${revBase}, users ${userCount(caughtUp)} vs ${usersBase}`)
     } finally {
       await stopServe(s15Serve)
+    }
+  }
+
+  // S16: out-of-band unpause. The pause gate lives on the server AND in
+  // the plugin's local tiers; S15 clears both. Clearing ONLY the server
+  // (the osh console, a raw PATCH) used to leave the plugin parked
+  // forever - a live TUI never re-initializes, so it never learned the
+  // gate had lifted, and the share froze while the page said "live".
+  // The parked probe asks the server; its ack reconciles the local gate.
+  {
+    const s16Sandbox = join(suiteDir, "oobunpause")
+    const s16Project = join(s16Sandbox, "project")
+    mkdirSync(s16Project, { recursive: true })
+    const s16UrlFile = join(s16Sandbox, "share-url.txt")
+    const s16Serve = await startServe({ name: "oobunpause", path: PKG }, s16Sandbox, s16Project, { OPENSHARE_URL_FILE: s16UrlFile })
+    try {
+      const sid = await createAndPrompt(s16Serve, "oob unpause probe")
+      const url = (await waitFor(() => readUrlFile(s16UrlFile), "S16: share created")).trim().split("\n").at(-1)
+      const id = url.split("/").pop()
+      const shareJson = async () => (await (await fetch(`${WORKER_URL}/api/share/${id}/data`)).json())
+      const userCount = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "user").length
+      const base = await waitForShareData(id, (p) => (userCount(p) >= 1 ? p : undefined), "S16: baseline turn visible")
+      const revBase = base.rev
+      const usersBase = userCount(base)
+      const patchOpts = async (optsPatch) => {
+        const info = await (await httpGet(`${s16Serve.base}/session/${sid}`)).json()
+        const md = { ...(info.metadata ?? {}) }
+        const osh = { ...(md.openshare ?? {}), enabled: true }
+        const nextOpts = { ...(osh.opts ?? {}), ...optsPatch }
+        for (const k of Object.keys(nextOpts)) if (nextOpts[k] === undefined) delete nextOpts[k]
+        osh.opts = nextOpts
+        md.openshare = osh
+        await httpGet(`${s16Serve.base}/session/${sid}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ metadata: md }) })
+      }
+      const s16Info = await (await httpGet(`${s16Serve.base}/session/${sid}`)).json()
+      const s16Entry = s16Info?.metadata?.openshare?.servers?.[WORKER_URL]
+      const serverPatch = (paused) => fetch(`${WORKER_URL}/api/share/${s16Entry?.id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ secret: s16Entry?.secret, paused }) })
+      // pause BOTH tiers (the dashboard's full write)
+      await patchOpts({ paused: true })
+      check("S16: pause PATCH ok", (await serverPatch(true)).ok)
+      await sleep(600)
+      await promptSession(s16Serve, sid, "turn parked under pause")
+      await sleep(3000)
+      const parked = await shareJson()
+      check("S16: page frozen while paused", parked.rev === revBase && userCount(parked) === usersBase, `rev ${parked.rev} vs ${revBase}`)
+      // clear ONLY the server: the plugin's local tiers still say paused
+      check("S16: oob unpause PATCH ok", (await serverPatch(false)).ok)
+      // the parked probe fires within 30s; the ack reconciles + drains
+      const drained = await waitForShareData(id, (p) => (userCount(p) > usersBase && p.rev > revBase ? p : undefined), "S16: parked turn drains after out-of-band unpause")
+      check("S16: parked turn drained after oob unpause", userCount(drained) > usersBase && drained.rev > revBase, `rev ${drained.rev} vs ${revBase}, users ${userCount(drained)} vs ${usersBase}`)
+      // the reconcile persists the correction into the binding tier
+      await sleep(1500)
+      const reconciledInfo = await (await httpGet(`${s16Serve.base}/session/${sid}`)).json()
+      const reconciledPaused = reconciledInfo?.metadata?.openshare?.opts?.paused
+      check("S16: local gate reconciled (binding opts.paused cleared)", reconciledPaused === undefined, `opts.paused=${JSON.stringify(reconciledPaused)}`)
+    } finally {
+      await stopServe(s16Serve)
     }
   }
   } // end engineB
@@ -941,7 +1014,14 @@ if (failures.length) {
   clearTimeout(watchdog)
   process.exit(1)
 }
-console.log("\nall checks passed")
+// a shard that ran NOTHING is a broken shard, not a green one: the engine
+// gate once excluded both engine shards by name and they "passed" in 8s
+if (checks === 0) {
+  console.error(`\nNO CHECKS RAN for shard "${process.env.OPENSHARE_MANUAL_SHARD ?? "all"}" — the shard gate matches nothing (suite FAILED)`)
+  clearTimeout(watchdog)
+  process.exit(1)
+}
+console.log(`\nall ${checks} checks passed`)
 rmSync(suiteDir, { recursive: true, force: true })
 clearTimeout(watchdog)
 process.exit(0)
