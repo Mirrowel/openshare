@@ -59,3 +59,7 @@ openshare-*.html
 
 share-plugin/scripts/.tui-reactivity-*/
 share-plugin/scripts/.tui-probe/
+
+# all-mode CI surface: the plugin appends every created share URL to this file
+# in the session's working directory, so a session run from the repo lands it here
+openshare.urls.txt

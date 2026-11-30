@@ -470,6 +470,36 @@ try {
     ok("T40m cleanup", (await req(W1, "DELETE", `/api/share/${g40.json.id}`, { body: { secret: g40.json.secret } })).json?.ok === true)
   }
 
+  // T41 - a share BORN paused: the plugin's create carries the resolved
+  // pause when its local tier says paused. A share created (or re-created
+  // after a sweep) while paused must not be live - the parked probe would
+  // read the fresh share as an out-of-band unpause and publish what the
+  // pause was holding.
+  {
+    const ws41 = wsSession(W1, E)
+    await ws41.open()
+    ws41.send({ op: "init", create: { sessionID: "ses_t41", paused: true } })
+    const init41 = await ws41.wait("init")
+    ok("T41 create init-ok echoes paused", init41?.ok === true && init41.paused === true && init41.status === "paused", JSON.stringify(init41).slice(0, 160))
+    if (init41?.id) {
+      const d41 = await (await fetch(`${W1}/api/share/${init41.id}/data`)).json()
+      ok("T41a the page says paused from birth", d41.status === "paused", `${d41.status}`)
+      const blocked41 = await req(W1, "POST", `/api/share/${init41.id}/sync`, { body: { secret: init41.secret, status: "live", data: [{ type: "message", sessionID: "ses_t41", data: { id: "m41", type: "user", text: "held" } }] } })
+      ok("T41b writes are refused from birth", blocked41.status === 423, `${blocked41.status}`)
+      const u41 = await req(W1, "PATCH", `/api/share/${init41.id}`, { body: { secret: init41.secret, paused: false } })
+      const d41b = await (await fetch(`${W1}/api/share/${init41.id}/data`)).json()
+      ok("T41c unpause returns it to live", u41.json?.paused === false && d41b.status === "live", `${u41.status} ${d41b.status}`)
+      ok("T41d cleanup", (await req(W1, "DELETE", `/api/share/${init41.id}`, { body: { secret: init41.secret } })).json?.ok === true)
+    }
+    ws41.close()
+    // the REST create carries the pause too: a share born through
+    // POST /api/share while its plugin is paused is not live either
+    const rest41 = await req(W1, "POST", CREATE, { token: E, body: { sessionID: "ses_t41rest", paused: true } })
+    const d41r = rest41.json?.id ? await (await fetch(`${W1}/api/share/${rest41.json.id}/data`)).json() : {}
+    ok("T41e REST create honors paused", rest41.json?.ok === true && d41r.status === "paused", `${rest41.status} ${d41r.status}`)
+    if (rest41.json?.id) ok("T41f cleanup", (await req(W1, "DELETE", `/api/share/${rest41.json.id}`, { body: { secret: rest41.json.secret } })).json?.ok === true)
+  }
+
 
   // T23 - route shape: share-referencing paths need a real 32-hex id
   ok("T23 short id 404s", (await req(W1, "GET", `/api/share/${"a".repeat(31)}/data`)).status === 404)

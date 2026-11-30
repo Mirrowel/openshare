@@ -54,6 +54,12 @@ const waves = [
     suite("tui-flow-tests", 8890, false),
     suite("v2-mock-tests", 8910, true),
     suite("big-tests", 8990, false),
+    // no worker of its own: the message-index unit checks plus one Bun
+    // server on the block's base port
+    suite("index-tests", 9130, false),
+    // the paged read protocol on the worker (Bun in the quick gate): it
+    // seeds ~2 MB, so it keeps its own worker
+    suite("paging-tests", 9150, false),
   ],
 ]
 
@@ -62,10 +68,13 @@ const requested = process.argv.slice(2)
 // no args = the full matrix.
 //
 // Quick-gate backend swap: the curated run is the LOCAL DEV LOOP, so
-// auth-tests rides the portable Bun server there (boots in ~2s, no
-// wrangler). The full matrix keeps wrangler - the production runtime -
-// so workerd/KV/DO parity is checked before every push.
-const QUICK_ENV = { "auth-tests": { OPENSHARE_BACKEND: "bun" } }
+// auth-tests and paging-tests ride the portable Bun server there (boots
+// in ~2s, no wrangler). The full matrix keeps wrangler - the production
+// runtime - so workerd/KV/DO parity is checked before every push.
+const QUICK_ENV = {
+  "auth-tests": { OPENSHARE_BACKEND: "bun" },
+  "paging-tests": { OPENSHARE_BACKEND: "bun" },
+}
 const active = requested.length
   ? [waves.flatMap((w) => w).filter((s) => requested.includes(s.name)).map((s) => ({ ...s, env: { ...s.env, ...(QUICK_ENV[s.name] ?? {}) } }))]
   : waves
@@ -196,6 +205,8 @@ try {
     "manual-engine2": 150,
     "big-tests": 18,
     "v2-mock-tests": 35,
+    "index-tests": 8,
+    "paging-tests": 18,
   }
   const queue = active.flat().sort((a, b) => (costs[b.name] ?? 30) - (costs[a.name] ?? 30))
   const limit = Math.max(1, Number(process.env.OPENSHARE_MATRIX_CONCURRENCY) || 6)

@@ -1,0 +1,219 @@
+// Paged-read suite: the long-session read protocol against the real
+// backend - page budgets, the cursor walk, seek and forward pages, the
+// per-session index, an unknown session, previews, tombstones through
+// `since`. Pure HTTP; wrangler dev (default) or the portable Bun server
+// (OPENSHARE_BACKEND=bun / argv "bun") for parity.
+//
+// Run: npm run test:paging  (own worker: it seeds ~2 MB)
+
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { pageBudget } from "../../tools/share-index.mjs"
+import {
+  CREATE_TOKEN,
+  WORKER_PORT,
+  killPortOwners,
+  killWranglerSuites,
+  startBunServer,
+  startWorker,
+  waitFor,
+} from "./suite-lib.mjs"
+
+const BACKEND = process.env.OPENSHARE_BACKEND === "bun" || process.argv.includes("bun") ? "bun" : "wrangler"
+const startBackend = (dir) => (BACKEND === "bun" ? startBunServer(dir, { port: WORKER_PORT }) : startWorker(dir))
+
+const SUITE = BACKEND === "bun" ? "paging(bun)" : "paging"
+let passed = 0
+let failed = 0
+const failures = []
+
+function ok(name, cond, detail = "") {
+  if (cond) {
+    passed++
+    console.log(`  ok  ${name}`)
+  } else {
+    failed++
+    failures.push(`${name}${detail ? ` - ${detail}` : ""}`)
+    console.log(`FAIL  ${name}${detail ? ` - ${detail}` : ""}`)
+  }
+}
+
+async function req(url, method, path, { token, body, timeoutMs = 30000 } = {}) {
+  const headers = { "content-type": "application/json" }
+  if (token) headers.authorization = `Bearer ${token}`
+  const r = await fetch(url + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  let json = null
+  try { json = await r.json() } catch {}
+  return { status: r.status, json }
+}
+
+const CREATE = "/api/share/00" // hex-suffix route; bare /api/share 404s
+const ROOT = "ses_paging_root"
+const CHILD = "ses_paging_child"
+const ROOT_MSGS = 400
+const CHILD_MSGS = 12
+// ~4.5 KB per body: 400 messages is ~1.8 MB, past every budget so each
+// named budget binds on its own page
+const BODY = "the paged reader walks an ordered index and fetches bodies per page ".repeat(56)
+
+const idOf = (i) => `msg_pg_${String(i).padStart(4, "0")}`
+const rootIds = Array.from({ length: ROOT_MSGS }, (_, i) => idOf(i))
+
+const suiteDir = mkdtempSync(join(tmpdir(), "openshare-paging-"))
+let worker
+
+try {
+  console.log(`[${SUITE}] starting ${BACKEND} backend:`)
+  worker = await startBackend(suiteDir)
+  const W = worker.url
+
+  // ---- P1 seed: a root with 400 messages and a child with 12 ------------
+  const created = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: ROOT } })
+  ok("P1 share created", created.json?.ok === true && typeof created.json?.secret === "string", JSON.stringify(created.json).slice(0, 160))
+  const ID = created.json?.id ?? ""
+  const SECRET = created.json?.secret ?? ""
+  const items = [{ type: "session", sessionID: ROOT, data: { id: ROOT, title: "paging", time: { created: 0 } } }, { type: "session", sessionID: CHILD, data: { id: CHILD, title: "child", parentID: ROOT, time: { created: 0 } } }]
+  for (let i = 0; i < ROOT_MSGS; i++) {
+    const user = i % 2 === 0
+    // one assistant message spawns the child: its index tuple must carry
+    // the call as `[partID, childID]`, the link a child deleted on the
+    // client still has (its own prompts cannot be stamped)
+    const spawn = i === 7 ? [{ type: "tool", id: "prt_pg_spawn", name: "subagent", state: { status: "completed", input: {}, output: "", metadata: { sessionID: CHILD } } }] : []
+    items.push({ type: "message", sessionID: ROOT, data: user ? { id: idOf(i), type: "user", time: { created: i + 1 }, text: `  Prompt ${i}: ${BODY}  ` } : { id: idOf(i), type: "assistant", time: { created: i + 1 }, content: [{ type: "text", text: `Answer ${i}: ${BODY}` }, ...spawn] } })
+  }
+  for (let i = 0; i < CHILD_MSGS; i++) items.push({ type: "message", sessionID: CHILD, data: { id: `msg_pg_child_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i + 1 }, ...(i % 2 ? { content: [{ type: "text", text: `child answer ${i}` }] } : { text: `child prompt ${i}` }) } })
+  // the plugin's frame budget: min(200 items, 512 KB)
+  let syncRev = 0
+  let syncFail = 0
+  for (let i = 0; i < items.length; i += 90) {
+    const r = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: items.slice(i, i + 90), status: "live" } })
+    if (r.json?.ok !== true) syncFail++
+    else syncRev = r.json.rev
+  }
+  ok("P1 seeded through chunked syncs", syncFail === 0 && syncRev > 0, `${syncFail} failed chunks, rev ${syncRev}`)
+
+  const page = async (query) => {
+    const r = await req(W, "GET", `/api/share/${ID}/data?paged=1${query}`)
+    return { status: r.status, json: r.json, bytes: JSON.stringify(r.json?.data ?? []).length }
+  }
+  const first = await page("&budget=first")
+  const idx = first.json?.index?.messages ?? {}
+  ok("P2 first page answers the paged envelope with every session's index", first.status === 200 && Array.isArray(idx[ROOT]) && idx[ROOT].length === ROOT_MSGS && Array.isArray(idx[CHILD]) && idx[CHILD].length === CHILD_MSGS && Array.isArray(first.json?.index?.skeleton) && first.json.total === ROOT_MSGS, `${first.status} root=${idx[ROOT]?.length} child=${idx[CHILD]?.length} total=${first.json?.total}`)
+  const slack = 8192
+  ok("P2 the first budget binds: about one screen, not the whole share", first.json.data.length > 0 && first.json.data.length < ROOT_MSGS / 2 && first.bytes <= pageBudget("first").bytes + slack, `${first.json.data?.length} items, ${first.bytes} bytes`)
+  ok("P2 the first page is the newest: it ends with the last message", first.json.data?.at(-1)?.data?.id === idOf(ROOT_MSGS - 1) && typeof first.json.cursor === "number" && first.json.cursor > 0, `last=${first.json.data?.at(-1)?.data?.id} cursor=${first.json.cursor}`)
+
+  // ---- P3 named budgets: each page stays inside its own -----------------
+  const chunk = await page("&budget=chunk")
+  const bulk = await page("")
+  ok("P3 chunk and bulk pages stay inside their budgets and grow with them", chunk.bytes <= pageBudget("chunk").bytes + slack && bulk.bytes <= pageBudget().bytes + slack && chunk.bytes > first.bytes && bulk.bytes > chunk.bytes, `first=${first.bytes} chunk=${chunk.bytes} bulk=${bulk.bytes}`)
+
+  // ---- P4 the cursor walk: every message exactly once -------------------
+  const seen = new Set()
+  let dups = 0
+  let cursor = first.json.cursor
+  let pages = 1
+  let oversized = 0
+  let ordered = true
+  const take = (list) => {
+    let prev = -1
+    for (const it of list) {
+      const id = it.data?.id
+      if (!rootIds.includes(id)) continue
+      if (seen.has(id)) dups++
+      seen.add(id)
+      const n = Number(id.slice(7))
+      if (n < prev) ordered = false
+      prev = n
+    }
+  }
+  take(first.json.data)
+  while (cursor !== null && pages < 60) {
+    const p = await page(`&budget=chunk&cursor=${cursor}`)
+    if (p.status !== 200) break
+    if (p.bytes > pageBudget("chunk").bytes + slack) oversized++
+    take(p.json.data)
+    cursor = p.json.cursor
+    pages++
+  }
+  ok("P4 the walk reaches every root message exactly once", seen.size === ROOT_MSGS && dups === 0, `${seen.size}/${ROOT_MSGS} seen, ${dups} duplicates over ${pages} pages`)
+  ok("P4 every walk page honors the chunk budget; pages run oldest to newest", oversized === 0 && ordered, `${oversized} oversized pages, ordered=${ordered}`)
+
+  // ---- P5 seek and forward pages -----------------------------------------
+  const at = 200
+  const seek = await page(`&budget=chunk&at=${at}`)
+  const seekIds = (seek.json.data ?? []).map((it) => it.data?.id).filter((id) => rootIds.includes(id))
+  ok("P5 a seek page ends exactly at the target position", seek.status === 200 && seekIds.length > 0 && seekIds.at(-1) === idOf(at - 1) && seekIds.every((id, i, a) => i === 0 || Number(id.slice(7)) === Number(a[i - 1].slice(7)) + 1) && seek.json.data?.at(-1)?.data?.id === idOf(at - 1), `last=${seekIds.at(-1)} n=${seekIds.length}`)
+  const fwd = await page(`&budget=chunk&dir=after&cursor=${at}`)
+  const fwdIds = (fwd.json.data ?? []).map((it) => it.data?.id).filter((id) => rootIds.includes(id))
+  ok("P5 a forward page starts right after the cursor", fwd.status === 200 && fwdIds[0] === idOf(at) && fwdIds.every((id, i, a) => i === 0 || Number(id.slice(7)) === Number(a[i - 1].slice(7)) + 1), `first=${fwdIds[0]} n=${fwdIds.length}`)
+
+  // ---- P6 another session's first page carries only its own index -------
+  const child = await page(`&budget=first&session=${CHILD}`)
+  const childKeys = Object.keys(child.json?.index?.messages ?? {})
+  ok("P6 a named session's first page carries its own index only", child.status === 200 && childKeys.length === 1 && childKeys[0] === CHILD && child.json.total === CHILD_MSGS && (child.json.data ?? []).every((it) => it.sessionID === CHILD || it.data?.sessionID === CHILD) && child.json.data?.at(-1)?.data?.id === `msg_pg_child_${CHILD_MSGS - 1}`, `keys=${childKeys.join(",")} total=${child.json?.total}`)
+  ok("P6 the child's page ends exhausted (all 12 fit one page)", child.json.cursor === null && child.json.data?.length === CHILD_MSGS, `cursor=${child.json.cursor} n=${child.json.data?.length}`)
+
+  // ---- P7 an unknown session is an empty page, not an error --------------
+  const UNKNOWN = "ses_paging_unknown"
+  const unknown = await page(`&session=${UNKNOWN}`)
+  ok("P7 an unknown session answers an empty page with an empty index of its own", unknown.status === 200 && Array.isArray(unknown.json?.data) && unknown.json.data.length === 0 && unknown.json.cursor === null && JSON.stringify(unknown.json?.index?.messages?.[UNKNOWN]) === "[]", `${unknown.status} ${JSON.stringify(unknown.json).slice(0, 160)}`)
+  const still = await page("&budget=first")
+  ok("P7 the unknown session left the share's index intact", still.json?.index?.messages?.[ROOT]?.length === ROOT_MSGS && still.json?.index?.messages?.[CHILD]?.length === CHILD_MSGS, `${still.json?.index?.messages?.[ROOT]?.length}`)
+
+  // ---- P8 previews ride the index for user messages ---------------------
+  const t0 = idx[ROOT][0]
+  ok("P8 a user tuple carries a collapsed 120-character preview; an assistant tuple stays 5-slot", Array.isArray(t0) && t0.length === 6 && t0[5] === `Prompt 0: ${BODY}`.slice(0, 120).replace(/\s+/g, " ").trim().slice(0, 120) && idx[ROOT][1].length === 5, JSON.stringify(t0?.slice(0, 6)).slice(0, 200))
+  // the spawning call: `[partID, childID]` at slot 6, after a null
+  // placeholder, on the one assistant message that spawns the child
+  const spawnTuple = idx[ROOT].find((t) => t[0] === idOf(7))
+  ok("P8 a message that spawns a child carries the call as [partID, childID] in its tuple", Array.isArray(spawnTuple) && spawnTuple.length === 7 && spawnTuple[5] === null && JSON.stringify(spawnTuple[6]) === JSON.stringify([["prt_pg_spawn", CHILD]]), JSON.stringify(spawnTuple))
+  ok("P8 an assistant message without spawning calls has no task slot", idx[ROOT].filter((t) => t[3] === "assistant" && t[0] !== idOf(7)).every((t) => t[6] === undefined), `${idx[ROOT].filter((t) => t[3] === "assistant" && t[0] !== idOf(7)).length} assistant tuples`)
+
+  // ---- P9 a tombstone reaches delta readers without an index ------------
+  const victim = idOf(6)
+  const tb = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, status: "live", data: [{ type: "message", del: true, sessionID: ROOT, data: { id: victim } }] } })
+  const delta = await req(W, "GET", `/api/share/${ID}/data?paged=1&since=${syncRev}`)
+  const deltaIds = (delta.json?.data ?? []).map((it) => `${it.del ? "!" : ""}${it.data?.id}`)
+  ok("P9 a since-read after a tombstone carries it and no index", tb.json?.ok === true && delta.status === 200 && deltaIds.includes(`!${victim}`) && delta.json?.index === undefined, `${delta.status} ${deltaIds.join(",")}`)
+  const after = await page("&budget=first")
+  ok("P9 the index no longer lists the deleted message", after.json?.index?.messages?.[ROOT]?.length === ROOT_MSGS - 1 && !(after.json?.index?.messages?.[ROOT] ?? []).some((t) => t[0] === victim), `${after.json?.index?.messages?.[ROOT]?.length}`)
+
+  // ---- P10 the TTL runs from the last write -----------------------------
+  // the sweep prunes on lastActive + ttl; the reported expiry must say
+  // the same, or the console and the CLI show a date that never moves
+  const meta1 = (await req(W, "GET", `/api/share/${ID}/meta`, { token: CREATE_TOKEN })).json?.expiresAt ?? 0
+  await new Promise((r) => setTimeout(r, 1100))
+  await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, status: "live", data: [{ type: "message", sessionID: ROOT, data: { id: "msg_pg_ttl", type: "assistant", time: { created: ROOT_MSGS + 2 }, content: [{ type: "text", text: "still here" }] } }] } })
+  const meta2 = (await req(W, "GET", `/api/share/${ID}/meta`, { token: CREATE_TOKEN })).json?.expiresAt ?? 0
+  ok("P10 a write moves the reported expiry (TTL from the last write, not from creation)", meta1 > Date.now() && meta2 - meta1 >= 1000, `${meta1} -> ${meta2}`)
+
+  // ---- P11 cleanup ------------------------------------------------------
+  const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
+  ok("P11 share deleted", del.json?.ok === true || del.status === 200)
+} catch (e) {
+  failed++
+  failures.push(`suite crashed: ${e?.stack || e}`)
+  console.log(`CRASH ${e?.stack || e}`)
+  const tail = worker?.output?.() ?? ""
+  if (tail) console.log(`--- backend tail ---\n${tail.slice(-3000)}`)
+} finally {
+  try { worker?.kill() } catch {}
+  await waitFor(async () => false, "settle", 1000).catch(() => {})
+  if (BACKEND === "wrangler") killWranglerSuites(WORKER_PORT)
+  else killPortOwners(WORKER_PORT)
+  try { rmSync(suiteDir, { recursive: true, force: true }) } catch {}
+}
+
+console.log(`\n[${SUITE}] ${passed} passed, ${failed} failed`)
+if (failures.length) {
+  console.log("failures:")
+  for (const f of failures) console.log("  - " + f)
+  process.exit(1)
+}

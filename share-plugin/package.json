@@ -80,8 +80,11 @@
     "test:server-enroll": "node scripts/enroll-tests.mjs --backend bun",
     "test:enroll": "node scripts/enroll-tests.mjs",
     "test:fanout": "node scripts/fanout-tests.mjs",
+    "test:index": "node scripts/index-tests.mjs",
+    "test:paging": "node scripts/paging-tests.mjs",
+    "test:server-paging": "node scripts/paging-tests.mjs bun",
     "test": "node scripts/run-matrix.mjs",
-    "test:quick": "node scripts/run-matrix.mjs manual-core regression-tests tui-flow-tests v2-mock-tests auth-tests",
+    "test:quick": "node scripts/run-matrix.mjs manual-core regression-tests tui-flow-tests v2-mock-tests auth-tests index-tests paging-tests",
     "test:cli": "node scripts/cli-test.mjs"
   },
   "devDependencies": {

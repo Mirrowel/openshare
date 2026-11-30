@@ -554,10 +554,27 @@ try {
     { id: "msg_child_cont", type: "user", time: { created: tCont }, text: "continue: summarize findings so far" },
     { id: "msg_child_p2", type: "user", time: { created: tP2 }, text: CALL2_PROMPT },
   ])
+  // a session this parent did NOT start through a task call: the Magic
+  // Context dreamer's sessions carry the same parentID and must stay off
+  // the share (95 of 104 "subagents" on one real share were these)
+  const DREAM = "ses_v2mock_dream1"
+  mock3.store.sessions.set(DREAM, {
+    ...mock3.sessionInfo(),
+    id: DREAM,
+    title: "magic-context-dream-map-memories",
+    parentID: mock3.SID,
+  })
+  mock3.store.messages.set(DREAM, [
+    { id: "msg_dream_1", type: "user", time: { created: tCall1 + 1000 }, text: "map these memories" },
+    { id: "msg_dream_2", type: "assistant", time: { created: tCall1 + 1500 }, text: "<mappings/>" },
+  ])
   mock3.script(200, mock3.event("session.created"))
   // the child's messages ride its own content events in a real v2 host -
   // one synthetic nudge makes the adapter refresh(CHILD) and pull the list
   mock3.script(300, { ...mock3.event("session.created"), data: { ...mock3.event("session.created").data, sessionID: CHILD } })
+  // the dream session announces itself the same way a real child does
+  mock3.script(320, { ...mock3.event("session.created"), data: { ...mock3.event("session.created").data, sessionID: DREAM } })
+  mock3.script(340, { ...mock3.event("session.message.updated"), data: { ...mock3.event("session.message.updated").data, sessionID: DREAM } })
   mock3.script(400, async () => {
     const flag = { openshare: { enabled: true } }
     mock3.store.sessions.get(mock3.SID).metadata = { ...flag }
@@ -585,7 +602,54 @@ try {
       && stamped.p2?.metadata?.toolCallID === "tool_task_2"
       && stamped.cont?.metadata?.toolCallID === undefined,
     `${stamped.p1?.metadata?.toolCallID ?? "-"} / ${stamped.p2?.metadata?.toolCallID ?? "-"} / cont=${stamped.cont?.metadata?.toolCallID ?? "-"}`)
+  // the task-named child is on the share in full (confirmation loaded it
+  // from the host); the parentID-only session is absent, item and messages
+  const shareBody = await (await httpGet(`${WORKER_URL}/api/share/${(await adminShares(WORKER_URL)).find((s) => s.sessionID === mock3.SID).id}/data`)).json()
+  const childSessions = (shareBody.data ?? []).filter((i) => i.type === "session" && i.data?.parentID === mock3.SID).map((i) => i.data.id)
+  const dreamItems = (shareBody.data ?? []).filter((i) => (i.sessionID ?? i.data?.sessionID) === DREAM || i.data?.id === DREAM)
+  check("M4: a parentID-only session (no task call) stays off the share",
+    childSessions.includes(CHILD) && !childSessions.includes(DREAM) && dreamItems.length === 0,
+    `children on share: ${JSON.stringify(childSessions)}; dream items: ${dreamItems.length}`)
   await dispose3?.()
+
+  // M5: the same rule in ALL-mode (the single-file v2 build: every session
+  // is shared, no TUI). M4 runs manual mode, where unknown sids are simply
+  // dropped - in all-mode a parentID-only session slipped in through its
+  // first MESSAGE event: session.created was dropped, but message.updated
+  // optimistically created a standalone share for the dreamer.
+  const mock4 = makeMockV2Host()
+  const DREAM2 = "ses_v2mock_dream_all"
+  // urlFile "none" (URL_FILE_NONE): this engine runs in the SUITE process,
+  // so the default URL file would land in the repo's working directory
+  mock4.context.options = { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, shareMode: "all", urlFile: "none" }
+  // created after the engine's boot, so all-mode shares the parent (a
+  // pre-existing session is retired there unless flagged)
+  const born = Date.now() + 60000
+  mock4.store.sessions.set(mock4.SID, { ...mock4.sessionInfo(), metadata: {}, time: { created: born } })
+  mock4.store.sessions.set(DREAM2, { ...mock4.sessionInfo(), id: DREAM2, title: "dreamer session", parentID: mock4.SID, time: { created: born } })
+  mock4.store.messages.set(mock4.SID, [mock4.userMessage(), mock4.assistantMessage("parent work")])
+  mock4.store.messages.set(DREAM2, [{ id: "msg_dream_all_1", type: "user", time: { created: born + 1000 }, text: "map these memories" }])
+  mock4.script(200, mock4.event("session.created"))
+  // the dreamer's message event FIRST (the order that exposed the hole),
+  // then its session event, then another message
+  mock4.script(300, { ...mock4.event("session.message.updated"), data: { ...mock4.event("session.message.updated").data, sessionID: DREAM2 } })
+  mock4.script(320, { ...mock4.event("session.created"), data: { ...mock4.event("session.created").data, sessionID: DREAM2 } })
+  mock4.script(500, { ...mock4.event("session.message.updated"), data: { ...mock4.event("session.message.updated").data, sessionID: DREAM2 } })
+  const dispose4 = await createV2ServerSetup()(mock4.context)
+  // all-mode is really active: the parent, born after boot, gets its share
+  const parentList = await waitFor(async () => {
+    const l = (await adminShares(WORKER_URL)).filter((s) => s.sessionID === mock4.SID)
+    return l.length === 1 ? l : false
+  }, "M5: all-mode shares the parent", 45000)
+  // time for a bogus dreamer share to appear, if the hole were open
+  await new Promise((r) => setTimeout(r, 3000))
+  const dreamShares = (await adminShares(WORKER_URL)).filter((s) => s.sessionID === DREAM2)
+  check("M5 (all-mode): a parentID-only session never gets a share of its own", dreamShares.length === 0,
+    `dreamer shares: ${JSON.stringify(dreamShares.map((s) => s.id))}`)
+  const parentBody = await (await httpGet(`${WORKER_URL}/api/share/${parentList[0].id}/data`)).json()
+  const dreamInParent = (parentBody.data ?? []).filter((i) => (i.sessionID ?? i.data?.sessionID) === DREAM2 || i.data?.id === DREAM2)
+  check("M5 (all-mode): its messages never ride the parent's share either", dreamInParent.length === 0, `dream items on the parent share: ${dreamInParent.length}`)
+  await dispose4?.()
 } catch (error) {
   console.error("SUITE ERROR:", error.message)
   failures.push(`suite-error: ${error.message}`)
