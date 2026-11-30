@@ -29,14 +29,15 @@ import { ProviderIcon } from "@opencode/ui/provider-icon"
 import { DateTime } from "luxon"
 import { Title } from "@solidjs/meta"
 import { Icon } from "@opencode/ui/icon"
-import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show, untrack } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import { useShareSource, isEmbeddedShare, type Branding, type SubRoute } from "./data-source"
-import { buildTurns, leaderOf, groupOfLeader } from "./turns"
+import { buildTurns, leaderOf, groupOfLeader, turnLabel } from "./turns"
 import { copySessionMarkdown } from "./copy-markdown"
 import { downloadSessionExport } from "./export-session"
 import { SearchControl } from "./search-palette"
+import { clearHistoryNotice, historyFailureNotice, historyNotice, setHistoryNotice } from "./history-notice"
 import { searchQuery, setSearchQuery } from "./search-state"
 import { useSessionSections } from "./views/session-data"
 import { BrandMark, TranscriptMenuCore } from "./views/chrome"
@@ -50,7 +51,7 @@ import { promptNavKey, registerPromptNav } from "./prompt-nav"
 import { findParentTurn, parentHash } from "./parent-link"
 import { createMediaQuery } from "@solid-primitives/media"
 import { InfoPanel } from "./views/info-panel"
-import { findView, resolveSessionID, applyCodeSurface } from "./views/registry"
+import { findView, resolveSessionID, resolveSubSession, applyCodeSurface } from "./views/registry"
 import { setVendoredData } from "./views/vendored-part"
 
 // full-page views (everything except classic/reader, which live in the
@@ -68,22 +69,34 @@ function FullPageView(props: {
   // standalone conversation entry applies it itself
   createEffect(() => applyCodeSurface(view()?.codeSurface === true))
   const sessionID = createMemo(() => resolveSessionID(props.source.data(), props.sub()))
-  setVendoredData(props.source.data(), {
-    sessionHref: (id, anchor) => subHref(props.source, id, anchor),
-    navigateToSession: (id, anchor) => {
-      const href = subHref(props.source, id, anchor)
-      if (!href) return
-      scrollMemory.set(location.pathname, window.scrollY)
-      window.history.pushState({}, "", href)
-      window.dispatchEvent(new PopStateEvent("popstate"))
-    },
+  // tracked: the vendored cards read the document through a signal, so
+  // every fold (a page, a delta) reaches them
+  createEffect(() =>
+    setVendoredData(props.source.data(), {
+      sessionHref: (id, anchor) => subHref(props.source, id, anchor),
+      navigateToSession: (id, anchor) => {
+        const href = subHref(props.source, id, anchor)
+        if (!href) return
+        scrollMemory.set(location.pathname, window.scrollY)
+        window.history.pushState({}, "", href)
+        window.dispatchEvent(new PopStateEvent("popstate"))
+      },
+    }),
+  )
+  // a view is mounted per (view, session): a skin builds its section
+  // model and its window cache prefix from the session id it is handed,
+  // once - so switching root -> subagent in-page must re-create it, the
+  // same way the classic column is keyed per session
+  const viewKey = createMemo(() => {
+    const v = view()
+    return v ? `${v.id}\u0000${sessionID()}` : undefined
   })
   return (
     <>
-      <Show when={view()} keyed>
-        {(entry) => (
+      <Show when={viewKey()} keyed>
+        {(key) => (
           <Dynamic
-            component={entry.component as any}
+            component={findView(String(key).split("\u0000")[0])!.component as any}
             {...({
               get data() {
                 return props.source.data()
@@ -257,19 +270,15 @@ function SessionView(props: {
   sub: () => SubRoute | undefined
 }) {
   // resolve which session this page renders (main or a subagent). A
-  // session-id route resolves by identity (stable); the legacy numeric
-  // route resolves against children()'s load-dependent order
+  // session-id route resolves by identity (stable, against the session
+  // item); the legacy numeric route resolves against children()'s
+  // load-dependent order - one resolver for every view
   // (the subagent label rewrite lives in fold() now - every entry
   // inherits it there, not just whichever mounts this component)
   const target = createMemo(() => {
     const data = props.data
-    const subs = children(data)
-    const n = props.sub()
-    if (n == null) return { sessionID: data.sessionID, isSub: false }
-    const hit = typeof n === "string" ? subs.find((s) => s.sessionID === n) : subs.find((s) => s.index === n)
-    return hit
-      ? { sessionID: hit.sessionID, isSub: true }
-      : { sessionID: data.sessionID, isSub: false }
+    const hit = resolveSubSession(data, props.sub())
+    return hit ? { sessionID: hit.sessionID, isSub: true } : { sessionID: data.sessionID, isSub: false }
   })
   const match = createMemo(() => {
     const idx = props.data.session.findIndex((s: any) => s.id === target().sessionID)
@@ -313,20 +322,33 @@ function SessionView(props: {
               // offline snapshots cannot rely on clicking through the whole
               // transcript: everything starts open so the record reads as one
               const autoExpandOpen = (tool: { name: string }) => props.settings.autoExpand.includes(tool.name)
-              const firstUserMessage = createMemo(() => {
+              // the turn the narrow paged view OPENS on when the reader has
+              // not picked one. Resolved once per session, then frozen:
+              // the oldest turn of a paged share is a placeholder until its
+              // page loads (opening on it mounts a BLANK page whose fill
+              // then walks the whole history), so the fallback is the newest
+              // turn - and a fallback that kept following the turn list
+              // re-keyed the view onto the oldest turn the moment a search
+              // or a fill landed that page, mid-read
+              let defaultSession: string | undefined
+              let defaultTurn: string | undefined
+              const defaultTurnId = createMemo<string | undefined>(() => {
+                const sid = sessionID()
+                if (sid !== defaultSession) {
+                  defaultSession = sid
+                  defaultTurn = undefined
+                }
+                if (defaultTurn) return defaultTurn
+                // tracked until resolved, so a turn list that arrives after
+                // the first frame still resolves it
                 const turns = userTurns()
-                const first = turns.at(0)
-                if (!first) return first
-                // the oldest turn of a paged share is a placeholder until
-                // its page loads: the narrow paged view opens on this
-                // default and would mount a BLANK page whose fill then
-                // walks the whole history. Fall back to the newest turn
-                // (the desktop's boot position is the end anyway; the
-                // scroll spy corrects the active row on the first event)
-                const unloaded = props.source.unloaded?.(sessionID()) ?? []
-                return unloaded.includes(first.id) ? turns.at(-1) : first
+                if (!turns.length) return undefined
+                const unloaded = untrack(() => props.source.unloaded?.(sid) ?? [])
+                const first = turns[0]
+                defaultTurn = unloaded.includes(first.id) ? turns.at(-1)!.id : first.id
+                return defaultTurn
               })
-              const activeMessage = createMemo(() => userTurns().find((m: any) => m.id === store.messageId) ?? firstUserMessage())
+              const activeMessage = createMemo(() => userTurns().find((m: any) => m.id === store.messageId) ?? userTurns().find((m: any) => m.id === defaultTurnId()))
               function setActiveMessage(message: any) {
                 setStore("messageId", message ? message.id : undefined)
               }
@@ -340,7 +362,32 @@ function SessionView(props: {
               // resolves via the plugin's metadata.sessionID stamp on task
               // tool parts; the back chip and the nav's parent row return
               // to EXACTLY this turn
-              const parentTurn = () => findParentTurn(props.data, sessionID(), info()?.parentID)
+               const parentTurn = () => findParentTurn(props.data, sessionID(), info()?.parentID)
+               // a long child page loads only its newest page, and the
+               // back-link stamp sits on its FIRST prompt: history still
+               // unloaded and no link yet means the stamp is simply not in
+               // view - bring in the oldest page once; the chip appears
+               // when the stamped prompt lands
+               // bring one turn's body in. Another loader can hold the
+               // session at that moment (the shell's first-page fetch on a
+               // cold child page, the palette's walk): "already in flight"
+               // then waits for that page and asks again - a turn must
+               // never stay blank, or a back chip never appear, because its
+               // first ask was busy
+               const pageIn = (sid: string, toward: string, attempt = 0) => {
+                 void props.source.loadOlder?.(sid, toward).catch((e: unknown) => {
+                   if (attempt < 100 && /in flight/.test(String((e as Error)?.message ?? e))) setTimeout(() => pageIn(sid, toward, attempt + 1), 100)
+                 })
+               }
+                const askedOldest = new Set<string>()
+                createEffect(() => {
+                  const child = sessionID()
+                  if (child === props.data.sessionID || askedOldest.has(child) || parentTurn()) return
+                  const unloaded = props.source.unloaded?.(child) ?? []
+                  if (!unloaded.length) return
+                  askedOldest.add(child)
+                  pageIn(child, unloaded[0])
+                })
               // arriving at the parent page with #<messageID> (the
               // turn-anchored return) jumps to that turn
               const hashJump = () => {
@@ -367,12 +414,15 @@ function SessionView(props: {
               window.addEventListener("popstate", onHashNav)
               onCleanup(() => window.removeEventListener("popstate", onHashNav))
               queueMicrotask(hashJump)
-              const focusTurn = (i: number) => {
-                const m = userTurns()[i]
-                if (!m) return
-                setActiveMessage(m)
-                setFocused(true)
-              }
+               const focusTurn = (i: number) => {
+                 const m = userTurns()[i]
+                 if (!m) return
+                 setActiveMessage(m)
+                 setFocused(true)
+                 // a turn whose body is not loaded pages in; the overlay is
+                 // keyed on the turn, so its rows appear under the reader
+                  if ((props.source.unloaded?.(sessionID()) ?? []).includes(m.id)) pageIn(sessionID(), m.id)
+               }
               // the active turn's index among the turns, computed ONCE per
               // change: the nav reads it six times per turn row, so an
               // unmemoized findIndex there is quadratic in the turn count
@@ -466,6 +516,10 @@ function SessionView(props: {
               // (survives session renames); sub pages always use their own
               const overrideTitle = () => (!isSub() ? props.source.title?.() : undefined)
               const displayTitle = () => overrideTitle() ?? stripSubagentSuffix(info().title ?? "")
+              // a bulk reader's failure, shown in the title block (shared
+              // with the other views): a copy or export that could not load
+              // the whole history says so instead of handing over a
+              // truncated transcript
               const title = () => (
                 <div class="flex flex-col gap-2">
                   {/* line 1: version, model, date */}
@@ -523,6 +577,18 @@ function SessionView(props: {
                       </button>
                     </Show>
                   </div>
+                  <Show when={historyNotice()}>
+                    <div role="alert" class="text-left text-12-regular text-text-base bg-surface-raised-base px-2 py-1">
+                      {historyNotice()}
+                      <button
+                        type="button"
+                        class="ml-2 bg-transparent border-none p-0 cursor-pointer text-12-regular text-text-weak hover:text-text-strong"
+                        onClick={clearHistoryNotice}
+                      >
+                        dismiss
+                      </button>
+                    </div>
+                  </Show>
                 </div>
               )
 
@@ -574,13 +640,18 @@ function SessionView(props: {
               const reasoningMode = () => (props.settings.reasoningOpen ? "full" : "compact")
               const timelineDoc = () => {
                 if (!searching()) return document()
-                // while searching, drop whole unmatched GROUPS: a matched
-                // burst keeps all its prompts (display stays per-message)
-                const matched = new Set(filtered().map((m: any) => m.id))
-                return {
-                  ...document(),
-                  messages: messages().filter((m) => (m?.type === "user" ? matched.has(leaderOf(turnGroups(), m.id)?.id ?? m.id) : true)),
+                // while searching, drop whole unmatched GROUPS (a group
+                // matches when any prompt or any response in its span does):
+                // dropping only the unmatched prompts left their replies
+                // behind, attached to the previous matched turn
+                const matched = new Set<string>(filtered().map((m: any) => m.id))
+                const all = messages()
+                const keep = new Array<boolean>(all.length).fill(false)
+                for (const g of turnGroups()) {
+                  if (!matched.has(g.leader.id)) continue
+                  for (let i = g.startIdx; i < g.endIdx; i++) keep[i] = true
                 }
+                return { ...document(), messages: all.filter((_, i) => keep[i]) }
               }
 
               // mobile (narrow) layout: paged timeline under the title.
@@ -605,15 +676,35 @@ function SessionView(props: {
               // the rest of its history first, through the timeline so the
               // reader's row stays pinned through every prepend
               let classicTimeline: { loadAll?: () => Promise<void> } | undefined
-              const withHistory = async (run: () => unknown) => {
-                await (classicTimeline?.loadAll?.() ?? props.source.loadAll?.(sessionID()))
-                run()
+              // the narrow layout has no desktop timeline: the pointer
+              // above still names the disposed one, whose frozen row keys
+              // ended the walk after a single page
+              const loadHistory = () => (narrow() ? undefined : classicTimeline?.loadAll?.()) ?? props.source.loadAll?.(sessionID()) ?? Promise.resolve()
+               const withHistory = async (run: () => unknown, verb = "copied") => {
+                 try {
+                   await loadHistory()
+                   // the timeline walk pages older history; a seek's gap in
+                   // the middle is the data source's to close
+                   await props.source.loadAll?.(sessionID())
+                 } catch (e) {
+                   // an incomplete history must never copy as if whole
+                   console.warn("[openshare] history could not be loaded fully:", e)
+                   setHistoryNotice(historyFailureNotice(verb))
+                   return
+                 }
+                 run()
+               }
+              // the narrow paged view shows ONE turn: a turn whose body is
+              // not loaded must page in, or the page mounts blank
+              const narrowTurn = (leader: any) => {
+                if (!leader) return
+                setActiveMessage(leader)
+                  if ((props.source.unloaded?.(sessionID()) ?? []).includes(leader.id)) pageIn(sessionID(), leader.id)
               }
               const jumpTo = (id: string, instant = false) => {
                 if (!id) return
                 if (narrow()) {
-                  const leader = leaderOf(turnGroups(), id)
-                  if (leader) setActiveMessage(leader)
+                  narrowTurn(leaderOf(turnGroups(), id))
                   return
                 }
                 setJumpTarget({
@@ -631,8 +722,7 @@ function SessionView(props: {
                 if (narrow()) {
                   // the narrow paged view shows one turn: settle for the
                   // turn that contains the card
-                  const leader = leaderOf(turnGroups(), id)
-                  if (leader) setActiveMessage(leader)
+                  narrowTurn(leaderOf(turnGroups(), id))
                   return
                 }
                 setJumpTarget({ id, partID, nonce: jumpNonce++, behavior: "auto", force: false })
@@ -654,7 +744,7 @@ function SessionView(props: {
                   editToolDefaultOpen={false}
                   toolDefaultOpen={autoExpandOpen}
                   unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
-                  loadOlder={(toward) => props.source.loadOlder?.(sessionID(), toward) ?? Promise.resolve(false)}
+                  loadOlder={(toward, bulk) => props.source.loadOlder?.(sessionID(), toward, bulk) ?? Promise.resolve(false)}
                   timelineDetail={timelineDetail() as any}
                   anchor="start"
                   header={<div class="px-4 py-6">{title()}</div>}
@@ -718,14 +808,20 @@ function SessionView(props: {
                       <SearchControl
                         sections={searchSections}
                         onJump={(sectionId) => jumpTo(sectionId)}
-                        onOpen={() => classicTimeline?.loadAll?.() ?? props.source.loadAll?.(sessionID())}
+                        onOpen={() =>
+                          loadHistory()
+                            .then(() => props.source.loadAll?.(sessionID()))
+                            .catch((e) => {
+                              setHistoryNotice("Could not load the full history to search: " + String((e as Error)?.message ?? e))
+                            })
+                        }
                          unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
                          sessionKey={() => sessionID()}
                        />
                       <TranscriptMenuCore
                         shareID={props.source.shareID}
                         onCopyMarkdown={() => void withHistory(() => copySessionMarkdown(props.data, sessionID()))}
-                        onExport={() => void withHistory(() => downloadSessionExport(props.data as never, sessionID(), info()?.title))}
+                        onExport={() => void withHistory(() => downloadSessionExport(props.data as never, sessionID(), info()?.title), "exported")}
                         onSnapshot={() => downloadSnapshot(props.source.shareID, props.source.branding())}
                       />
                       <a href={OPENSHARE_REPO_URL} target="_blank" rel="noreferrer" class="text-icon-weaker-base hover:text-icon-strong-base cursor-pointer" title="Open(code)Share">
@@ -771,8 +867,8 @@ function SessionView(props: {
                               onSetVariant={(promptNav) => props.updateSettings({ promptNav })}
                               parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(t)}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
                               label={(i) => {
-                                const t = userTurns()[i]?.text
-                                return typeof t === "string" ? t.trim().split("\n")[0] : undefined
+                                const t = userTurns()[i]
+                                return turnLabel(t)
                               }}
                               onSelect={(i) => {
                                 if (focused()) {
@@ -804,8 +900,8 @@ function SessionView(props: {
                                 onSetPreviewLines={({ prompt: previewPromptLines, response: previewResponseLines }) => props.updateSettings({ previewPromptLines, previewResponseLines })}
                                 parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(t)}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
                                 label={(i) => {
-                                  const t = userTurns()[i]?.text
-                                  return typeof t === "string" ? t.trim().split("\n")[0] : undefined
+                                  const t = userTurns()[i]
+                                  return turnLabel(t)
                                 }}
                                 preview={(i) => responsePreview(userTurns()[i]?.id)}
                                 onFocusTurn={focusTurn}
@@ -867,7 +963,7 @@ function SessionView(props: {
                                  onReady={(controls) => { classicTimeline = controls }}
                                   followLive={props.settings.followLive && !focused()}
                                   unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
-                                  loadOlder={(toward) => props.source.loadOlder?.(sessionID(), toward) ?? Promise.resolve(false)}
+                                  loadOlder={(toward, bulk) => props.source.loadOlder?.(sessionID(), toward, bulk) ?? Promise.resolve(false)}
                                   // subagent pages start at the TOP: the
                                   // default end-anchor pins a fresh (no
                                   // snapshot) mount to the bottom as rows
@@ -904,7 +1000,7 @@ function SessionView(props: {
                                 empty until a third switch (11→12 blank,
                                 13→12 fine) */}
                             <Show when={focused() ? activeMessage()?.id : undefined} keyed>
-                             <div class="absolute inset-0 z-20 flex flex-col bg-background-stronger">
+                             <div data-osh-focus class="absolute inset-0 z-20 flex flex-col bg-background-stronger">
                                <div class="flex flex-wrap items-center justify-between gap-2 px-3 h-9 shrink-0 border-b border-border-weak-base text-12-regular text-text-base">
                                  <button
                                    type="button"
@@ -942,7 +1038,7 @@ function SessionView(props: {
                                   doc={pagedDocument() as any}
                                   sessionKey={props.source.shareID + ":" + sessionID() + ":focus:" + (activeMessage()?.id ?? "")}
                                   unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
-                                  loadOlder={(toward) => props.source.loadOlder?.(sessionID(), toward) ?? Promise.resolve(false)}
+                                  loadOlder={(toward, bulk) => props.source.loadOlder?.(sessionID(), toward, bulk) ?? Promise.resolve(false)}
                                  reasoningMode={reasoningMode() as any}
                                  shellToolDefaultOpen={false}
                                  editToolDefaultOpen={false}
@@ -979,8 +1075,8 @@ function SessionView(props: {
                             onSetVariant={(promptNav) => props.updateSettings({ promptNav })}
                             parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: () => { const t = parentTurn()!; window.history.pushState({}, "", `/s/${props.source.shareID}${parentHash(t)}`); window.dispatchEvent(new PopStateEvent("popstate")) } } : undefined}
                             label={(i) => {
-                              const t = userTurns()[i]?.text
-                              return typeof t === "string" ? t.trim().split("\n")[0] : undefined
+                              const t = userTurns()[i]
+                              return turnLabel(t)
                             }}
                             onSelect={(i) => {
                               // the narrow branch renders the mobile paged
@@ -1055,16 +1151,20 @@ function SessionView(props: {
 function subHref(source: ReturnType<typeof useShareSource>, childSessionID: string, anchor?: string): string | undefined {
   const d = source.data()
   if (!d) return undefined
-  const subs = children(d)
-  const hit = subs.find((s) => s.sessionID === childSessionID)
   // no link until the child's session item exists: the route resolves an
   // unknown child back to the root, so a premature href opened the parent
-  if (!hit) return undefined
+  const exists = d.session.some((s) => s.id === childSessionID)
+  if (!exists) return undefined
   // the session id is the stable address: the positional index is the
   // task-appearance order over the LOADED root messages, so a link built
   // at one load state pointed at a DIFFERENT subagent once history paged
   // in (and every saved/shared /N URL drifted after a re-sync)
-  if (isEmbeddedShare()) return `#n${hit.index}${anchor ? `:${anchor}` : ""}`
+  if (isEmbeddedShare()) {
+    const hit = children(d).find((s) => s.sessionID === childSessionID)
+    // the embedded form is positional and children() lists the root's
+    // own subagents only: a nested one has no number to address it by
+    return hit ? `#n${hit.index}${anchor ? `:${anchor}` : ""}` : undefined
+  }
   return `/s/${source.shareID}/${childSessionID}${anchor ? `#${anchor}` : ""}`
 }
 
@@ -1124,10 +1224,46 @@ export function App() {
   const search = searchQuery
   const setSearch = setSearchQuery
 
+  // A page that shows a session whose bodies were never fetched (a subagent
+  // page entered cold) gets its newest page at once - here, in the shell,
+  // for EVERY view: the classic timeline's fill probe stands down when the
+  // placeholder rows already overflow the view, and the skins have no
+  // history machine at all. Classic child pages used to load only as a
+  // side effect of the back-link lookup, which skins never run. A session
+  // the index does not list counts as never fetched too: the boot frame
+  // caps the indexes it carries.
+  const askedFirst = new Set<string>()
+  const firstFailures = new Map<string, number>()
+  const [firstRetry, setFirstRetry] = createSignal(0)
+  createEffect(() => {
+    void source.rev()
+    void firstRetry()
+    const data = source.data()
+    // no frame yet: the rev read re-runs this when the first one lands
+    if (!data) return
+    const sid = resolveSessionID(data, sub())
+    if (askedFirst.has(sid) || !source.neverFetched?.(sid)) return
+    askedFirst.add(sid)
+    source.loadOlder?.(sid).catch(() => {
+      askedFirst.delete(sid)
+      // a failed first page changes no data, so nothing re-runs this on a
+      // quiet share: ask again a few times, then leave it to the next frame
+      const failures = (firstFailures.get(sid) ?? 0) + 1
+      firstFailures.set(sid, failures)
+      if (failures <= 3) setTimeout(() => setFirstRetry((n) => n + 1), 1500 * failures)
+    })
+  })
+
   // the reader's transcript offset, tracked from real scroll events so a
   // settings-driven reflow can put them back exactly where they were
   let lastTranscriptOffset: number | undefined
   let lastTranscriptNarrow = false
+  // WHICH of two same-layout scrollers scrolled: the main transcript and
+  // the focus overlay are both non-narrow documents, and the first match
+  // in DOM order is the main one - replaying the overlay's offset into it
+  // moved the transcript behind the overlay to an arbitrary position
+  let lastTranscriptFocus = false
+  let lastTranscriptEl: HTMLElement | undefined
   let lastPanelOffset: number | undefined
   const trackTranscriptScroll = (event: Event) => {
     const el = event.target
@@ -1139,6 +1275,8 @@ export function App() {
       // one's offset into the other lands the reader at a position from
       // the wrong document after a layout crossing
       lastTranscriptNarrow = !!el.closest(".osh-narrow-col")
+      lastTranscriptFocus = !!el.closest("[data-osh-focus]")
+      lastTranscriptEl = el
     } else if (el.dataset.oshPanelScroll !== undefined) lastPanelOffset = el.scrollTop
   }
   document.addEventListener("scroll", trackTranscriptScroll, true)
@@ -1152,9 +1290,10 @@ export function App() {
     // panel itself resets too (toggling reflows its section list) - restore
     // its scroll as well.
     const restore = () => {
-      const scrollers = [...document.querySelectorAll<HTMLElement>("[data-transcript-scroll]")]
-      // same-layout scroller only (narrow page vs desktop transcript)
-      const el = scrollers.find((s) => !!s.closest(".osh-narrow-col") === lastTranscriptNarrow)
+      // the element that scrolled, when it survived the reflow; else the
+      // scroller of the same document (narrow page / main / focus overlay)
+      const sameDocument = (s: HTMLElement) => !!s.closest(".osh-narrow-col") === lastTranscriptNarrow && !!s.closest("[data-osh-focus]") === lastTranscriptFocus
+      const el = lastTranscriptEl?.isConnected && sameDocument(lastTranscriptEl) ? lastTranscriptEl : [...document.querySelectorAll<HTMLElement>("[data-transcript-scroll]")].find(sameDocument)
       if (el && lastTranscriptOffset != null) el.scrollTop = lastTranscriptOffset
       const panel = document.querySelector<HTMLElement>("[data-osh-panel-scroll]")
       if (panel && lastPanelOffset != null) panel.scrollTop = lastPanelOffset

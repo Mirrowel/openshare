@@ -35,6 +35,9 @@ export type SessionSection = {
   index: number
   /** the leader prompt's text (compat); `prompts` carries the whole burst */
   prompt: string
+  /** nav label for an UNLOADED leader (a paged share's index placeholder):
+   *  the index's short excerpt. Never rendered as the prompt itself. */
+  preview?: string
   /** every consecutive user prompt in this turn (>= 1; parallel prompts
    *  fired together are ONE turn for counting, leader first) */
   prompts: { id: string; text: string }[]
@@ -94,6 +97,7 @@ function buildSessionSections(doc: ShareData, sessionID: string): SessionSection
         id: m.id,
         index: out.length,
         prompt: typeof m.text === "string" ? m.text.trim() : "",
+        preview: typeof m._oshPreview === "string" ? m._oshPreview : undefined,
         prompts: [{ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" }],
         model: m.metadata?.model,
         tools: [],

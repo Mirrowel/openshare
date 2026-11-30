@@ -12,10 +12,10 @@
 // Drives the vendored session-ui projection + row renderer, so rendering
 // is identical to the non-virtualized timeline.
 import { createVirtualizer, elementScroll } from "@tanstack/solid-virtual"
-import { __OSH_VC_PATCHED } from "@tanstack/virtual-core"
+import { __OSH_VC_PATCHED, defaultRangeExtractor } from "@tanstack/virtual-core"
 import { batch, createEffect, createMemo, createSignal, createRoot, on, onCleanup, onMount, untrack, Show, type JSX , For } from "solid-js"
 import { createStore } from "solid-js/store"
-import { createHistoryState, transition, HISTORY_COOLDOWN_MS, HISTORY_TOP_PX, type HistoryEvent } from "./history-loader"
+import { createHistoryState, transition, HISTORY_COOLDOWN_MS, HISTORY_TOP_PX, HISTORY_PREFETCH_VIEWPORTS, type HistoryEvent } from "./history-loader"
 import { createReactiveTimelineProjection, TimelineRow } from "@opencode/session-ui/timeline/projection"
 import { armToggleAnchor, getLastToggledRowKey } from "./toggle-anchor"
 import { copyRowLink, rowKeyFromHash } from "./deep-link"
@@ -29,6 +29,45 @@ import type { SessionDocument } from "@opencode/session-ui/document"
 const END_EPSILON = 4
 const ESTIMATE = 90
 
+// Row height estimates by row KIND, measured on a real long session
+// (collapsed rows, medians): tool cards 33, reasoning 47, prose 76, the
+// turn gap 16, a user bubble 65. One flat 90 made the virtualizer
+// believe ~2.5x more row existed beyond each edge than really does, so
+// it mounted too few rows to fill the screen and the leading edge stayed
+// blank until they were measured. The real measure replaces these on
+// mount; an estimate only positions rows that are not mounted yet.
+// The tests read the keys the projection actually emits: a single tool
+// part's key ends in its PART id (`…:msg_x:prt_y`), while text and
+// reasoning parts repeat the message id and name their type
+// (`…:msg_x:msg_x:text:0`) - a rule that never matches a real key is a
+// rule that silently falls back to the flat estimate.
+const ESTIMATES: Array<[test: (key: string) => boolean, size: number]> = [
+  [(key) => key.startsWith("turn-gap:"), 16],
+  [(key) => key.startsWith("user-message:"), 65],
+  // the live streaming thought row
+  [(key) => key.startsWith("thinking:"), 40],
+  [(key) => key.includes(":reasoning:"), 47],
+  [(key) => key.startsWith("assistant-part:tool:") || /^assistant-part:part:part:[^:]+:prt_/.test(key), 33],
+  [(key) => key.includes(":text:"), 76],
+]
+export function estimateForKey(key: string): number {
+  for (const [test, size] of ESTIMATES) if (test(key)) return size
+  return ESTIMATE
+}
+
+// RENDER WINDOW (a tuning knob, see the history/page budgets for the
+// other one): rows are mounted for this much accumulated size beyond each
+// viewport edge, so a fast wheel never reaches an edge the compositor
+// can paint before the main thread mounts the next rows. Measured on a
+// real long session: the old 4-row overscan left 130-205px of reserve per
+// side (a 360px wheel step outran it - the blank leading edge); these
+// values leave 430-1000px per side for ~20 more mounted collapsed rows.
+// The side being scrolled toward gets more. The row cap bounds a window
+// of many tiny rows.
+export const RENDER_WINDOW_VIEWPORTS = 1.5
+export const RENDER_WINDOW_LEAD_VIEWPORTS = 2
+export const RENDER_WINDOW_MAX_ROWS = 80
+
 // Proof for the running page (and the layout probes) that the bundle
 // resolved the VENDORED core: the stock package has no such export, and
 // without the patch a history page moves the row under the reader.
@@ -41,18 +80,23 @@ if (typeof document !== "undefined") {
 // key means one thing in one session) and per wrap width (a height is only
 // true at the width it was measured at). A remount - narrow/wide, focus
 // overlay, a settings refold - lays rows out at their real sizes at once.
-type Measured = { width: number; sizes: Map<string, number> }
+// On a width change the previous width's sizes stay as the fallback: a
+// live re-wrap re-measures only the mounted window (~80 rows), and the
+// thousand-odd unmounted rows would otherwise drop to kind estimates and
+// drag the whole document out from under the reader.
+type Measured = { width: number; sizes: Map<string, number>; prev: Map<string, number> }
 const measuredBySession = new Map<string, Measured>()
 function measuredFor(sessionKey: string, width: number): Map<string, number> {
   const known = measuredBySession.get(sessionKey)
   if (known) {
     if (Math.abs(known.width - width) > 8) {
       known.width = width
-      known.sizes.clear()
+      known.prev = known.sizes
+      known.sizes = new Map()
     }
     return known.sizes
   }
-  const fresh: Measured = { width, sizes: new Map() }
+  const fresh: Measured = { width, sizes: new Map(), prev: new Map() }
   measuredBySession.set(sessionKey, fresh)
   while (measuredBySession.size > 12) {
     const oldest = measuredBySession.keys().next().value as string | undefined
@@ -60,6 +104,14 @@ function measuredFor(sessionKey: string, width: number): Map<string, number> {
     measuredBySession.delete(oldest)
   }
   return fresh.sizes
+}
+/** A row's best known height at this width, else its height at the
+ *  previous width (closer than a kind estimate), else undefined. */
+function measuredOrPrev(sessionKey: string, width: number, key: string): number | undefined {
+  const known = measuredBySession.get(sessionKey)
+  if (!known) return undefined
+  if (Math.abs(known.width - width) > 8) return known.sizes.get(key)
+  return known.sizes.get(key) ?? known.prev.get(key)
 }
 const dropMeasured = (sessionKey: string) => measuredBySession.delete(sessionKey)
 
@@ -107,11 +159,12 @@ type Snapshot = {
   firstKey?: string
 }
 const snapshotMemory = new Map<string, Snapshot>()
-// v3: v2 snapshots carry no row identity, and a paged mount rarely holds
-// the rows an old save sits on — replaying its pixel offset across a
-// different loaded set lands the reader far from where they were. The
-// bump gives every session a clean slate under the new restore rules
-const snapshotKey = (sessionKey: string) => `osh:vrows3:${sessionKey}`
+// v4: the message gap changed (24 -> 19px, tool->tool boundaries now break
+// and prose rows breathe 8px), so every row position below a boundary
+// moved; v3 heights must not replay. (v3 itself: v2 snapshots carried no
+// row identity, and a paged mount rarely holds the rows an old save sits
+// on.) Any change to row heights or spacing bumps this.
+const snapshotKey = (sessionKey: string) => `osh:vrows4:${sessionKey}`
 // deep links consumed this page load (see the deep-link effect): bounded by
 // the reader's own navigation, a Set of small strings
 const consumedDeepLinks = new Set<string>()
@@ -210,8 +263,9 @@ export function VirtualTimeline(props: {
    * first). Empty or undefined = the whole session is loaded. */
   unloaded?: () => string[]
   /** Fetch the next older page; with `toward`, the page ending at that
-   * message. Resolves true when bodies arrived. */
-  loadOlder?: (toward?: string) => Promise<boolean>
+   * message. Resolves true when bodies arrived. `bulk` asks for the bulk
+   * page budget (search, copy, export: fewer round trips off the hot path). */
+  loadOlder?: (toward?: string, bulk?: boolean) => Promise<boolean>
 }): JSX.Element {
   // frozen at mount: the sessionKey prop is a live getter, and during the
   // cleanup of a session switch it already evaluates to the NEW session -
@@ -347,16 +401,30 @@ export function VirtualTimeline(props: {
     return "assert"
   })()
   const restored = restoreMode === "none" ? undefined : widthOk
-  const initialMeasurementsCache = restored?.items.map((item) => ({
-    index: item.index,
-    key: item.key,
-    start: item.start,
-    size: item.size,
-    end: item.start + item.size,
-    lane: 0,
-  }))
+  // The measurement cache seeds by INDEX, which is only honest when this
+  // mount holds exactly the loaded set the save was taken on (assert /
+  // offset). A seek/rowland/end restore loads a DIFFERENT set (a smaller
+  // first page, a targeted page), so the saved indexes point at other
+  // rows: seeding them hung every saved size on the wrong row and bloated
+  // the document ~4x (all rows at estimates). There the sizes feed the
+  // per-key estimates instead, so the document height is right wherever
+  // the rows sit.
+  const initialMeasurementsCache = restored && (restoreMode === "assert" || restoreMode === "offset")
+    ? restored.items.map((item) => ({
+        index: item.index,
+        key: item.key,
+        start: item.start,
+        size: item.size,
+        end: item.start + item.size,
+        lane: 0,
+      }))
+    : []
+  if (restored && restoreMode !== "assert" && restoreMode !== "offset") {
+    const m = measuredFor(mountKey, viewportWidth())
+    for (const item of restored.items) if (item.size > 0) m.set(item.key, item.size)
+  }
   const snapshotKeys = new Set((restored?.items ?? []).map((item) => item.key))
-  const [cacheGrace, setCacheGrace] = createSignal(!!restored)
+  const [cacheGrace, setCacheGrace] = createSignal(!!restored && initialMeasurementsCache.length > 0)
   // height of everything that scrolls with the rows but is not a row (the
   // title block, the history banner); kept current by observers below
   const [topInset, setTopInset] = createSignal(0)
@@ -372,14 +440,14 @@ export function VirtualTimeline(props: {
     getScrollElement: () => scrollElement ?? null,
     estimateSize: (index: number) => {
       const key = rowKeys()[index]
-      const known = measuredFor(mountKey, viewportWidth()).get(key)
+      const known = measuredOrPrev(mountKey, viewportWidth(), key)
       if (known !== undefined) return known
       // an open reasoning panel mounts at a broadly known height; the
-      // generic 90px estimate makes post-flip scroll-backs grow rows in
+      // generic estimate makes post-flip scroll-backs grow rows in
       // steps (scrollbar jumps "as if animating open"). Approximation
       // only: the real measure replaces it on mount
       if (key.includes(":reasoning:") && document.documentElement.dataset.oshReasoning === "open") return 420
-      return ESTIMATE
+      return estimateForKey(key)
     },
     // item positions must include the header block, or every offset the
     // virtualizer computes (jump targets, the size-change corrections)
@@ -400,6 +468,40 @@ export function VirtualTimeline(props: {
             ? Number.MAX_SAFE_INTEGER
             : 0,
     overscan: 4,
+    // the render window (see RENDER_WINDOW_*): the core's range widened
+    // until ~a viewport of accumulated row size sits beyond each edge.
+    // `virtualizer` is assigned by the time this runs (the extractor is
+    // first called from the instance's own memo)
+    rangeExtractor: (range) => {
+      const inst = virtualizer as unknown as { scrollDirection: "forward" | "backward" | null; scrollOffset: number; scrollRect?: { height: number }; measurementsCache?: Array<{ size: number }> } | undefined
+      if (!inst || range.count === 0 || range.startIndex == null || range.endIndex == null) return defaultRangeExtractor(range)
+      const measurements = inst.measurementsCache
+      if (!measurements || measurements.length !== range.count) return defaultRangeExtractor(range)
+      const vh = inst.scrollRect?.height || scrollElement?.clientHeight || 800
+      // the side being scrolled toward needs more lead than the trail
+      // ("forward" is the core's name for the offset growing, i.e. the
+      // reader moving DOWN into the rows below)
+      const ahead = inst.scrollDirection === "forward" ? RENDER_WINDOW_LEAD_VIEWPORTS : RENDER_WINDOW_VIEWPORTS
+      const behind = inst.scrollDirection === "backward" ? RENDER_WINDOW_LEAD_VIEWPORTS : RENDER_WINDOW_VIEWPORTS
+      let start = range.startIndex
+      let acc = 0
+      while (start > 0 && acc < vh * behind && range.endIndex - start < RENDER_WINDOW_MAX_ROWS) {
+        start--
+        acc += measurements[start]?.size ?? ESTIMATE
+      }
+      let end = range.endIndex
+      acc = 0
+      while (end < range.count - 1 && acc < vh * ahead && end - start < RENDER_WINDOW_MAX_ROWS) {
+        end++
+        acc += measurements[end]?.size ?? ESTIMATE
+      }
+      // the window always contains the visible range plus the core's
+      // overscan (a viewport of rows is far more than 4), so the plain
+      // contiguous range is the answer
+      const out: number[] = []
+      for (let i = start; i <= end; i++) out.push(i)
+      return out
+    },
     getItemKey: (index: number) => rowKeys()[index] ?? `row:${index}`,
     initialMeasurementsCache,
     // grace window after a snapshot restore: while on, measureElement
@@ -619,8 +721,19 @@ export function VirtualTimeline(props: {
   // Long smooth jumps fall back to instant: tanstack animates scrollTop
   // over estimate-based offsets and measurement corrections mid-flight
   // stutter badly across thousands of pixels.
+  // A deliberate jump outranks everything still steering the viewport: a
+  // restore asserting its row, and an EARLIER seek whose page is still in
+  // flight (it would land later and yank the reader back to a target they
+  // left). Every jump path starts here, loaded target or not.
+  const supersedeSteering = () => {
+    seekToken++
+    pendingSeek = undefined
+    for (const cancel of restoreCleanups.splice(0)) {
+      try { cancel() } catch {}
+    }
+  }
+
   const scrollToMessage = (id: string, behavior?: ScrollBehavior, force?: boolean) => {
-    deliberateJumpAt = performance.now()
     const rows = projection.rows()
     const idx = rows.findIndex((row) => {
       const k = String((row as any)?._tag === "UserMessage" ? `user-message:${(row as any).userMessageID}` : "")
@@ -630,20 +743,16 @@ export function VirtualTimeline(props: {
       // a turn whose body is not loaded: page toward it; the jump lands
       // when its row arrives (see fetchOlder)
       if (unloadedIds().includes(id) && props.loadOlder) {
-        // a deliberate jump outranks a restore still asserting its row
-        // (the seek lands inside the restore's assert window otherwise)
-        for (const cancel of restoreCleanups.splice(0)) {
-          try { cancel() } catch {}
-        }
-        // a newer seek supersedes an in-flight one: the token bump ends
-        // the older target's landing loops, the slot carries this target
-        seekToken++
+        deliberateJumpAt = performance.now()
+        supersedeSteering()
         pendingSeek = { id, behavior, force, token: seekToken }
         runHistory({ type: "seek", needed: true })
       }
       return
     }
     if (!scrollElement) return
+    deliberateJumpAt = performance.now()
+    supersedeSteering()
     let how = behavior
     if (how === "smooth" && !force) {
       // Neighbor-aware smoothing: smooth is for adjacent-turn moves (j/k,
@@ -669,11 +778,6 @@ export function VirtualTimeline(props: {
     if (target?._tag === "UserMessage" && props.onActiveMessageChange) props.onActiveMessageChange(target.userMessageID)
     // tanstack's own offset math (estimate-based; the measurement pass
     // corrects around the jump)
-    // a deliberate jump outranks a restore still asserting its row: the
-    // reload assert would pull the reader straight back for 1.8s
-    for (const cancel of restoreCleanups.splice(0)) {
-      try { cancel() } catch {}
-    }
     virtualizer.scrollToIndex(idx, { align: "start", behavior: how })
   }
 
@@ -703,27 +807,19 @@ export function VirtualTimeline(props: {
   // seek lands the card, see fetchOlder). Instant by design - the reader
   // asked to come back to the card, not to watch the page glide
   const scrollToPart = (messageID: string, partID: string) => {
-    deliberateJumpAt = performance.now()
     const idx = partRowIndex(partID)
     if (idx < 0) {
       if (unloadedIds().includes(messageID) && props.loadOlder) {
-        // a deliberate jump outranks a restore still asserting its row:
-        // the seek lands in ~1 RTT, inside the restore's assert window,
-        // and the two would fight over every frame of it
-        for (const cancel of restoreCleanups.splice(0)) {
-          try { cancel() } catch {}
-        }
-        seekToken++
+        deliberateJumpAt = performance.now()
+        supersedeSteering()
         pendingSeek = { id: messageID, partID, token: seekToken }
         runHistory({ type: "seek", needed: true })
       }
       return
     }
     if (!scrollElement) return
-    // a deliberate jump outranks a restore still asserting its row
-    for (const cancel of restoreCleanups.splice(0)) {
-      try { cancel() } catch {}
-    }
+    deliberateJumpAt = performance.now()
+    supersedeSteering()
     landOnPart(idx, partID)
   }
   /** Land a part jump so the CARD is what the reader sees: the row can be
@@ -951,7 +1047,26 @@ export function VirtualTimeline(props: {
   const jumpToRowKey = (key: string): boolean => {
     const rows = projection.rows()
     const idx = rows.findIndex((row) => TimelineRow.key(row as never) === key)
-    if (idx < 0 || !scrollElement) return false
+    if (idx < 0 || !scrollElement) {
+      // a link into history that is indexed but not loaded (a copied row
+      // link to an older page): page toward its message and land on the
+      // row when it arrives, the way a nav jump to an unloaded turn does.
+      // Answered as handled: the seek owns the landing from here, and
+      // re-arming it on every refold would supersede its own page
+      const msg = rowMessageID(key)
+      if (scrollElement && msg && unloadedIds().includes(msg) && props.loadOlder) {
+        deliberateJumpAt = performance.now()
+        supersedeSteering()
+        pendingSeek = { id: msg, restoreKey: key, restoreDelta: 0, token: seekToken, behavior: "auto", force: true }
+        runHistory({ type: "seek", needed: true })
+        return true
+      }
+      // nothing to act on (a stale link): steering stays untouched - this
+      // runs again on every refold while the hash stays unresolved
+      return false
+    }
+    deliberateJumpAt = performance.now()
+    supersedeSteering()
     const offset = virtualizer.getOffsetForIndex?.(idx, "start")
     if (offset) scrollElement.scrollTop = offset[0]
     // Measurement settles after the first paint (rows below/above were
@@ -1105,6 +1220,7 @@ export function VirtualTimeline(props: {
     })
   })
   // pin state: at end → pinned (follows new content); nudge up → unpinned
+  let anchorFrame = 0
   const onScroll = () => {
     const el = scrollElement
     if (!el) return
@@ -1119,6 +1235,19 @@ export function VirtualTimeline(props: {
     const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight <= END_EPSILON
     if (atEnd !== pinned()) setPinned(atEnd)
     setScrollTick((n) => n + 1)
+    // keep the unmount anchor current: the debounced save never fires
+    // during a continuous gesture (trackpad inertia outlasts its 200ms),
+    // and the unmount save pairs the CURRENT offset with whatever row was
+    // cached last - a stale row there pulled the reader back on return.
+    // One sweep per frame at most: scroll events arrive several per frame
+    // and the sweep reads every mounted row's rect
+    if (!anchorFrame) {
+      anchorFrame = requestAnimationFrame(() => {
+        anchorFrame = 0
+        const now = visualTopAnchor()
+        if (now.key) lastAnchor = now
+      })
+    }
     saveSnapshot()
   }
 
@@ -1216,13 +1345,18 @@ export function VirtualTimeline(props: {
   // reader down by the banner's height. Hide it two frames later, as the
   // plain inset change that observer is written for.
   const [bannerShown, setBannerShown] = createSignal(false)
+  let bannerShownGen = 0
   createEffect(() => {
+    const gen = ++bannerShownGen
     if (props.unloaded && unloadedIds().length > 0) {
       setBannerShown(true)
       return
     }
-    const second = requestAnimationFrame(() => requestAnimationFrame(() => setBannerShown(false)))
-    onCleanup(() => cancelAnimationFrame(second))
+    // the generation check does what cancelling the outer frame could not:
+    // a hide scheduled before a NEW page came due must not fire under it
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (gen === bannerShownGen) setBannerShown(false)
+    }))
   })
   const runHistory = (event: HistoryEvent) => {
     const t = transition(history, event)
@@ -1231,7 +1365,12 @@ export function VirtualTimeline(props: {
     for (const fx of t.effects) {
       if (fx.type === "cooldown.start") {
         if (cooldownTimer) clearTimeout(cooldownTimer)
-        cooldownTimer = setTimeout(() => runHistory({ type: "cooldown.settled" }), HISTORY_COOLDOWN_MS)
+        cooldownTimer = setTimeout(() => {
+          runHistory({ type: "cooldown.settled" })
+          // a seek that arrived during the failed load (or replaced the
+          // failed one) could not be heard over the cooldown: ask again
+          if (pendingSeek && history.status !== "loading") runHistory({ type: "seek", needed: true })
+        }, HISTORY_COOLDOWN_MS)
         continue
       }
       void fetchOlder(fx.reason)
@@ -1330,6 +1469,11 @@ export function VirtualTimeline(props: {
       el.removeEventListener("touchstart", onIn)
       el.removeEventListener("pointerdown", onIn)
       window.removeEventListener("keydown", keyCancel)
+      // a hold that ended has no steering left to cancel: leave the cancel
+      // list, which otherwise keeps one dead closure per hold (a resize
+      // burst opens one each)
+      const at = restoreCleanups.indexOf(detach)
+      if (at >= 0) restoreCleanups.splice(at, 1)
     }
     const onIn = () => detach()
     const keyCancel = (e: KeyboardEvent) => {
@@ -1356,18 +1500,60 @@ export function VirtualTimeline(props: {
     requestAnimationFrame(assertRow)
     restoreCleanups.push(detach)
   }
+  // RESIZE ANCHOR: a viewport re-wrap re-measures only the mounted rows
+  // above the fold, and the core's size-change rule declines the
+  // correction while the last scroll direction is backward - so the row
+  // under the reader crept to a neighbour on every resize. Capture the
+  // visual top row when the resize burst starts and hold it once the
+  // burst settles (the same glue a disclosure flip uses - never
+  // virtualizer.measure(), which resets every row to an estimate).
+  let resizeAnchor: { key: string; delta: number } | undefined
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined
+  const onResize = () => {
+    if (!scrollElement) return
+    if (!resizeAnchor) {
+      const a = visualTopAnchor()
+      if (a.key !== undefined) resizeAnchor = { key: a.key, delta: a.delta }
+    }
+    if (resizeTimer) clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(() => {
+      resizeTimer = undefined
+      const a = resizeAnchor
+      resizeAnchor = undefined
+      if (a && scrollElement) holdRow(a.key, a.delta, 700)
+    }, 160)
+  }
+  window.addEventListener("resize", onResize, { passive: true })
+  onCleanup(() => {
+    if (resizeTimer) clearTimeout(resizeTimer)
+    window.removeEventListener("resize", onResize)
+  })
   // Nothing here restores or chooses a position. Rows arriving above the
   // viewport are anchored by the core (the vendored patch): the row at the
   // viewport top stays there, the older page appears above it, and the next
   // scroll up reads it. That holds at the very top too - the reader's first
   // row stays under their eyes instead of being thrown to the far end of
   // the page they asked for.
-  const fetchOlder = async (_reason: "fill" | "top" | "seek") => {
+  const fetchOlder = async (_reason: "fill" | "top" | "seek" | "prefetch") => {
     if (!props.loadOlder) return
     const oldestBefore = rowKeys()[0]
     const seek = pendingSeek
     try {
-      const arrived = await props.loadOlder(seek?.id)
+      // "already in flight" is not a result: another loader (the shell's
+      // first-page fetch on a cold subagent page, the palette's walk, a
+      // second timeline) holds the session, so this request waits for its
+      // page and asks again. Reporting it as a page that added nothing
+      // told the machine "no more history" while pages were streaming in
+      let arrived: boolean | void
+      for (let attempt = 0; ; attempt++) {
+        try {
+          arrived = await props.loadOlder(seek?.id)
+          break
+        } catch (e) {
+          if (attempt >= 200 || !/in flight/.test(String((e as Error)?.message ?? e))) throw e
+          await new Promise((r) => setTimeout(r, 100))
+        }
+      }
       // the promise resolves true/false; accept either boolean or void
       // (the loadOlder signature: boolean | undefined)
       const progressed = arrived === true || rowKeys()[0] !== oldestBefore
@@ -1400,15 +1586,23 @@ export function VirtualTimeline(props: {
     } catch {
       // a failed seek must not sit armed: a later page load would retry
       // the stale jump (and block the machine's seek handling while the
-      // cooldown runs)
-      pendingSeek = undefined
+      // cooldown runs). Clear only THIS seek - a newer click that took
+      // the slot during the load keeps it
+      if (pendingSeek === seek) pendingSeek = undefined
       runHistory({ type: "page.failed" })
+      if (pendingSeek) runHistory({ type: "seek", needed: true })
     }
   }
   createEffect(on(scrollTick, () => {
     const el = scrollElement
     if (!el || unloadedIds().length === 0) return
-    if (el.scrollTop <= HISTORY_TOP_PX && el.scrollHeight > el.clientHeight + HISTORY_TOP_PX) runHistory({ type: "scroll.top" })
+    // the distance that matters is to the LOADED TOP, not to the top of
+    // the scroller: the title block and the banner sit above the rows
+    const toTop = el.scrollTop - topInset()
+    if (toTop <= HISTORY_TOP_PX && el.scrollHeight > el.clientHeight + HISTORY_TOP_PX) runHistory({ type: "scroll.top" })
+    // out of view: the next page starts while the reader is still
+    // viewports away from the loaded top (the machine keeps one in flight)
+    else if (toTop <= el.clientHeight * HISTORY_PREFETCH_VIEWPORTS) runHistory({ type: "scroll.near" })
   }))
   // Already AT the top and wheeling up: no scroll event can report that
   // (the position cannot change), so the wheel itself asks. One page per
@@ -1422,7 +1616,10 @@ export function VirtualTimeline(props: {
     const onWheel = (event: WheelEvent) => {
       if (performance.now() - lastWheel > 200) armed = true
       lastWheel = performance.now()
-      if (event.deltaY >= 0) {
+      // a horizontal event (trackpad sideways, shift-wheel) says nothing
+      // about the gesture's direction: ignore it, do not disarm
+      if (event.deltaY === 0) return
+      if (event.deltaY > 0) {
         // a gesture that starts downward never asks for history, however
         // it ends: down-then-up near the top is a scroll, not a request
         armed = false
@@ -1435,7 +1632,7 @@ export function VirtualTimeline(props: {
       if (!(event.target as Element | null)?.closest?.("[data-osh-scroll]")) setPinned(false)
       if (!armed) return
       armed = false
-      if (el.scrollTop > HISTORY_TOP_PX || unloadedIds().length === 0) return
+      if (el.scrollTop - topInset() > HISTORY_TOP_PX || unloadedIds().length === 0) return
       // a view too short to scroll is the fill pass's job
       if (el.scrollHeight <= el.clientHeight + HISTORY_TOP_PX) return
       runHistory({ type: "scroll.top" })
@@ -1455,7 +1652,9 @@ export function VirtualTimeline(props: {
       const oldestBefore = rowKeys()[0]
       let ok = false
       try {
-        ok = await props.loadOlder()
+        // the bulk budget: this walk is a bulk reader's (the palette is
+        // open), so chunk-sized pages only double the round trips
+        ok = await props.loadOlder(undefined, true)
       } catch (e) {
         // "busy" (a fill page in flight) waits and retries; a failed
         // page retries a bounded number of times before the walk gives up
@@ -1477,6 +1676,11 @@ export function VirtualTimeline(props: {
 
   onCleanup(() => {
     if (saveTimer) clearTimeout(saveTimer)
+    if (anchorFrame) cancelAnimationFrame(anchorFrame)
+    // every landing loop, settle chain and hold checks this token: bumping
+    // it here ends them all at unmount instead of letting them run out
+    // their windows against a detached element
+    seekToken++
     const el = scrollElement
     if (el && el.scrollHeight > 0) {
       // same shape as the scroll-path save: the read gate rejects

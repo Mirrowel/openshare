@@ -19,9 +19,6 @@ import { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap } from "
 
 // openshare module: segment marker
 let openshareSegmentStart = false
-// openshare fork: was the last pushed AssistantPart row a tool row? drives
-// the tool->tool message-break suppression (pure-tool message clusters)
-let opensharePrevRowTool = false
 import { timelineCategory, timelineNoticePlacement, timelineNoticeRequired, type TimelineDetail } from "./detail"
 
 export { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap }
@@ -541,20 +538,13 @@ export namespace Timeline {
         let offset = 0
         groupContent(items, shellToolDefaultOpen, editToolDefaultOpen, commentary, detail).forEach((group) => {
           const tool = group.type !== "part" || items[offset]?.content.type !== "text"
-          // openshare fork: does this row START with a bare tool call? (a
-          // tool group, or a part whose content is a tool) - needed for the
-          // tool->tool suppression below
-          const firstIsTool = group.type !== "part" || items[offset]?.content.type === "tool"
           offset += group.type === "part" ? 1 : group.refs.length
           // openshare fork: the first row of every assistant message (after
-          // the turn's first) carries the "message" break - EXCEPT when the
-          // previous row ended in a tool call AND this row starts with one
-          // (pure-tool messages flow as one action cluster; a break belongs
-          // only where the content TYPE changes: tool->reasoning/text)
-          const messageStart =
-            openshareSegmentStart && assistantGroupIndex > 0 && !(firstIsTool && opensharePrevRowTool)
+          // the turn's first) carries the "message" break, whatever the
+          // previous message ended on and this one starts with: ONE gap
+          // between any two messages (tool->tool clusters used to hug)
+          const messageStart = openshareSegmentStart && assistantGroupIndex > 0
           openshareSegmentStart = false
-          opensharePrevRowTool = firstIsTool
           rows.push(
             new TimelineRow.AssistantPart({
               userMessageID: turnID,
@@ -772,8 +762,19 @@ function groupMessages(rows: TimelineRow.TimelineRow[], detail: TimelineDetail, 
         ? new TimelineRow.AssistantPart({
             userMessageID: row.userMessageID,
             previousAssistantPart: Predicate.isTagged(above, "AssistantPart"),
+            // openshare fork: ONE gap between any two messages - a grouped
+            // shell/notice opening a message (the row above belongs to a
+            // different one, or ended the previous message with an error)
+            // breaks like every other message boundary
             spacing:
-              Predicate.isTagged(above, "AssistantPart") || Predicate.isTagged(above, "Error") ? "tool" : undefined,
+              Predicate.isTagged(above, "Error") ||
+              (Predicate.isTagged(above, "Shell") && above.messageID !== row.messageID) ||
+              (Predicate.isTagged(above, "AssistantPart") &&
+                (above.group.type === "part" ? above.group.ref.messageID : above.group.refs.at(-1)?.messageID) !== row.messageID)
+                ? "message"
+                : Predicate.isTagged(above, "AssistantPart")
+                  ? "tool"
+                  : undefined,
             group: {
               type: "context",
               key: `message:${row.messageID}`,

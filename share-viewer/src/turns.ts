@@ -54,3 +54,13 @@ export function groupOfLeader(groups: TurnGroup[], id: string | undefined): Turn
   if (!id) return undefined
   return groups.find((g) => g.leader.id === id)
 }
+
+/** A prompt's first line as a nav label. An UNLOADED prompt (a paged
+ *  share's index placeholder) carries the index's short excerpt on
+ *  `_oshPreview` instead of a body: the nav titles it from that, while
+ *  the transcript keeps skipping the placeholder. */
+export function turnLabel(msg: any): string | undefined {
+  if (!msg) return undefined
+  const t = typeof msg.text === "string" && msg.text.trim() ? msg.text : typeof msg._oshPreview === "string" ? msg._oshPreview : ""
+  return t.trim().split("\n")[0] || undefined
+}

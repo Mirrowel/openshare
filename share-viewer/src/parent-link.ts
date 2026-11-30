@@ -24,15 +24,20 @@ export function findParentTurn(data: ShareData, childSessionID: string, parentSe
   // 1. the child's own back-link stamps are authoritative AND available
   // cold: a child page has loaded its bodies but not the parent's, so
   // the parent scan below can only see whatever parent page happened to
-  // be loaded (on a cold child deep-link, usually nothing)
+  // be loaded (on a cold child deep-link, usually nothing). The stamped
+  // parent message must still EXIST - loaded, or present in the parent's
+  // index as a placeholder: a reverted-away call would otherwise yield a
+  // hash no row can ever satisfy, with the fallback below never tried
   const childMsgs = visibleMessages(data, childSessionID)
+  const parentKnown = new Set<string>((data.message[parentSessionID] ?? []).map((m: any) => m?.id).filter((id: any) => typeof id === "string"))
   for (const m of childMsgs as any[]) {
     if (m?.type !== "user") continue
     const meta = m.metadata
     if (
       typeof meta?.toolCallID === "string" &&
       typeof meta?.toolMessageID === "string" &&
-      (meta.toolSessionID == null || meta.toolSessionID === parentSessionID)
+      (meta.toolSessionID == null || meta.toolSessionID === parentSessionID) &&
+      parentKnown.has(meta.toolMessageID)
     ) {
       return {
         // placeholder: parentHash prefers the part anchor, so the user
@@ -72,6 +77,25 @@ export function findParentTurn(data: ShareData, childSessionID: string, parentSe
             }
           }
         }
+      }
+    }
+  }
+  // 3. the parent's INDEX names the spawning call: the tuple of a message
+  // whose tool parts spawn children lists them as `[partID, childID]`. It
+  // is the only link a child deleted on the client still has (its own
+  // prompts are gone from the host, so the plugin cannot stamp them), and
+  // it needs no loaded parent body - the index is there from the boot
+  // frame. Placeholders only: a loaded parent body above gave its label
+  for (const m of (data.message[parentSessionID] ?? []) as any[]) {
+    if (!m?._oshUnloaded || !Array.isArray(m._oshTasks)) continue
+    const hit = (m._oshTasks as Array<unknown>).find((t) => Array.isArray(t) && t[1] === childSessionID)
+    if (hit) {
+      return {
+        userID: "",
+        label: "parent turn",
+        sessionID: parentSessionID,
+        messageID: m.id,
+        partID: String((hit as Array<unknown>)[0]),
       }
     }
   }

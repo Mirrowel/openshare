@@ -777,31 +777,52 @@ const TextResultTool =
     )
   }
 
+/** A tool argument rendered for reading: strings as-is, anything
+ *  structured (arrays, objects) as indented JSON. */
+const argText = (v: unknown): string => {
+  if (typeof v === "string") return v
+  if (v === undefined) return ""
+  try {
+    return JSON.stringify(v, null, 2)
+  } catch {
+    return String(v)
+  }
+}
+/** Inline args stay short: a value longer than this moves to the body. */
+const INLINE_ARG_MAX = 48
+const INLINE_ARGS_MAX = 3
+
 /** Unknown tools (ctx_* helpers, MCP servers, anything the kit never
  *  registered): the kit's GenericTool prints the raw input and output with no
  *  card, no copy and no wrap control. Give them the same output surface as
- *  grep/glob/list so every result reads the same way. */
+ *  grep/glob/list so every result reads the same way. The trigger keeps
+ *  only SHORT arguments inline; anything long or structured reads in the
+ *  body as `key: value` lines above the output (the Shell treatment). */
 const GenericOutputTool = (props: ToolProps) => {
   const input = createMemo<Record<string, unknown>>(() => (props.input as any) ?? {})
-  const argsSummary = createMemo(() =>
-    Object.entries(input())
-      .filter(([, v]) => typeof v === "string" || typeof v === "number" || typeof v === "boolean")
-      .slice(0, 3)
-      .map(([k, v]) => `${k}=${String(v).slice(0, 60)}`)
-      .join("  "),
-  )
+  const args = createMemo(() => Object.entries(input()).filter(([, v]) => !(typeof v === "string" && v === "") && v !== undefined).map(([k, v]) => ({ k, text: argText(v), inline: (typeof v === "string" || typeof v === "number" || typeof v === "boolean") && String(v).length <= INLINE_ARG_MAX })))
+  const argsSummary = createMemo(() => {
+    const inline = args().filter((a) => a.inline).slice(0, INLINE_ARGS_MAX)
+    const rest = args().length - inline.length
+    return [...inline.map((a) => `${a.k}=${a.text}`), ...(rest > 0 ? [`+${rest}`] : [])].join("  ")
+  })
   const body = createMemo(() => {
-    const out = str(props.output)
-    if (out) return out.replace(/\r\n/g, "\n")
-    const rest = Object.entries(input()).filter(([, v]) => typeof v === "string" && (v as string).length > 60)
-    return rest.length ? rest.map(([k, v]) => `${k}: ${v}`).join("\n") : ""
+    // the trigger shows the whole input only when every argument is short
+    // and there are at most three; otherwise the body is the FULL input -
+    // a short fourth argument must not vanish between the `+N` and a body
+    // that listed only the long ones
+    const list = args()
+    const allInline = list.length <= INLINE_ARGS_MAX && list.every((a) => a.inline)
+    const out = str(props.output).replace(/\r\n/g, "\n")
+    const head = list.length && !allInline ? `${list.map((a) => `${a.k}: ${a.text}`).join("\n\n")}\n\n` : ""
+    return head + out
   })
   const label = createMemo(() => String(props.tool ?? "tool").replace(/^osh_/, ""))
   return (
     <BasicTool
       {...props}
       icon="code-lines"
-      hasContent={!!body()}
+      hasContent={body().trim().length > 0}
       defer
       trigger={() => (
         <div data-slot="basic-tool-tool-info-structured">

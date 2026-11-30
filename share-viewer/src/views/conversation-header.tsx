@@ -9,6 +9,7 @@ import { SettingsPanel } from "../settings-panel"
 import { toggleInfoPanel } from "./info-panel"
 import { visibleMessages, type ShareData } from "../fold"
 import { copySessionMarkdown } from "../copy-markdown"
+import { clearHistoryNotice, historyNotice, loadHistoryFirst } from "../history-notice"
 import type { JSX } from "solid-js"
 import type { OshSettings } from "../settings"
 import type { useShareSource } from "../data-source"
@@ -86,7 +87,7 @@ export function AppHeader(props: {
         <button
           class="size-6 flex items-center justify-center rounded-md text-icon-base hover:text-icon-strong-base hover:bg-surface-base cursor-pointer bg-transparent border-none p-0"
           title="copy session as markdown"
-          onClick={() => void copySessionMarkdown(props.data, props.sessionID)}
+          onClick={() => void loadHistoryFirst(props.source, props.sessionID).then((ok) => ok && copySessionMarkdown(props.data, props.sessionID))}
         >
           <Icon name="copy" size="small" />
         </button>
@@ -109,6 +110,20 @@ export function AppHeader(props: {
           sessionTools={sessionTools()}
         />
       </div>
+      {/* a failed history load (copy, search): said here, where the action
+          starts - never a truncated transcript handed over in silence */}
+      <Show when={historyNotice()}>
+        <div role="alert" class="absolute left-0 right-0 top-full px-4 py-1 text-12-regular text-text-base bg-surface-raised-base border-b border-border-weak-base">
+          {historyNotice()}
+          <button
+            type="button"
+            class="ml-2 bg-transparent border-none p-0 cursor-pointer text-12-regular text-text-weak hover:text-text-strong"
+            onClick={clearHistoryNotice}
+          >
+            dismiss
+          </button>
+        </div>
+      </Show>
     </header>
   )
 }

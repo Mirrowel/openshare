@@ -110,7 +110,10 @@ idempotently or throws "upstream drifted". Files are under
   whole turn's tools into one block; ours groups per assistant message with
   a message-id merge guard, adds the `message` spacing category (the break
   between two messages), and projects todos/compaction/agent-switch rows
-  that the app otherwise drops.
+  that the app otherwise drops. The `message` category sits on the first
+  row of every assistant message after the turn's first, whatever the
+  previous message ended on and the next one starts with: one gap between
+  any two messages (tool-to-tool messages used to hug at the tool spacing).
 - **session-timeline-row.tsx — spacing union**: forwards the `message`
   category so the row renderer can break between messages; keeps upstream's
   padding classes (our unlayered CSS keys on `data-timeline-spacing`).

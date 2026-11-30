@@ -10,7 +10,7 @@ import { Popover } from "@kobalte/core/popover"
 import { HoverCard } from "@kobalte/core/hover-card"
 import { Menu } from "@opencode/ui/menu"
 import { Icon } from "@opencode/ui/icon"
-import { createSignal, For, Show } from "solid-js"
+import { createMemo, createSignal, For, Show } from "solid-js"
 import { TurnContextMenu } from "../hover-rail"
 import type { V2Message } from "../fold"
 
@@ -34,13 +34,17 @@ export function TurnNav(props: {
   // viewport's far left)
   let labelEl: HTMLSpanElement | undefined
   const compact = () => desktop() && props.collapsed
-  const currentIndex = () => props.messages.findIndex((m) => m.id === props.current)
+  // id -> position, built once per turn list: every row and the trigger
+  // used to scan the whole list for its own number, quadratic in the turn
+  // count and re-run on every fold
+  const positions = createMemo(() => new Map(props.messages.map((m, i) => [m.id, i] as const)))
+  const currentIndex = () => positions().get(props.current) ?? -1
   const TurnEntry = (p: { message: V2Message; number: number }) => {
     const [menuOpen, setMenuOpen] = createSignal(false)
     const [menuAt, setMenuAt] = createSignal<{ x: number; y: number } | undefined>()
     const [previewOpen, setPreviewOpen] = createSignal(false)
     let row: HTMLDivElement | undefined
-    const label = () => p.message.text?.trim().split("\n")[0] || "Untitled prompt"
+    const label = () => p.message.text?.trim().split("\n")[0] || (p.message as any)._oshPreview?.split("\n")[0] || "Untitled prompt"
     const focus = () => {
       props.onFocus(p.message)
       setOpen(false)
@@ -127,7 +131,7 @@ export function TurnNav(props: {
       </Show>
       <ul class="flex flex-col m-0 p-0 list-none" style={compact() ? { "margin-block": "auto" } : undefined} classList={{ "gap-0.5": !compact(), "ml-3 pl-2 border-l border-border-weak-base": !!props.parent && !compact() }}>
         <For each={props.filtered}>
-          {(message) => <li><TurnEntry message={message} number={props.messages.indexOf(message) + 1} /></li>}
+          {(message) => <li><TurnEntry message={message} number={(positions().get(message.id) ?? -1) + 1} /></li>}
         </For>
       </ul>
       <Show when={props.filtered.length === 0}>

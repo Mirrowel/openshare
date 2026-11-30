@@ -14,22 +14,26 @@ import { sessionStatus, sessionStatusFor, type ShareData } from "../fold"
 import { armToggleAnchor, settleToggleAnchor } from "../toggle-anchor"
 import { claimDisclosure, disclosureOwned, dismissSearchKey, engineClicking, releaseDisclosure, searchKeyDismissed, searchOwnsDisclosure } from "../search-state"
 import { createStore } from "solid-js/store"
+import { createSignal } from "solid-js"
 import type { OshSettings } from "../settings"
 import type { ToolEntry } from "./session-data"
 
-// the page's share data + subagent navigation, set once per view mount
+// the page's share data + subagent navigation, set by the view host
 // (avoids plumbing it through every ordered-entry component). The nav
 // bundle is what makes subagent rows clickable: the vendored renderer
-// links through data.sessionHref and clicks through data.navigateToSession
+// links through data.sessionHref and clicks through data.navigateToSession.
+// The data is a SIGNAL: every fold replaces the document object, and a
+// plain variable captured at mount froze each card's status at the first
+// one it saw (a finished subagent stayed "running" forever)
 export type VendoredNav = {
   sessionHref: (id: string, anchor?: string) => string | undefined
   navigateToSession: (id: string, anchor?: string) => void
 }
-let currentData: ShareData | undefined
+const [currentData, setCurrentData] = createSignal<ShareData | undefined>()
 let currentNav: VendoredNav | undefined
 export function setVendoredData(d: ShareData | undefined, nav?: VendoredNav) {
-  currentData = d
-  currentNav = nav
+  setCurrentData(d)
+  if (nav) currentNav = nav
 }
 
 // per-entry open state for composed views. MUST be a reactive STORE, not a
@@ -40,7 +44,7 @@ const [partOpen, setPartOpen] = createStore<Record<string, boolean | undefined>>
 armToggleAnchor()
 
 export function VendoredPart(props: { entry: ToolEntry; settings: OshSettings; data?: ShareData }) {
-  const data = () => props.data ?? currentData
+  const data = () => props.data ?? currentData()
   const entryId = () => String((props.entry.part as any)?.id ?? props.entry.tool + ":" + ((props.entry.part as any)?.time?.created ?? "x"))
   // a live search PRE-OPENS its hits (open on first paint, never clicked
   // at arrival); a manual collapse during that search wins for that

@@ -5,7 +5,7 @@
 // settings - no VIEW_MARKS table, no triple id, no shared-file edits when
 // a view adds a setting.
 import type { JSX } from "solid-js"
-import type { ShareData } from "../fold"
+import type { ShareData, SessionLite } from "../fold"
 import type { useShareSource } from "../data-source"
 import type { OshSettings } from "../settings"
 import type { Skin } from "./base-view"
@@ -138,16 +138,35 @@ export function viewSupportsPaged(id: string): boolean {
 }
 
 // which session a route renders (main or subagent). A session-id route
-// (`/s/<share>/ses_...`) resolves by identity and never moves; the legacy
-// numeric route (`/s/<share>/3`) resolves against children(), whose order
-// is task-appearance over the LOADED root messages and so drifts as
-// history pages land — kept only so old links land somewhere. Shared with
-// the classic chrome so every view lands on the same session
-export function resolveSessionID(data: ShareData, sub: SubRoute | undefined): string {
-  if (sub == null) return data.sessionID
-  if (typeof sub === "string") return children(data).some((s) => s.sessionID === sub) ? sub : data.sessionID
+// (`/s/<share>/ses_...`) resolves by identity and never moves: against the
+// session item, which the first frame always carries - never against
+// children(), whose membership depends on which root messages are loaded
+// (a cold child URL whose spawning call sits in unloaded history must
+// still open that child). The legacy numeric route (`/s/<share>/3`)
+// resolves against children(), whose order is task-appearance over the
+// LOADED root messages and so drifts as history pages land - kept only so
+// old links land somewhere. Shared with the classic chrome so every view
+// lands on the same session
+export function resolveSubSession(data: ShareData, sub: SubRoute | undefined): { sessionID: string; session: SessionLite } | undefined {
+  if (sub == null) return undefined
+  if (typeof sub === "string") {
+    // any session of this share's TREE: a subagent can itself spawn one,
+    // and a grandchild's parentID names the child, not the root
+    if (sub === data.sessionID) return undefined
+    const byId = new Map<string, SessionLite>()
+    for (const s of data.session) if (s.id) byId.set(s.id, s)
+    const s = byId.get(sub)
+    if (!s) return undefined
+    let cursor: SessionLite | undefined = s
+    for (let hops = 0; hops < 16 && cursor?.parentID && cursor.parentID !== data.sessionID; hops++) cursor = byId.get(cursor.parentID)
+    return cursor?.parentID === data.sessionID ? { sessionID: sub, session: s } : undefined
+  }
   const hit = children(data).find((s) => s.index === sub)
-  return hit ? hit.sessionID : data.sessionID
+  return hit ? { sessionID: hit.sessionID, session: hit.session } : undefined
+}
+
+export function resolveSessionID(data: ShareData, sub: SubRoute | undefined): string {
+  return resolveSubSession(data, sub)?.sessionID ?? data.sessionID
 }
 
 import { children } from "../fold"

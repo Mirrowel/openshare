@@ -58,6 +58,10 @@ function scopeHits(s: SessionSection, query: string, active: Set<SearchScope>): 
   // EVERY prompt of a burst is searchable (the leader alone dropped
   // matches that only the 2nd+ prompt carries)
   for (const p of s.prompts ?? [{ id: "", text: s.prompt }]) push("prompts", p.text)
+  // a prompt whose body is not loaded yet carries the index's excerpt on
+  // the section: searchable, so a turn is findable before its page lands
+  // (the hit pages it in through the normal jump)
+  push("prompts", s.preview)
   push("responses", s.response)
   if (active.has("thinking")) for (const r of s.reasoning) {
     // the kit synthesizes `${messageID}:reasoning:${ordinal}` for

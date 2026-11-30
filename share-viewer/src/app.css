@@ -262,19 +262,24 @@ html[data-osh-toolinfo="off"] [data-component="reasoning-part"] [data-slot="basi
    attribute; these UNLAYERED rules win the cascade over tailwind's
    @layer utilities regardless of specificity (app.css @source-scans the
    vendor trees, so the classes are generated - they simply lose).
-   tool: tool-to-tool hugs (5px). content: prose rows breathe (10px).
-   message: a NEW assistant message inside one turn gets a clear 24px
-   break (e.g. the previous response's last tool call -> the next
-   response's thought). Tool->tool message boundaries do NOT break
-   (pure-tool clusters flow as one action - decided in the projection).
-   Thought rows hug: a reasoning row tightens to 4px and the row AFTER
-   a thought (its completion text) to 6px - a thought is the opening of
-   its message, not a standalone block. Order matters: these come first,
-   the spacing-attr rules below override on ties (message breaks win). */
-[data-timeline-row]:has([data-component="reasoning-part"]) {
+     tool: tool-to-tool hugs (5px). content: prose rows breathe (10px -
+     unchanged by the message-gap round: inside a message nothing moved).
+     message: ONE gap between any two assistant messages (19px), no matter
+     what the previous message ended on and the next one starts with - the
+     projection marks every message's first row "message" (tool->tool
+     clusters used to hug; now they break like every other boundary).
+     Thought rows hug: a reasoning row tightens to 4px and the row AFTER
+     a thought (its completion text) to 4px - a thought is the opening of
+     its message, not a standalone block. Order matters: these come first,
+     the spacing-attr rules below override on ties (message breaks win).
+     Their :has() argument sits in :where() on purpose: at its natural
+     weight the adjacent rule outranked the message rule everywhere rows
+     are siblings (the non-virtualized timeline), and a message that
+     starts right after a thought got the hug instead of the break. */
+[data-timeline-row]:has(:where([data-component="reasoning-part"])) {
   padding-top: 4px;
 }
-[data-timeline-row]:has([data-component="reasoning-part"]) + [data-timeline-row] {
+[data-timeline-row]:has(:where([data-component="reasoning-part"])) + [data-timeline-row] {
   padding-top: 4px;
 }
 
@@ -285,7 +290,7 @@ html[data-osh-toolinfo="off"] [data-component="reasoning-part"] [data-slot="basi
   padding-top: 10px;
 }
 [data-timeline-row][data-timeline-spacing="message"] {
-  padding-top: 24px;
+  padding-top: 19px;
 }
 
 /* Upstream gives every [data-component="text-part"] margin-top: 24px and

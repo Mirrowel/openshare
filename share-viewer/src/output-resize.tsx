@@ -27,8 +27,17 @@ type CardMemory = { h?: number; top?: number }
 const cardMemory = new Map<string, CardMemory>()
 const memoryKey = (card: Element) => {
   const row = card.closest("[data-row-key]")?.getAttribute("data-row-key")
-  const part = card.closest("[data-timeline-part-id]")?.getAttribute("data-timeline-part-id")
-  return row && part ? `${row}\n${part}\n${card.getAttribute("data-osh-out") ?? ""}` : undefined
+  // a single part's id, or the GROUP's id list: a grouped card (patch
+  // groups, read-tool groups) has no singular id in its ancestry, and
+  // without a key its drag height and scroll reset every time its row
+  // left the window. Several cards of one kind inside a group are told
+  // apart by their order
+  const holder = card.closest("[data-timeline-part-id], [data-timeline-part-ids]")
+  const part = holder?.getAttribute("data-timeline-part-id") ?? holder?.getAttribute("data-timeline-part-ids")
+  const kind = card.getAttribute("data-osh-out") ?? ""
+  const sameKind = holder ? Array.from(holder.querySelectorAll("[data-osh-out]")).filter((el) => el.getAttribute("data-osh-out") === kind) : []
+  const nth = sameKind.length > 1 ? sameKind.indexOf(card) : 0
+  return row && part ? `${row}\n${part}\n${kind}\n${nth}` : undefined
 }
 const remember = (card: Element, patch: CardMemory) => {
   const key = memoryKey(card)

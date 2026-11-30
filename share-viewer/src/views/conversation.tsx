@@ -26,6 +26,7 @@ import { useSessionSections } from "./session-data"
 import { applyCodeSurface } from "./registry"
 import { setFileTitlePathFirst } from "../tool-overrides"
 import { SearchControl } from "../search-palette"
+import { setHistoryNotice } from "../history-notice"
 import type { ViewProps } from "./registry"
 
 export function ConversationView(props: ViewProps) {
@@ -233,7 +234,7 @@ export function ConversationView(props: ViewProps) {
       timelineDetail={timelineDetail() as any}
       followLive={props.settings.followLive && (!focused() || !!p.focusID)}
       unloaded={() => props.source.unloaded?.(props.sessionID) ?? []}
-      loadOlder={(toward) => props.source.loadOlder?.(props.sessionID, toward) ?? Promise.resolve(false)}
+      loadOlder={(toward, bulk) => props.source.loadOlder?.(props.sessionID, toward, bulk) ?? Promise.resolve(false)}
       onReady={(controls) => {
         if (!p.focusID) timeline = controls
       }}
@@ -310,7 +311,18 @@ export function ConversationView(props: ViewProps) {
         searchControl={
           <SearchControl
             sections={sections}
-            onOpen={() => timeline?.loadAll?.() ?? props.source.loadAll?.(props.sessionID)}
+            onOpen={async () => {
+              // the timeline walk keeps the reader's row pinned through
+              // every prepend; the data source then closes any seek gap.
+              // A failed load is reported, never searched around
+              try {
+                await (timeline?.loadAll?.() ?? props.source.loadAll?.(props.sessionID))
+                await props.source.loadAll?.(props.sessionID)
+              } catch (e) {
+                console.warn("[openshare] history could not be loaded fully:", e)
+                setHistoryNotice("Could not load the full history to search: " + String((e as Error)?.message ?? e))
+              }
+            }}
             unloaded={() => props.source.unloaded?.(props.sessionID) ?? []}
             sessionKey={() => props.sessionID}
             onJump={(sectionId) => {

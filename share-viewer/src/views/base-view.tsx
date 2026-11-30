@@ -15,6 +15,7 @@ import { viewSupportsPaged } from "./registry"
 import { ViewProvider, type ViewContextValue } from "./view-context"
 import { copySessionMarkdown } from "../copy-markdown"
 import { downloadSessionExport } from "../export-session"
+import { clearHistoryNotice, historyNotice, loadHistoryFirst } from "../history-notice"
 import { Markdown } from "@opencode/session-ui/markdown"
 import { MetaLine } from "./meta-line"
 import { VendoredPart } from "./vendored-part"
@@ -165,8 +166,11 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
   const q = () => props.search.trim().toLowerCase()
   const visible = createMemo(() => {
     if (!q()) return sections()
+    // an unloaded turn matches through its index preview, the same text
+    // the palette searches, so one query finds the same turns on a skin
+    // and in the palette
     return sections().filter(
-      (s) => s.prompt.toLowerCase().includes(q()) || s.response.toLowerCase().includes(q()),
+      (s) => s.prompt.toLowerCase().includes(q()) || (s.preview ?? "").toLowerCase().includes(q()) || s.response.toLowerCase().includes(q()),
     )
   })
 
@@ -304,8 +308,10 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
     model: () => model(),
     status: () => props.source.status(),
     back: () => back(),
-    copyMarkdown: () => copySessionMarkdown(props.data, props.sessionID),
-    exportSession: () => downloadSessionExport(props.data as never, props.sessionID, info()?.title),
+    // a paged session copies/exports its WHOLE history: load it first, and
+    // skip the action when that load fails (never a truncated transcript)
+    copyMarkdown: () => loadHistoryFirst(props.source, props.sessionID).then((ok) => (ok ? copySessionMarkdown(props.data, props.sessionID) : undefined)),
+    exportSession: () => loadHistoryFirst(props.source, props.sessionID, "exported").then((ok) => (ok ? downloadSessionExport(props.data as never, props.sessionID, info()?.title) : undefined)),
     isSub: () => isSub(),
     cachePrefix,
   }
@@ -323,6 +329,21 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
             <SearchControl sections={sections} onJump={jumpToSection} />
           }
         />
+        {/* a history load that failed before copy, export or search
+            reports here, in the shared chrome: every skin shows the same
+            notice (the classic and conversation headers carry their own) */}
+        <Show when={historyNotice()}>
+          <div role="alert" class="px-4 py-1 text-12-regular text-text-base bg-surface-raised-base border-b border-border-weak-base">
+            {historyNotice()}
+            <button
+              type="button"
+              class="ml-2 bg-transparent border-none p-0 cursor-pointer text-12-regular text-text-weak hover:text-text-strong"
+              onClick={clearHistoryNotice}
+            >
+              dismiss
+            </button>
+          </div>
+        </Show>
       <div class="flex flex-col flex-1 min-h-0">
           {/* the narrow bar's slot: column flow above the row (the row is
               a stretch row for the sidebar variant - an in-flow bar there
@@ -337,7 +358,8 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
               onSetVariant={(promptNav) => props.updateSettings({ promptNav })}
               parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: back } : undefined}
               label={(i) => {
-                const p = visible()[i]?.prompt
+                const s = visible()[i]
+                const p = s?.prompt || s?.preview
                 return typeof p === "string" ? p.trim().split("\n")[0] : undefined
               }}
               onSelect={(i) => {
@@ -371,7 +393,8 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
               onSetPreviewLines={({ prompt: previewPromptLines, response: previewResponseLines }) => props.updateSettings({ previewPromptLines, previewResponseLines })}
               parentLink={parentTurn() ? { label: parentTurn()!.label, onParent: back } : undefined}
               label={(i) => {
-                const p = visible()[i]?.prompt
+                const s = visible()[i]
+                const p = s?.prompt || s?.preview
                 return typeof p === "string" ? p.trim().split("\n")[0] : undefined
               }}
               preview={(i) => visible()[i]?.response || undefined}

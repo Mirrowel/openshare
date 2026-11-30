@@ -184,7 +184,7 @@ copyTree(join(SRC, "packages/session-ui/src"), join(ROOT, "vendor/session-ui-v2/
     if (!s.includes("openshare fork: each segment call starts")) {
       patch(
         /(^import \{ TimelineRow[^\r\n]*\r?\n)/m,
-        "$1\n// openshare module: segment marker\nlet openshareSegmentStart = false\n// openshare fork: was the last pushed AssistantPart row a tool row? drives\n// the tool->tool message-break suppression (pure-tool message clusters)\nlet opensharePrevRowTool = false\n",
+        "$1\n// openshare module: segment marker\nlet openshareSegmentStart = false\n",
         "segment marker",
       )
       // insert at the head of appendAssistantSegment; older revs guard
@@ -226,29 +226,15 @@ copyTree(join(SRC, "packages/session-ui/src"), join(ROOT, "vendor/session-ui-v2/
       // broke on any upstream reordering - each line below is verified
       // unique in pristine projection.ts).
       patch(
-        / {10}const tool = group\.type !== "part" \|\| items\[offset\]\?\.content\.type !== "text"/,
-        [
-          '          const tool = group.type !== "part" || items[offset]?.content.type !== "text"',
-          '          // openshare fork: does this row START with a bare tool call? (a',
-          '          // tool group, or a part whose content is a tool) - needed for the',
-          '          // tool->tool suppression below',
-          '          const firstIsTool = group.type !== "part" || items[offset]?.content.type === "tool"',
-        ].join("\n"),
-        "assistant firstIsTool",
-      )
-      patch(
         / {10}offset \+= group\.type === "part" \? 1 : group\.refs\.length/,
         [
           '          offset += group.type === "part" ? 1 : group.refs.length',
-          '          // openshare fork: the first row of every assistant message (after',
-          "          // the turn's first) carries the \"message\" break - EXCEPT when the",
-          '          // previous row ended in a tool call AND this row starts with one',
-          '          // (pure-tool messages flow as one action cluster; a break belongs',
-          '          // only where the content TYPE changes: tool->reasoning/text)',
-          "          const messageStart =",
-          "            openshareSegmentStart && assistantGroupIndex > 0 && !(firstIsTool && opensharePrevRowTool)",
+          "          // openshare fork: the first row of every assistant message (after",
+          "          // the turn's first) carries the \"message\" break, whatever the",
+          "          // previous message ended on and this one starts with: ONE gap",
+          "          // between any two messages (tool->tool clusters used to hug)",
+          "          const messageStart = openshareSegmentStart && assistantGroupIndex > 0",
           "          openshareSegmentStart = false",
-          "          opensharePrevRowTool = firstIsTool",
         ].join("\n"),
         "assistant messageStart",
       )
@@ -277,6 +263,32 @@ copyTree(join(SRC, "packages/session-ui/src"), join(ROOT, "vendor/session-ui-v2/
           "    ) {",
         ].join("\n"),
         "groupMessages guard",
+      )
+      // openshare fork: ONE gap between any two messages. A grouped
+      // shell/notice (the context-group row) opening a message breaks like
+      // every other boundary; upstream recomputed "tool" here regardless
+      // of the row above, so a message opening on a grouped shell hugged
+      // the previous message's last row
+      patch(
+        / {12}spacing:\r?\n {14}Predicate\.isTagged\(above, "AssistantPart"\) \|\| Predicate\.isTagged\(above, "Error"\) \? "tool" : undefined,\r?\n {12}group: \{\r?\n {14}type: "context",/,
+        [
+          "            // openshare fork: ONE gap between any two messages - a grouped",
+          "            // shell/notice opening a message (the row above belongs to a",
+          "            // different one, or ended the previous message with an error)",
+          "            // breaks like every other message boundary",
+          "            spacing:",
+          '              Predicate.isTagged(above, "Error") ||',
+          '              (Predicate.isTagged(above, "Shell") && above.messageID !== row.messageID) ||',
+          '              (Predicate.isTagged(above, "AssistantPart") &&',
+          '                (above.group.type === "part" ? above.group.ref.messageID : above.group.refs.at(-1)?.messageID) !== row.messageID)',
+          '                ? "message"',
+          '                : Predicate.isTagged(above, "AssistantPart")',
+          '                  ? "tool"',
+          "                  : undefined,",
+          "            group: {",
+          '              type: "context",',
+        ].join("\n"),
+        "context group message break",
       )
     }
 
@@ -583,7 +595,11 @@ function mainThreadWorker(): Worker {
 // different render options.
 {
   const pierreDir = join(ROOT, "vendor/session-ui-v2/src/pierre")
-  const workerSrcDir = join(ROOT, "node_modules/@pierre/diffs/dist/worker")
+  // the installed package the copies are made from: the real root's in a
+  // regen, and the real root's in --check too (its temp root has no
+  // node_modules) - a dry run that skipped this block left these files
+  // forever unverified
+  const workerSrcDir = join(REAL_ROOT, "node_modules/@pierre/diffs/dist/worker")
   if (existsSync(workerSrcDir)) {
     const chunkFiles = readdirSync(workerSrcDir).filter((f) => f.endsWith(".js"))
     const selfListen = 'self.addEventListener("message", (event) => {\n\thandleMessage(event.data);\n});\n'
@@ -2106,8 +2122,12 @@ writeFileSync(
         "@opencode/client": "file:../client-v2",
         "@opencode/ui": "file:../ui-v2",
         "@opencode/util": "file:../util-v2",
-        // only when the vendored tree exists (newer betas only)
-        ...(existsSync(join(ROOT, "vendor/patchmark-v2")) ? { "@opencode/patchmark": "file:../patchmark-v2" } : {}),
+        // only when the beta carries the vendored tree (newer betas only).
+        // Keyed on the SOURCE: testing the output root was true in a regen
+        // only because the previous run's directory was still there, so a
+        // clean checkout generated `workspace:*`, which resolves nowhere
+        // outside the upstream workspace
+        ...(existsSync(join(SRC, "packages/patchmark/src")) ? { "@opencode/patchmark": "file:../patchmark-v2" } : {}),
       },
     },
     null,
@@ -2318,9 +2338,56 @@ if (fromDownload && cacheDir && !process.env.OPENSHARE_VENDOR_KEEP_CACHE) rmSync
   }
 }
 if (DRY) {
-  const count = readdirSync(join(ROOT, "vendor"), { recursive: true }).length
-  console.log(`check complete — every anchor applies; a real run would rewrite vendor/ (${count} entries)`)
+  // anchors applying is only half of the contract: the committed vendor/
+  // must BE this output. A hand edit to a vendored file - the exact thing
+  // the patch catalogue exists to prevent - passes an anchor-only check
+  // and is silently reverted by the next real regen. Compare every file
+  // this run produces against the repo (CRLF-normalized: the dev box may
+  // check out CRLF); hand-maintained files such as VENDOR.md are not
+  // produced here and are not compared. V2-SOURCE.txt carries the regen
+  // date and differs by design.
+  const fresh = join(ROOT, "vendor")
+  const committed = join(REAL_ROOT, "vendor")
+  const norm = (s) => s.replace(/\r\n/g, "\n")
+  const drift = []
+  let compared = 0
+  for (const rel of readdirSync(fresh, { recursive: true })) {
+    const from = join(fresh, rel)
+    if (!statSync(from).isFile() || rel === "V2-SOURCE.txt") continue
+    const to = join(committed, rel)
+    compared++
+    if (!existsSync(to)) drift.push(`${rel}: missing from the repo`)
+    else if (norm(readFileSync(from, "utf8")) !== norm(readFileSync(to, "utf8"))) {
+      // name the first differing line: "differs" alone sends the reader hunting
+      const a = norm(readFileSync(to, "utf8")).split("\n")
+      const b = norm(readFileSync(from, "utf8")).split("\n")
+      let i = 0
+      while (i < a.length && i < b.length && a[i] === b[i]) i++
+      const show = (s) => JSON.stringify(String(s ?? "<end of file>").trim().slice(0, 90))
+      drift.push(`${rel}: differs from the committed file (line ${i + 1}: committed ${show(a[i])} vs generated ${show(b[i])}; ${a.length} vs ${b.length} lines)`)
+    }
+  }
+  // the other direction: a committed file this pin no longer produces
+  // (removed upstream) passes the comparison above and is deleted by the
+  // next real regen. Only the top-level entries this run produces are
+  // walked: vendor/ also holds other scripts' output and hand-maintained
+  // files
+  for (const rel of readdirSync(committed, { recursive: true })) {
+    const parts = String(rel).split(/[\\/]/)
+    // node_modules inside a vendored package is installed, not vendored
+    if (rel === "VENDOR.md" || rel === "V2-SOURCE.txt" || parts.includes("node_modules")) continue
+    const head = parts[0]
+    if (!existsSync(join(fresh, head))) continue
+    const from = join(committed, rel)
+    if (statSync(from).isFile() && !existsSync(join(fresh, rel))) drift.push(`${rel}: committed, but this pin does not produce it (a regen deletes it)`)
+  }
   rmSync(ROOT, { recursive: true, force: true })
+  if (drift.length) {
+    console.error(`vendor-v2: --check found ${drift.length} file(s) not matching the patch script (hand edit, or a regen that was not committed?):`)
+    for (const d of drift) console.error("  " + d)
+    process.exit(1)
+  }
+  console.log(`check complete - every anchor applies and all ${compared} files match the committed vendor/ tree`)
 } else {
   console.log("vendor complete")
 }

@@ -10,8 +10,13 @@
 //   demo    — ?demo in vite dev renders the built-in fixture (src/demo.ts);
 //             viewer development with no worker, share or auth.
 import { createMemo, createSignal } from "solid-js"
-import { fold, type ShareData } from "./fold"
+import { fold, type MessageIndexEntry, type ShareData } from "./fold"
 import { demoSnapshot } from "./demo"
+
+/** Pause between the pages of a background gap reconnect (see fillGap):
+ *  long enough for a mounting view, a scroll or a child page to get its
+ *  own work in between two page merges. */
+const FILL_GAP_PACE_MS = 250
 
 export type Branding = {
   name?: string
@@ -54,9 +59,14 @@ export type Source = {
   /** Message ids of `sessionID` whose bodies are not loaded yet, oldest
    * first. Empty when everything is loaded. */
   unloaded?: (sessionID: string) => string[]
+  /** True while `sessionID` has unloaded bodies and no page was ever
+   * fetched for it (a subagent page entered cold): its newest page is the
+   * first request. */
+  neverFetched?: (sessionID: string) => boolean
   /** Fetch the next older page of `sessionID`, or — with `toward` — the
-   * page ending at that message. Resolves true when bodies arrived. */
-  loadOlder?: (sessionID: string, toward?: string) => Promise<boolean>
+   * page ending at that message. Resolves true when bodies arrived.
+   * `bulk` asks for the server's large page (search, copy, export). */
+  loadOlder?: (sessionID: string, toward?: string, bulk?: boolean) => Promise<boolean>
   /** True while an older page is in flight for `sessionID`. */
   loadingOlder?: (sessionID: string) => boolean
   /** Bring in every remaining body of `sessionID` (search, copy, export
@@ -64,8 +74,6 @@ export type Source = {
    * fully loaded or unpaged share. */
   loadAll?: (sessionID: string) => Promise<void>
 }
-
-export type MessageIndexEntry = [id: string, created: number, bytes: number, role: string, tools: number]
 
 /** The subagent page a route addresses. A session id is the STABLE form
  * (`/s/<share>/ses_...`): it survives history pages loading, re-syncs and
@@ -138,7 +146,12 @@ export function useShareSource(): Source {
   const [shareTitle, setShareTitle] = createSignal<string | undefined>(undefined)
   // paging state (live shares read paged): the per-session message index
   // and, per session, the cursor of the next older page and whether that
-  // page is in flight. A session absent from `cursors` is fully loaded.
+  // page is in flight. A cursor of `undefined` means the session was never
+  // fetched (a subagent page entered cold), `null` that nothing is older
+  // than what is loaded, a number the position the next older page ends
+  // at. A session missing from `index` is either fully loaded in the boot
+  // frame (unpaged shares carry no index) or not indexed yet
+  // (`neverFetched` tells those apart by the index's presence).
   const [index, setIndex] = createSignal<Record<string, MessageIndexEntry[]> | undefined>(undefined)
   const [cursors, setCursors] = createSignal<Record<string, number | null>>({})
   const [loading, setLoading] = createSignal<Record<string, boolean>>({})
@@ -276,6 +289,9 @@ function liveSource(ctx: any): Source {
   const { shareID, sub, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
   const { setIndex, setCursors, setLoading, cursors, loading, index } = ctx
   let stopped = false
+  // set when the server refused the stream for this share (an old server
+  // past its single-response ceiling): the page lives on polling
+  let wsRefused = false
   let ws: WebSocket | undefined
   let pollTimer: any
   let wsRetryTimer: any
@@ -344,8 +360,13 @@ function liveSource(ctx: any): Source {
    * request), then the gap between it and the already-loaded rows fills
    * in the background toward newer messages. A session whose cursor is
    * UNDEFINED was never fetched (a subagent page entered cold): its
-   * newest page is the first page — the same request, no cursor. */
-  const loadOlder = async (sid: string, toward?: string): Promise<boolean> => {
+   * newest page is the first page — the same request, no cursor.
+   *
+   * Page budgets ride `budget=`: a session's first page is the small
+   * `first` page (about a screen), a scroll or seek page is a `chunk`;
+   * `bulk` (search, copy, export) takes the server's large default —
+   * fewer round trips off the hot path. */
+  const loadOlder = async (sid: string, toward?: string, bulk = false): Promise<boolean> => {
     const cursorRaw = cursors()[sid]
     const target = toward && index()?.[sid]?.find((t) => t[0] === toward)
     if (!target && cursorRaw === null) return false
@@ -363,8 +384,9 @@ function liveSource(ctx: any): Source {
     setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: true }))
     const isRoot = sid === ctx.sessionID()
     const sessionParam = isRoot ? "" : `&session=${encodeURIComponent(sid)}`
+    const budgetParam = bulk ? "" : `&budget=${cursorRaw === undefined && !target ? "first" : "chunk"}`
     const fetchPage = async (query: string) => {
-      const res = await fetch(`/api/share/${shareID}/data?paged=1${sessionParam}${query}`, { cache: "no-store", signal: AbortSignal.timeout(30000) })
+      const res = await fetch(`/api/share/${shareID}/data?paged=1${sessionParam}${budgetParam}${query}`, { cache: "no-store", signal: AbortSignal.timeout(30000) })
       if (!res.ok) return undefined
       return res.json()
     }
@@ -413,10 +435,18 @@ function liveSource(ctx: any): Source {
         })
         replaceSkeleton(body.index.skeleton ?? [])
       }
-      // progress is measured by the oldest loaded message moving: a page
-      // that added nothing means the server has no more for this cursor
+      // progress is measured by the oldest loaded message moving. A page
+      // that added nothing ends the session ONLY when the server also has
+      // nothing older: a page can overlap what is loaded (a tombstone
+      // shifted the positions by one) while older pages exist, and nulling
+      // the cursor there told every reader the history was complete. A
+      // FIRST page is the exception on both counts: every body in it can
+      // be present already (a child that streamed in over the socket
+      // before the reader opened it) while older history exists beyond it,
+      // so there the server's cursor stands
       const next = body.cursor ?? null
-      setCursors((prev: Record<string, number | null>) => ({ ...prev, [sid]: fresh === 0 ? null : next }))
+      const first = cursorRaw === undefined || cursorRaw === null
+      setCursors((prev: Record<string, number | null>) => ({ ...prev, [sid]: !first && fresh === 0 && next === null ? null : next }))
       return fresh > 0
     } catch (e) {
       // a transient fetch failure propagates: the history machine cools
@@ -428,18 +458,48 @@ function liveSource(ctx: any): Source {
   }
 
   /** Pages after a seek page, toward newer messages, until the already
-   * loaded rows are reached (a page that adds nothing ends it). */
+   * loaded rows are reached (a page that adds nothing ends it). Paced:
+   * one page per idle beat, so a long reconnect never starves the
+   * foreground (a child page mounting, a scroll) the way 15 back-to-back
+   * megabyte merges did. One walk per session: a seek that lands
+   * elsewhere while a walk runs queues its gap for when this one ends. */
+  const filling = new Set<string>()
+  const fillAgain = new Map<string, number>()
   const fillGap = async (sid: string, from: number) => {
+    if (filling.has(sid)) {
+      fillAgain.set(sid, from)
+      return
+    }
+    filling.add(sid)
     let pos = from
-    for (let i = 0; i < 500; i++) {
-      const next = await fillGapStep(sid, pos)
-      if (next === null) return
-      pos = next
+    let failures = 0
+    try {
+      for (let i = 0; i < 500; i++) {
+        try {
+          const next = await fillGapStep(sid, pos)
+          if (next === null) return
+          pos = next
+          failures = 0
+        } catch {
+          // a failed page is not a closed gap: retry a few times, then
+          // leave the gap for the next trigger (a seek landing, a bulk
+          // reader) instead of forgetting it
+          if (++failures >= 3) return
+        }
+        await new Promise((r) => setTimeout(r, failures ? 1000 : FILL_GAP_PACE_MS))
+      }
+    } finally {
+      filling.delete(sid)
+      const again = fillAgain.get(sid)
+      if (again !== undefined) {
+        fillAgain.delete(sid)
+        void fillGap(sid, again)
+      }
     }
   }
 
   const wire = () => {
-    if (needsAuth()) return
+    if (needsAuth() || wsRefused) return
     firstFrame = true // a fresh socket's first frame arrives per the since handshake below
     try {
       // local http workers (bun server, wrangler dev) speak plain ws://
@@ -465,10 +525,12 @@ function liveSource(ctx: any): Source {
       firstFrame = false
       if (frame.paged && frame.error) {
         // an old-server shape for a share past its single-response
-        // ceiling: reload through the paged poll path
-        stopped = true
-        cleanup()
-        tick().then(wire)
+        // ceiling: that server cannot stream this share, so stop
+        // reopening a socket it will refuse and poll the paged path
+        wsRefused = true
+        try { ws?.close() } catch {}
+        startPolling()
+        void tick()
         return
       }
       if (isFirst && frame.kind === "paged") {
@@ -494,7 +556,7 @@ function liveSource(ctx: any): Source {
       if (pollTimer) { clearInterval(pollTimer); pollTimer = undefined }
     })
     ws.addEventListener("close", () => {
-      if (stopped) return
+      if (stopped || wsRefused) return
       startPolling()
       wsRetryTimer = setTimeout(wire, 15000)
     })
@@ -517,7 +579,7 @@ function liveSource(ctx: any): Source {
       const r = typeof rev === "function" ? rev() : 0
       // a first load asks for the paged envelope; a reload at a rev keeps
       // the since handshake (older servers ignore `paged`)
-      const since = Number.isFinite(r) && r > 0 ? `?since=${r}` : "?paged=1"
+      const since = Number.isFinite(r) && r > 0 ? `?since=${r}` : "?paged=1&budget=first"
       const res = await fetch(`/api/share/${shareID}/data${since}`, { cache: "no-store" })
       if (res.status === 401) {
         const body = await res.json().catch(() => ({}))
@@ -550,6 +612,11 @@ function liveSource(ctx: any): Source {
       } else if (body.index) {
         applyPaged(body)
       } else if (since) {
+        // a delta moves index membership too (a new prompt, an undone
+        // turn's tombstone): merging bodies alone left a deleted message
+        // in the index forever, reading as an unloaded turn that no page
+        // would ever bring
+        indexDelta(body.data ?? [])
         merge(body.data ?? [])
       } else {
         replaceFull(body.data ?? [])
@@ -571,6 +638,9 @@ function liveSource(ctx: any): Source {
    * the index: a page that adds nothing ends the walk (stall rule). */
   const loadAll = async (sid: string): Promise<void> => {
     let failures = 0
+    let gapId = ""
+    let stalls = 0
+    let empty = 0
     for (let i = 0; i < 5000; i++) {
       const list = index()?.[sid]
       if (!list) return
@@ -581,8 +651,25 @@ function liveSource(ctx: any): Source {
       const gaps = list.filter((t) => !loaded.has(t[0]))
       const lowest = gaps.length ? list.findIndex((t) => t[0] === gaps[0][0]) : -1
       if (lowest > 0 && loaded.has(list[lowest - 1][0])) {
-        const next = await fillGapStep(sid, lowest)
-        if (next === null) return
+        let next: number | null
+        try {
+          next = await fillGapStep(sid, lowest)
+        } catch {
+          await new Promise((r) => setTimeout(r, 400))
+          if (++failures >= 5) throw new Error("history unavailable: a page failed to load")
+          continue
+        }
+        if (next === null) {
+          // closed or stalled: re-evaluate, the rows above may still be
+          // unloaded. A gap whose first id never moves is a hole no page
+          // will fill: report it, never copy around it
+          if (gapId === gaps[0][0]) {
+            if (++stalls >= 2) throw new Error("history unavailable: a page added nothing")
+          } else {
+            gapId = gaps[0][0]
+            stalls = 0
+          }
+        }
         continue
       }
       if (loading()[sid]) {
@@ -590,40 +677,46 @@ function liveSource(ctx: any): Source {
         continue
       }
       // a failed page (thrown) is retried after a pause, bounded by the
-      // loop: search/copy over an unreliable network must not abort the
-      // whole walk on one bad response
+      // loop; past the bound the walk REJECTS - a bulk reader (copy,
+      // export, search) must report an incomplete load, never truncate
       let more: boolean
       try {
-        more = await loadOlder(sid)
+        more = await loadOlder(sid, undefined, true)
       } catch {
         await new Promise((r) => setTimeout(r, 400))
-        failures++
-        if (failures >= 5) return
+        if (++failures >= 5) throw new Error("history unavailable: a page failed to load")
         continue
       }
-      if (!more) return
+      if (more) {
+        empty = 0
+        continue
+      }
+      // the server's word ends the walk, not an empty page: ids the server
+      // no longer has stay listed but cannot be fetched, and everything
+      // fetchable is loaded. An empty page while older ones exist is
+      // retried a few times, then reported
+      if (cursors()[sid] == null) return
+      if (++empty >= 3) throw new Error("history unavailable: a page added nothing")
+      await new Promise((r) => setTimeout(r, 400))
     }
   }
 
   /** One forward page of a seek gap starting at an index position.
    * Resolves the position the next page starts at, or null when the gap
-   * is closed, stalled, or the request failed. */
+   * is closed or stalled. A failed request REJECTS: to a bulk reader a
+   * failed page must never read as a closed gap. */
   const fillGapStep = async (sid: string, from: number): Promise<number | null> => {
     const isRoot = sid === ctx.sessionID()
-    try {
-      const res = await fetch(`/api/share/${shareID}/data?paged=1${isRoot ? "" : `&session=${encodeURIComponent(sid)}`}&dir=after&cursor=${from}`, { cache: "no-store", signal: AbortSignal.timeout(30000) })
-      if (!res.ok) return null
-      const body = await res.json()
-      const before = new Set<string>()
-      for (const it of ctx.all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) before.add(it.data?.id)
-      let fresh = 0
-      for (const it of body.data ?? []) if (!before.has(it.data?.id)) fresh++
-      merge(body.data ?? [])
-      if (fresh === 0 || body.cursor === null || body.cursor === undefined) return null
-      return body.cursor
-    } catch {
-      return null
-    }
+    const res = await fetch(`/api/share/${shareID}/data?paged=1${isRoot ? "" : `&session=${encodeURIComponent(sid)}`}&dir=after&cursor=${from}`, { cache: "no-store", signal: AbortSignal.timeout(30000) })
+    if (!res.ok) throw new Error(`gap page unavailable (${res.status})`)
+    const body = await res.json()
+    const before = new Set<string>()
+    for (const it of ctx.all()) if (it.type === "message" && (it.sessionID ?? it.data?.sessionID) === sid) before.add(it.data?.id)
+    let fresh = 0
+    for (const it of body.data ?? []) if (!before.has(it.data?.id)) fresh++
+    merge(body.data ?? [])
+    if (fresh === 0 || body.cursor === null || body.cursor === undefined) return null
+    return body.cursor
   }
 
   const auth = async (login: string, password: string) => {
@@ -711,6 +804,16 @@ function liveSource(ctx: any): Source {
     // one pass per data epoch, not per call: the timeline reads this on
     // every scroll event
     unloaded: unloadedMemo,
+    // a session the index does not list counts too: the boot frame carries
+    // every session's index only up to a tuple cap, and a capped-out
+    // session has no entry to be "unloaded" through - its first page
+    // brings its own index
+    neverFetched: (sid: string) => {
+      if (cursors()[sid] !== undefined) return false
+      const idx = index()
+      if (!idx) return false
+      return idx[sid] === undefined || (unloadedBySid()[sid] ?? []).length > 0
+    },
     loadOlder,
     loadingOlder: (sid: string) => !!loading()[sid],
     loadAll,

@@ -187,7 +187,12 @@ export function fold(
     for (const [sid, entries] of Object.entries(index)) {
       const have = new Set<string>()
       for (const m of result.message[sid] ?? []) have.add(m?.id)
-      const missing = entries.filter((t) => !have.has(t[0])).map((t) => unloadedMessage(t[0], t[1], t[3]))
+      // a live long session folds on every delta and only the newest page
+      // is loaded: rebuilding ~n placeholder objects each time was the
+      // bulk of the fold. They are immutable and depend on the index
+      // entry alone, so they are built once per index array (its identity
+      // changes only when that session's index membership changes)
+      const missing = placeholdersFor(entries).filter((p) => !have.has(p.id))
       if (!missing.length) continue
       const list = [...(result.message[sid] ?? []), ...missing]
       list.sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0))
@@ -197,12 +202,43 @@ export function fold(
   return result
 }
 
-export type MessageIndexEntry = [id: string, created: number, bytes: number, role: string, tools: number]
+const placeholderCache = new WeakMap<MessageIndexEntry[], V2Message[]>()
+function placeholdersFor(entries: MessageIndexEntry[]): V2Message[] {
+  let list = placeholderCache.get(entries)
+  if (!list) {
+    // only prompts and assistant messages become placeholders: any other
+    // role (system, a custom role) would otherwise read as a phantom turn
+    list = entries.filter((t) => t[3] === "user" || t[3] === "assistant").map((t) => unloadedMessage(t[0], t[1], t[3], t[5], t[6]))
+    placeholderCache.set(entries, list)
+  }
+  return list
+}
+
+/** One message of a session's index: identity, size, role and tool count,
+ *  then (user messages) the prompt preview and (assistant messages whose
+ *  tool parts spawn children) those calls as `[partID, childSessionID]`. */
+export type MessageIndexEntry = [
+  id: string,
+  created: number,
+  bytes: number,
+  role: string,
+  tools: number,
+  preview?: string | null,
+  tasks?: Array<[partID: string, childSessionID: string]> | null,
+]
 
 /** A prompt whose body is not loaded: enough identity for counting and
- * seeking, nothing to render. */
-export function unloadedMessage(id: string, created: number, role: string): V2Message {
-  return { id, type: role === "assistant" ? "assistant" : "user", time: { created }, text: "", content: [], _oshUnloaded: true } as unknown as V2Message
+ * seeking, nothing to render. `preview` (the index's excerpt) rides a
+ * private field: ONLY the turn nav titles may read it - the transcript
+ * never renders it, and search, copy and export see no text (the body is
+ * not loaded, and they page it in instead). `tasks` (the index's list of
+ * calls that spawn children) rides one too: the parent link of a subagent
+ * page reads it, nothing else. */
+export function unloadedMessage(id: string, created: number, role: string, preview?: string | null, tasks?: Array<[string, string]> | null): V2Message {
+  const msg: Record<string, unknown> = { id, type: role === "assistant" ? "assistant" : "user", time: { created }, text: "", content: [], _oshUnloaded: true }
+  if (role === "user" && typeof preview === "string" && preview) msg._oshPreview = preview
+  if (Array.isArray(tasks) && tasks.length) msg._oshTasks = tasks
+  return msg as unknown as V2Message
 }
 
 /** Share status → the v2 session status union: a live share may still
@@ -258,7 +294,13 @@ export function visibleMessages(data: ShareData, sessionID: string): V2Message[]
 }
 
 /** Subagent sessions bound to the main session, in task-appearance order
- * (subagent tool content carries metadata.sessionID). */
+ * (subagent tool content carries metadata.sessionID). A session carrying
+ * this session's parentID is NOT a subagent by itself: the Magic Context
+ * dreamer's own sessions do too, and shares built before the task-only
+ * rule stored them. Only a task call names a subagent - or, for shares
+ * older than the call stamp, the child's own back-link stamps
+ * (metadata.toolCallID on its prompts, written by the plugin since the
+ * prompt-link round). */
 export function children(data: ShareData): SubSession[] {
   const byId = new Map<string, SessionLite>()
   for (const s of data.session) if (s.id) byId.set(s.id, s)
@@ -274,8 +316,12 @@ export function children(data: ShareData): SubSession[] {
       }
     }
   }
+  // old shares: a child whose prompts carry the plugin's back-link stamp
+  // is a real subagent whose call part predates the sessionID stamp
   for (const s of byId.values()) {
-    if (s.parentID === data.sessionID && !seen.has(s.id)) {
+    if (s.parentID !== data.sessionID || !s.id || seen.has(s.id)) continue
+    const linked = (data.message[s.id] ?? []).some((m: any) => m?.type === "user" && typeof m?.metadata?.toolCallID === "string")
+    if (linked) {
       seen.add(s.id)
       order.push(s.id)
     }
