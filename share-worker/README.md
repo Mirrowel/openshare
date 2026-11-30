@@ -401,9 +401,34 @@ title/version/model.
   **Non-browser consumers**: on `*.workers.dev` domains Cloudflare's
   bot management can answer script-like user agents (python-requests,
   bare curl) with error 1010 "Access denied" instead of JSON. Fix by
-  moving the API to a custom domain with a WAF skip rule for `/api/*`,
-  disabling Bot Fight Mode on the zone, or sending a browser-like
-  `User-Agent` header,
+   moving the API to a custom domain with a WAF skip rule for `/api/*`,
+   disabling Bot Fight Mode on the zone, or sending a browser-like
+   `User-Agent` header,
+
+   **Paged reads (`?paged=1`)** — long sessions never render whole: a
+   share past a few thousand messages exceeded the Durable Object memory
+   limit. A paged `GET /data` answers `{v, status, rev, title, index,
+   data, cursor, total}` (the WebSocket first frame uses the same shape
+   with the bodies under `items`). `index` is the skeleton (every
+   non-message item) plus `messages`: per session, a list of
+   `[messageID, created, bytes, role, tools, preview]` tuples in display
+   order. `preview` is the first 120 characters of a user prompt, so the
+   turn nav can title a turn whose body is not loaded yet (shares
+   written before the slot existed rebuild their index once on first
+   read). `data` is the newest body page and `cursor` the position the
+   next older page ends at (`null` = nothing older). Query parameters:
+   `budget=first|chunk` (512 KB / 1 MB per page; absent = 1.5 MB, the
+   bulk budget search, copy and export use), each capped at 400 items;
+   `cursor=<pos>` the page ending before `pos`; `at=<pos>` the page
+   ending at `pos` (a far jump is one request); `dir=after&cursor=<pos>`
+   the page starting after `pos` (closing the gap a jump left);
+   `session=<sid>` another session's page, carrying only that session's
+   index (an unknown session is an empty page, not an error) — the first
+   frame of a share carries every session's index (up to 20 000 tuples;
+   the rest load on demand). `since=<rev>` on a paged share answers only
+   the items touched since, tombstones included, with no index. An
+   unpaged `/data` on a share whose messages exceed `MAX_CACHE_JSON`
+   (8 MB) is refused with 413: update the viewer,
 
   `GET /api/share/:id/snapshot` and `GET /s/:id/snapshot` (ONE
   self-contained HTML file: the viewer, every chunk it can reach and the
@@ -424,10 +449,15 @@ title/version/model.
   ttlHours (legacy ttlDays), meta, title, paused}`; a credential change rotates viewer tokens; `title:""`
   clears back to the live session title (a set title survives session
   renames and wins on the page envelope, OG card and admin listings);
-  `paused:true` is freeze-parity self-served — data writes reject with 423,
-  the page keeps its last status, the finalize backstop stands down, and
-  the same PATCH unpauses. Identity-gated exactly like sync (scoped tokens
-  reach only their own shares)
+   `paused:true` is freeze-parity self-served — data writes reject with 423,
+   the page reports the status `paused` (nothing runs or animates), the
+   finalize backstop stands down, and the same PATCH unpauses back to the
+   live status, after which the plugin-gone clock applies as usual. A
+   create body may carry `paused` (a share born while its plugin is
+   paused is never live), and the init-ok and sync acks carry `paused`, so
+   a plugin whose local gate disagrees with the server takes the server's
+   word. Identity-gated exactly like sync (scoped tokens reach only their
+   own shares)
 - `GET|PUT /api/token/sets` and `PUT /api/admin/tokens/:id/sets` — named
   config sets on a token: Class A (authLogin/authPassword/ttlHours)
   applies server-side at create and never appears in a client response;
