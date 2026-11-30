@@ -1467,6 +1467,7 @@ function createEngine(deps) {
   } catch {}
   const sessions = new Map;
   const childToParent = new Map;
+  const childLoadsQueued = new Set;
   const bootTime = Date.now();
   const preExistingRetired = new Set;
   const verifying = new Set;
@@ -1916,6 +1917,7 @@ function createEngine(deps) {
         ttlHours: ttlFor(st, r),
         ...authFrame(st, r),
         ...res.title ? { title: res.title.value } : {},
+        ...res.paused?.value === true ? { paused: true } : {},
         ...cfg.configSet ? { set: cfg.configSet } : {},
         ...metaFor() ? { meta: metaFor() } : {}
       }
@@ -1941,8 +1943,11 @@ function createEngine(deps) {
     const wasPaused = st.paused;
     st.opts = opts;
     const nextPaused = resolvedFor(st).paused?.value === true;
-    if (nextPaused !== st.paused)
+    if (nextPaused !== st.paused) {
       st.pausedChangedAt = Date.now();
+      for (const r of st.remotes.values())
+        r.serverPaused = undefined;
+    }
     st.paused = nextPaused;
     if (wasPaused && !st.paused) {
       st.pausedParkLogged = false;
@@ -2737,9 +2742,47 @@ function createEngine(deps) {
   })();
   const userPatterns = cfg.redact?.patterns;
   const redactionRules = activeRules(userPatterns);
+  const noteTaskChildren = (st, item) => {
+    const content = item.data?.content;
+    if (!Array.isArray(content))
+      return;
+    for (const c of content) {
+      const part = c;
+      if (!part || part.type !== "tool")
+        continue;
+      if (part.tool !== "task" && part.tool !== "subagent" && part.name !== "task" && part.name !== "subagent")
+        continue;
+      const child = part.state?.metadata?.sessionID ?? part.state?.metadata?.sessionId;
+      if (typeof child !== "string" || !child)
+        continue;
+      if (childToParent.get(child) === st.sid)
+        continue;
+      childToParent.set(child, st.sid);
+      childLoadsQueued.add(child);
+      chain = chain.then(() => {
+        childLoadsQueued.delete(child);
+        return loadTaskChild(st, child);
+      }).catch((e) => logError("task child load error", e?.message || e));
+    }
+  };
+  const loadTaskChild = async (st, child) => {
+    const client = st.client;
+    if (!client || st.closed)
+      return;
+    try {
+      const info = await sessionInfo(client, child);
+      if (info)
+        enqueue(st, itemFor("session", stripLocalFacts(redact(info)), child));
+      await backfillSession(st, client, child, info);
+    } catch (e) {
+      log("task child backfill failed:", e?.message || e);
+    }
+  };
   const enqueue = (st, entry) => {
     if (!st || !entry)
       return;
+    if (entry.item.type === "message")
+      noteTaskChildren(st, entry.item);
     let h;
     try {
       h = createHash("sha256").update(JSON.stringify(entry.item)).digest("hex");
@@ -2875,7 +2918,8 @@ function createEngine(deps) {
           continue;
         const state = part.state;
         const meta = state?.metadata;
-        const childSid = typeof meta?.sessionID === "string" ? meta.sessionID : undefined;
+        const rawSid = meta?.sessionID ?? meta?.sessionId;
+        const childSid = typeof rawSid === "string" ? rawSid : undefined;
         if (!childSid || typeof meta.agent === "string")
           continue;
         const partStart = Number(part.time?.created ?? 0);
@@ -2925,7 +2969,9 @@ function createEngine(deps) {
           continue;
         if (!part.state || typeof part.id !== "string")
           continue;
-        const childSid = typeof part.state.metadata?.sessionID === "string" ? part.state.metadata.sessionID : undefined;
+        const meta = part.state.metadata;
+        const rawSid = meta?.sessionID ?? meta?.sessionId;
+        const childSid = typeof rawSid === "string" ? rawSid : undefined;
         if (!childSid)
           continue;
         const entry = { part, created: Number(part.time?.created ?? 0), parent: m };
@@ -3237,13 +3283,19 @@ function createEngine(deps) {
     for (const r of st.remotes.values())
       spoolClear(st, r);
     const stSid = st.sid;
-    const pfx = `${stSid}:`;
-    for (const k of msgIndex.keys())
-      if (k.startsWith(pfx))
-        msgIndex.delete(k);
-    for (const k of tombstoned)
-      if (k.startsWith(pfx))
-        tombstoned.delete(k);
+    const family = [stSid];
+    for (const [child, parent] of childToParent)
+      if (parent === stSid)
+        family.push(child);
+    for (const sid of family) {
+      const pfx = `${sid}:`;
+      for (const k of msgIndex.keys())
+        if (k.startsWith(pfx))
+          msgIndex.delete(k);
+      for (const k of tombstoned)
+        if (k.startsWith(pfx))
+          tombstoned.delete(k);
+    }
     for (const [child, parent] of childToParent)
       if (parent === stSid || child === stSid)
         childToParent.delete(child);
@@ -3360,7 +3412,10 @@ function createEngine(deps) {
               continue;
             if (raw.parentID !== st.sid)
               continue;
-            childToParent.set(raw.id, st.sid);
+            if (childToParent.get(raw.id) !== st.sid)
+              continue;
+            if (childLoadsQueued.has(raw.id))
+              continue;
             await backfillSession(st, client, raw.id, raw);
           }
         }
@@ -3383,11 +3438,8 @@ function createEngine(deps) {
   };
   const debugEvents = !!process.env.OPENSHARE_DEBUG_EVENTS;
   const trackChild = (sid, info) => {
-    if (info?.parentID) {
-      const parent = childToParent.get(sid) ?? info.parentID;
-      childToParent.set(sid, parent);
-      return parent;
-    }
+    if (childToParent.has(sid))
+      return childToParent.get(sid) ?? null;
     return null;
   };
   const adoptStrayChild = (childSid, parentSid) => {
@@ -3422,6 +3474,8 @@ function createEngine(deps) {
   };
   const handleSessionEvent = (t, sid, info) => {
     const parent = trackChild(sid, info);
+    if (!parent && info?.parentID)
+      return;
     if (mode === "manual") {
       if (parent) {
         const st3 = sessions.get(parent);
@@ -3615,6 +3669,11 @@ function createEngine(deps) {
                   remove(created2);
                   return;
                 }
+                if (info2?.parentID) {
+                  preExistingRetired.add(main);
+                  remove(created2);
+                  return;
+                }
                 queueConnectAll(created2);
               }).catch((e) => {
                 verifying.delete(main);
@@ -3687,6 +3746,8 @@ function createEngine(deps) {
           if (flushed && typeof flushed.then === "function")
             await flushed.catch(() => {});
           for (const r of st.remotes.values()) {
+            if (st.paused)
+              break;
             if (!r.wsReady && r.shareId && r.pending.length) {
               await flushViaHttp(st, r).catch(() => {});
             }

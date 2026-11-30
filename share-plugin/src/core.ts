@@ -691,6 +691,8 @@ export function createEngine(deps: EngineDeps): Engine {
   // ---- per-main-session state -------------------------------------------
   const sessions = new Map<string, SessionState>() // mainSid -> st
   const childToParent = new Map<string, string>() // childSid -> mainSid
+  // children whose host load is queued on the chain (see noteTaskChildren)
+  const childLoadsQueued = new Set<string>()
   // all-mode opt-in ledger: sessions that predate plugin start and are
   // neither flagged nor already bound stay unshared (log once each)
   const bootTime = Date.now()
@@ -1273,6 +1275,10 @@ export function createEngine(deps: EngineDeps): Engine {
         ttlHours: ttlFor(st, r),
         ...authFrame(st, r),
         ...(res.title ? { title: res.title.value } : {}),
+        // a share born while the local tier says paused is born PAUSED:
+        // a live one would read as an out-of-band unpause at the next
+        // probe and drain what the pause was holding
+        ...(res.paused?.value === true ? { paused: true } : {}),
         ...(cfg.configSet ? { set: cfg.configSet } : {}),
         ...(metaFor() ? { meta: metaFor() } : {}),
       },
@@ -1308,7 +1314,14 @@ export function createEngine(deps: EngineDeps): Engine {
     const wasPaused = st.paused
     st.opts = opts
     const nextPaused = resolvedFor(st).paused?.value === true
-    if (nextPaused !== st.paused) st.pausedChangedAt = Date.now()
+    if (nextPaused !== st.paused) {
+      st.pausedChangedAt = Date.now()
+      // a local change outranks what the servers said BEFORE it: only
+      // answers received from here on may outvote it (after the grace).
+      // A remote whose socket is down would otherwise keep a stale
+      // serverPaused=true vetoing every later unpause
+      for (const r of st.remotes.values()) r.serverPaused = undefined
+    }
     st.paused = nextPaused
     // the gate transition is handled BEFORE the opts-unchanged
     // short-circuit: the resolved pause can change through the config
@@ -1461,9 +1474,9 @@ export function createEngine(deps: EngineDeps): Engine {
     // old connect() returned after merely SENDING init, a second socket
     // raced it, and the loser's late init-ok poisoned the winner's state
     // (duplicate shares, mismatch storms, empty pages).
-      r.connecting = true
-      r.socketSeq += 1
-      const seq = r.socketSeq
+    r.connecting = true
+    r.socketSeq += 1
+    const seq = r.socketSeq
     // supersede any previous socket: its frames are dead to us now
     if (r.ws) {
       const old = r.ws
@@ -2297,8 +2310,62 @@ export function createEngine(deps: EngineDeps): Engine {
   const userPatterns = (cfg as { redact?: { patterns?: unknown } }).redact?.patterns
   const redactionRules = activeRules(userPatterns)
 
+  // ---- task-spawned children ----------------------------------------------
+  // A child session belongs to the share ONLY when a task/subagent tool
+  // call in the parent names it (`state.metadata.sessionID`, stamped by
+  // both hosts). Any other session with this parent's id - the Magic
+  // Context dreamer's own short-lived sessions, anything a plugin spawns
+  // - is external to the conversation: it has no card, no call, and no
+  // place on the page. Those used to be shared on sight (95 of 104
+  // "subagents" on one share were dream sessions).
+  // Ordering-proof: the call part names the child at the latest when the
+  // child's first content is already in the host DB, so confirmation
+  // (re)loads the child's messages from the host instead of buffering
+  // live events.
+  const noteTaskChildren = (st: SessionState, item: { data?: unknown }) => {
+    const content = (item.data as { content?: unknown } | undefined)?.content
+    if (!Array.isArray(content)) return
+    for (const c of content) {
+      const part = c as { type?: string; tool?: string; name?: string; state?: { metadata?: { sessionID?: unknown; sessionId?: unknown } } } | null
+      if (!part || part.type !== "tool") continue
+      if (part.tool !== "task" && part.tool !== "subagent" && part.name !== "task" && part.name !== "subagent") continue
+      const child = part.state?.metadata?.sessionID ?? part.state?.metadata?.sessionId
+      if (typeof child !== "string" || !child) continue
+      if (childToParent.get(child) === st.sid) continue
+      childToParent.set(child, st.sid)
+      // the child's content is not on the share yet: load it from the host
+      // (detached - enqueue is synchronous and on the hot path). Recorded
+      // so the activation backfill's own child pass skips it: both used
+      // to walk every freshly confirmed child, fetching its pages twice
+      childLoadsQueued.add(child)
+      chain = chain
+        .then(() => {
+          childLoadsQueued.delete(child)
+          return loadTaskChild(st, child)
+        })
+        .catch((e) => logError("task child load error", (e as Error)?.message || e))
+    }
+  }
+
+  const loadTaskChild = async (st: SessionState, child: string) => {
+    const client = st.client
+    if (!client || st.closed) return
+    try {
+      const info = await sessionInfo(client, child)
+      if (info) enqueue(st, itemFor("session", stripLocalFacts(redact(info)), child))
+      await backfillSession(st, client, child, info)
+    } catch (e) {
+      log("task child backfill failed:", (e as Error)?.message || e)
+    }
+  }
+
   const enqueue = (st: SessionState, entry: ItemEntry | undefined) => {
     if (!st || !entry) return
+    // a task/subagent call names the child it spawned: that is the ONLY
+    // thing that makes a child session part of this share (see
+    // confirmTaskChild). Runs before the dedupe: a re-fed message still
+    // confirms, and confirming is idempotent
+    if (entry.item.type === "message") noteTaskChildren(st, entry.item)
     // content dedupe at the machinery boundary: an identical re-feed has
     // either entered the queue already or been flushed into every remote's
     // pending/spool, and the per-remote delivery machinery owns it from
@@ -2481,7 +2548,10 @@ export function createEngine(deps: EngineDeps): Engine {
         if (part.name !== "task" && part.name !== "subagent") continue
         const state = part.state
         const meta = state?.metadata
-        const childSid = typeof meta?.sessionID === "string" ? meta.sessionID : undefined
+        // both host shapes: v1 stamps `sessionId` (normalized to sessionID
+        // at ingestion), a v2-native part may arrive unnormalized
+        const rawSid = meta?.sessionID ?? meta?.sessionId
+        const childSid = typeof rawSid === "string" ? rawSid : undefined
         if (!childSid || typeof meta.agent === "string") continue
         const partStart = Number(part.time?.created ?? 0)
         const child = bySession.get(childSid)
@@ -2530,7 +2600,9 @@ export function createEngine(deps: EngineDeps): Engine {
         if (!part || part.type !== "tool") continue
         if (part.name !== "task" && part.name !== "subagent") continue
         if (!part.state || typeof part.id !== "string") continue
-        const childSid = typeof part.state.metadata?.sessionID === "string" ? part.state.metadata.sessionID : undefined
+        const meta = part.state.metadata
+        const rawSid = meta?.sessionID ?? meta?.sessionId
+        const childSid = typeof rawSid === "string" ? rawSid : undefined
         if (!childSid) continue
         const entry = { part, created: Number(part.time?.created ?? 0), parent: m }
         const list = callsByChild.get(childSid)
@@ -2865,9 +2937,15 @@ export function createEngine(deps: EngineDeps): Engine {
     // engine-global and otherwise only grow; sentHash rides the session
     // state and dies with it)
     const stSid = st.sid
-    const pfx = `${stSid}:`
-    for (const k of msgIndex.keys()) if (k.startsWith(pfx)) msgIndex.delete(k)
-    for (const k of tombstoned) if (k.startsWith(pfx)) tombstoned.delete(k)
+    // a child's messages are indexed under the CHILD's sid: collect the
+    // family before the routing is cleared, and purge those prefixes too
+    const family = [stSid]
+    for (const [child, parent] of childToParent) if (parent === stSid) family.push(child)
+    for (const sid of family) {
+      const pfx = `${sid}:`
+      for (const k of msgIndex.keys()) if (k.startsWith(pfx)) msgIndex.delete(k)
+      for (const k of tombstoned) if (k.startsWith(pfx)) tombstoned.delete(k)
+    }
     for (const [child, parent] of childToParent) if (parent === stSid || child === stSid) childToParent.delete(child)
     sessions.delete(st.sid)
     try {
@@ -3001,7 +3079,11 @@ export function createEngine(deps: EngineDeps): Engine {
       if (fetched) enqueue(st, itemFor("session", stripLocalFacts(redact(fetched)), st.sid))
     }
 
-    // children (subagent sessions) share the parent's page
+    // children (subagent sessions) share the parent's page - but ONLY
+    // task-named ones: the parent's backfill above just enqueued every
+    // message, so noteTaskChildren has confirmed the real children (and
+    // queued their load on the chain). Everything else with this
+    // parentID is external and stays off the share
     if (typeof client.session.list === "function") {
       try {
         const result = unwrap(await client.session.list({ query: query() }))
@@ -3009,7 +3091,8 @@ export function createEngine(deps: EngineDeps): Engine {
           for (const raw of result as SessionInfo[]) {
             if (!raw || typeof raw.id !== "string") continue
             if (raw.parentID !== st.sid) continue
-            childToParent.set(raw.id, st.sid)
+            if (childToParent.get(raw.id) !== st.sid) continue
+            if (childLoadsQueued.has(raw.id)) continue
             await backfillSession(st, client, raw.id, raw)
           }
         }
@@ -3040,11 +3123,11 @@ export function createEngine(deps: EngineDeps): Engine {
   const debugEvents = !!process.env.OPENSHARE_DEBUG_EVENTS
 
   const trackChild = (sid: string, info: SessionInfo | undefined) => {
-    if (info?.parentID) {
-      const parent = childToParent.get(sid) ?? info.parentID
-      childToParent.set(sid, parent)
-      return parent
-    }
+    // ONLY a task-named child is tracked (noteTaskChildren registers it);
+    // a bare parentID proves nothing about the conversation - the dreamer's
+    // sessions carry one too. Untracked children resolve to no state and
+    // their events are dropped
+    if (childToParent.has(sid)) return childToParent.get(sid) ?? null
     return null
   }
 
@@ -3083,6 +3166,12 @@ export function createEngine(deps: EngineDeps): Engine {
 
   const handleSessionEvent = (t: string, sid: string, info: SessionInfo | undefined) => {
     const parent = trackChild(sid, info)
+    // an UNCONFIRMED child (parentID set, no task call names it yet) is
+    // invisible until confirmed: in all-mode it would otherwise be shared
+    // as a bogus MAIN of its own (the dreamer's sessions got their own
+    // shares this way). Confirmation loads it from the host, so nothing
+    // is lost by dropping the live events
+    if (!parent && info?.parentID) return
 
     if (mode === "manual") {
       if (parent) {
@@ -3334,6 +3423,16 @@ export function createEngine(deps: EngineDeps): Engine {
                     remove(created)
                     return
                   }
+                  if ((info as SessionInfo | undefined)?.parentID) {
+                    // an UNCONFIRMED child never becomes a main share (the
+                    // session-event guard's rule, for the path where the
+                    // child's first message arrives before its task call):
+                    // a call that names it later loads it from the host; a
+                    // session no call ever names stays off the share
+                    preExistingRetired.add(main)
+                    remove(created)
+                    return
+                  }
                   queueConnectAll(created)
                 })
                 .catch((e) => {
@@ -3416,6 +3515,9 @@ export function createEngine(deps: EngineDeps): Engine {
           // dispose with a mid-handshake socket: the deferred pending
           // would die with the process - land it over HTTP instead
           for (const r of st.remotes.values()) {
+            // a parked engine stays parked: the HTTP fallback is for a
+            // dying process, not a way around the pause gate
+            if (st.paused) break
             if (!r.wsReady && r.shareId && r.pending.length) {
               await flushViaHttp(st, r).catch(() => {})
             }
