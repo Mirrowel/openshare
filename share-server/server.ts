@@ -286,8 +286,17 @@ try { db.exec("ALTER TABLE items ADD COLUMN del INTEGER NOT NULL DEFAULT 0") } c
 // per-session message index (worker `idx:<sessionID>` parity): the
 // ordered id list a paged read walks, with each message's size so a page
 // is sized without loading it
-db.exec(`CREATE TABLE IF NOT EXISTS msg_index (shareId TEXT NOT NULL, sessionID TEXT NOT NULL, msgId TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT '', tools INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (shareId, sessionID, msgId))`)
+db.exec(`CREATE TABLE IF NOT EXISTS msg_index (shareId TEXT NOT NULL, sessionID TEXT NOT NULL, msgId TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT '', tools INTEGER NOT NULL DEFAULT 0, preview TEXT NOT NULL DEFAULT '', tasks TEXT NOT NULL DEFAULT '', PRIMARY KEY (shareId, sessionID, msgId))`)
 try { db.exec("CREATE INDEX IF NOT EXISTS msg_index_order ON msg_index (shareId, sessionID, created)") } catch {}
+try { db.exec("ALTER TABLE msg_index ADD COLUMN preview TEXT NOT NULL DEFAULT ''") } catch {}
+try { db.exec("ALTER TABLE msg_index ADD COLUMN tasks TEXT NOT NULL DEFAULT ''") } catch {}
+// which shares had their message index (re)built from the item rows, and
+// under which index shape: an absent row means "never built" (a share
+// older than the index), so the first read rebuilds; an older shape (a
+// column that did not exist yet) rebuilds once too; an empty session alone
+// never re-triggers it
+db.exec(`CREATE TABLE IF NOT EXISTS msg_index_meta (shareId TEXT PRIMARY KEY NOT NULL, builtAt INTEGER NOT NULL DEFAULT 0, schema INTEGER NOT NULL DEFAULT 0)`)
+try { db.exec("ALTER TABLE msg_index_meta ADD COLUMN schema INTEGER NOT NULL DEFAULT 0") } catch {}
 try { db.exec("ALTER TABLE shares ADD COLUMN custom TEXT NOT NULL DEFAULT '{}'") } catch {}
 db.exec(`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, label TEXT NOT NULL, createdAt INTEGER NOT NULL, frozen INTEGER NOT NULL DEFAULT 0, settings TEXT NOT NULL DEFAULT '{}', createdByCode TEXT)`)
 db.exec(`CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT UNIQUE NOT NULL, userId TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', limits TEXT NOT NULL DEFAULT '{}', createdAt INTEGER NOT NULL, lastUsedAt INTEGER NOT NULL DEFAULT 0, revokedAt INTEGER NOT NULL DEFAULT 0, expiresAt INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'full', sets TEXT NOT NULL DEFAULT '{}', createdBy TEXT NOT NULL DEFAULT 'admin')`)
@@ -447,15 +456,15 @@ function makeAuth(login: string, password: string) {
   })
 }
 
-async function createShare(sessionID: string, ttlHours: number, ownerId: string | null, authLogin: string, authPassword: string, custom: Record<string, string> = {}, creatorTokenId: string | null = null, title = ""): Promise<{ id: string; secret: string }> {
+async function createShare(sessionID: string, ttlHours: number, ownerId: string | null, authLogin: string, authPassword: string, custom: Record<string, string> = {}, creatorTokenId: string | null = null, title = "", paused = false): Promise<{ id: string; secret: string }> {
   const id = randomId()
   const secret = randomId() + randomId()
   // hash BEFORE the insert: a viewer logging in the instant the create
   // returns must not race the credentials (worker parity - the DO awaits
   // makeAuth too). The gate is live the moment id+secret are handed out.
   const auth = authLogin && authPassword ? await makeAuth(authLogin, authPassword) : null
-  db.query("INSERT INTO shares (id, secret, sessionID, ttlDays, ttlHours, createdAt, lastActive, pluginSeen, rev, status, ownerId, auth, attempts, tokens, custom, creatorTokenId, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'live', ?, ?, ?, '[]', ?, ?, ?)")
-    .run(id, secret, sessionID, Math.ceil(ttlHours / 24), ttlHours, Date.now(), Date.now(), Date.now(), ownerId, auth, JSON.stringify({ ips: {}, total: 0, lockUntil: 0 }), JSON.stringify(custom), creatorTokenId, title ? title.slice(0, 300) : null)
+  db.query("INSERT INTO shares (id, secret, sessionID, ttlDays, ttlHours, createdAt, lastActive, pluginSeen, rev, status, ownerId, auth, attempts, tokens, custom, creatorTokenId, title, paused) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'live', ?, ?, ?, '[]', ?, ?, ?, ?)")
+    .run(id, secret, sessionID, Math.ceil(ttlHours / 24), ttlHours, Date.now(), Date.now(), Date.now(), ownerId, auth, JSON.stringify({ ips: {}, total: 0, lockUntil: 0 }), JSON.stringify(custom), creatorTokenId, title ? title.slice(0, 300) : null, paused ? 1 : 0)
   return { id, secret }
 }
 
@@ -651,6 +660,12 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       }
     }
     if (summariesDirty) db.query("UPDATE shares SET summaries = ? WHERE id = ?").run(JSON.stringify(summaries), shareId)
+    // a share receiving its FIRST messages is indexed completely by this
+    // apply, so it takes the "built" marker here and never pays the lazy
+    // rebuild on its first read. A share with rows from before the index
+    // existed must still rebuild once: its older rows are not indexed
+    const firstMessages = !db.query("SELECT 1 AS x FROM items WHERE shareId = ? AND key LIKE 'message/%' LIMIT 1").get(shareId)
+    let indexed = 0
     for (const raw of rest) {
       const it = (raw as { del?: boolean }).del ? raw : fitItem(raw)
       const key = itemKey(it)
@@ -670,7 +685,10 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
         const t = tupleOf(it, itemJson.length)
         if (t && msid) {
           if (del) db.query("DELETE FROM msg_index WHERE shareId = ? AND sessionID = ? AND msgId = ?").run(shareId, msid, t[0])
-          else db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools").run(shareId, msid, t[0], t[1], t[2], t[3], t[4])
+          else {
+            db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools, preview, tasks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools, preview = excluded.preview, tasks = excluded.tasks").run(shareId, msid, t[0], t[1], t[2], t[3], t[4], previewCell(t as Array<unknown>), tasksCell(t as Array<unknown>))
+            indexed++
+          }
         }
       }
       batch.push(it)
@@ -684,6 +702,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
         }
       }
     }
+    if (firstMessages && indexed > 0) db.query("INSERT OR IGNORE INTO msg_index_meta (shareId, builtAt, schema) VALUES (?, ?, ?)").run(shareId, Date.now(), INDEX_SCHEMA)
     const status = body.status && STATUSES.has(body.status) ? body.status : share.status
     db.query("UPDATE shares SET rev = ?, lastActive = ?, pluginSeen = ?, status = ?, finalizeAt = NULL WHERE id = ?").run(rev, Date.now(), Date.now(), status, shareId)
   })
@@ -695,6 +714,16 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused } }
 }
 
+/** The embedded data island of an offline snapshot: ONE shape for both
+ *  routes (the human `/s/<id>/snapshot` URL used to omit the sticky title
+ *  and the deployment branding, which the offline page reads from it;
+ *  the worker's island carries both). */
+function snapshotIsland(share: ShareRow, body: string, sessionID: string, priv: Record<string, unknown>): string {
+  return `{"items":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${share.title ? `,"title":${JSON.stringify(share.title)}` : ""}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""},"branding":${JSON.stringify({
+    name: process.env.BRAND_NAME ?? "", logoUrl: process.env.BRAND_LOGO_URL ?? "", wordmarkUrl: process.env.BRAND_WORDMARK_URL ?? "", linkUrl: process.env.BRAND_LINK_URL ?? "", accent: process.env.BRAND_ACCENT ?? "", faviconUrl: process.env.BRAND_FAVICON_URL ?? "", backgroundUrl: process.env.BRAND_BACKGROUND_URL ?? "", description: process.env.BRAND_DESCRIPTION ?? "", ogTitle: process.env.BRAND_OG_TITLE ?? "", ogImage: process.env.BRAND_OG_IMAGE ?? "",
+  })}}`
+}
+
 function shareData(share: ShareRow) {
   // full reads see live items only — del rows are markers for delta
   // readers (rev > since re-emits the tombstone), invisible here
@@ -702,37 +731,82 @@ function shareData(share: ShareRow) {
   return items.map((r) => JSON.parse(r.item))
 }
 
+/** The index cell holds the preview JSON-encoded: a user row written with
+ *  an empty preview (`""`, a file-only prompt) must differ from a row written
+ *  before the column existed (`''`), or the staleness check in messageIndex
+ *  would rebuild that share's index on every read. Non-user rows store ''. */
+const previewCell = (t: Array<unknown>) => (t[3] === "user" ? JSON.stringify(t[5] ?? "") : "")
+
+/** The task-call cell holds the tuple's slot 6 JSON-encoded: the
+ *  `[partID, childSessionID]` pairs a message's tool parts spawn, '' for a
+ *  message that spawns none. */
+const tasksCell = (t: Array<unknown>) => (Array.isArray(t[6]) ? JSON.stringify(t[6]) : "")
+
+type IndexRow = { msgId: string; created: number; bytes: number; role: string; tools: number; preview: string; tasks: string }
+/** One index row as its wire tuple: 5 slots, a 6th for a user's preview, a
+ *  7th (after a null placeholder) for the calls that spawn children. */
+const tupleOfRow = (r: IndexRow): Array<unknown> => {
+  const t: Array<unknown> = r.preview ? [r.msgId, r.created, r.bytes, r.role, r.tools, JSON.parse(r.preview)] : [r.msgId, r.created, r.bytes, r.role, r.tools]
+  if (r.tasks) {
+    while (t.length < 6) t.push(null)
+    t.push(JSON.parse(r.tasks))
+  }
+  return t
+}
+
 /** A share's message index rows for one session, oldest first. Built
- * from the item rows on first touch for shares written before the index
- * existed (worker buildIndexChunked parity). */
-function messageIndex(share: ShareRow, sessionID: string): number[][] {
-  const rows = db.query("SELECT msgId, created, bytes, role, tools FROM msg_index WHERE shareId = ? AND sessionID = ? ORDER BY created, msgId").all(share.id, sessionID) as Array<{ msgId: string; created: number; bytes: number; role: string; tools: number }>
-  if (rows.length) return rows.map((r) => [r.msgId, r.created, r.bytes, r.role, r.tools])
-  const have = db.query("SELECT item FROM items WHERE shareId = ? AND key LIKE 'message/%' AND del = 0").all(share.id) as Array<{ item: string }>
-  if (!have.length) return []
-  // index every message of the share in one pass, each under its own
-  // session, so the other sessions' first page does not rescan
-  const upsert = db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools")
-  const out: number[][] = []
+ *  from the item rows on first touch for shares written before the index
+ *  existed, and once more for every index shape added since (worker
+ *  buildIndexChunked parity). */
+function messageIndex(share: ShareRow, sessionID: string): Array<Array<unknown>> {
+  const select = () => db.query("SELECT msgId, created, bytes, role, tools, preview, tasks FROM msg_index WHERE shareId = ? AND sessionID = ? ORDER BY created, msgId").all(share.id, sessionID) as IndexRow[]
+  const rows = select()
+  // user rows written before the preview column carry no preview, and a
+  // marker from an older index shape means a later slot is missing:
+  // either rebuilds from the item rows once, the same lazy path as a
+  // share that never had its index built (no marker yet)
+  const stale = rows.some((r) => r.role === "user" && !r.preview)
+  const built = db.query("SELECT builtAt, schema FROM msg_index_meta WHERE shareId = ?").get(share.id) as { builtAt: number; schema: number } | undefined
+  if (built && !stale && built.schema >= INDEX_SCHEMA) return rows.map(tupleOfRow)
+  rebuildMessageIndex(share)
+  return select().map(tupleOfRow)
+}
+
+/** Rebuild every session's index of a share from the item rows, once.
+ *  Keyset-paged: a page of bodies is reduced to tuples and released before
+ *  the next is read (worker buildIndexChunked parity - the share's bodies
+ *  are never held at once), and the closing marker keeps an EMPTY session
+ *  from re-running the whole-share pass on every read. The item rows are
+ *  the source of truth: the pass starts from an empty index, so a row the
+ *  rows no longer have (index drift) stops reading as a message that is
+ *  listed but never loads. */
+function rebuildMessageIndex(share: ShareRow) {
+  const upsert = db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools, preview, tasks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools, preview = excluded.preview, tasks = excluded.tasks")
   db.transaction(() => {
-    for (const r of have) {
-      const it = JSON.parse(r.item)
-      const sid = it.sessionID ?? it.data?.sessionID ?? sessionID
-      const t = tupleOf(it, r.item.length)
-      if (!t || !sid) continue
-      upsert.run(share.id, sid, t[0], t[1], t[2], t[3], t[4])
-      if (sid === sessionID) out.push(t)
+    db.query("DELETE FROM msg_index WHERE shareId = ?").run(share.id)
+    let after = ""
+    for (;;) {
+      const page = db.query("SELECT key, item FROM items WHERE shareId = ? AND key LIKE 'message/%' AND key > ? AND del = 0 ORDER BY key LIMIT 200").all(share.id, after) as Array<{ key: string; item: string }>
+      for (const r of page) {
+        const it = JSON.parse(r.item)
+        const t = tupleOf(it, r.item.length)
+        if (!t) continue
+        const sid = (it.sessionID ?? it.data?.sessionID ?? share.sessionID) as string
+        upsert.run(share.id, sid, t[0], t[1], t[2], t[3], t[4], previewCell(t as Array<unknown>), tasksCell(t as Array<unknown>))
+        after = r.key
+      }
+      if (page.length < 200) break
     }
+    db.query("INSERT OR REPLACE INTO msg_index_meta (shareId, builtAt, schema) VALUES (?, ?, ?)").run(share.id, Date.now(), INDEX_SCHEMA)
   })()
-  return out.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
 }
 
 /** Newest-first page of message bodies for a session (worker
- * ShareDO.messagePage parity). `cursor` is the index position the
- * previous page started at. */
-function messagePage(share: ShareRow, sessionID: string, cursor: number | null, forward = false) {
+ *  ShareDO.messagePage parity). `cursor` is the index position the
+ *  previous page started at. */
+function messagePage(share: ShareRow, sessionID: string, cursor: number | null, forward = false, budget = pageBudget()) {
   const list = messageIndex(share, sessionID)
-  const page = forward ? pageAfter(list, cursor) : pageBefore(list, cursor)
+  const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
   if (!page) return { items: [] as unknown[], cursor: null as number | null, total: list.length }
   const ids = page.tuples.map((t) => t[0])
   const items: unknown[] = []
@@ -961,7 +1035,7 @@ async function httpHandler(req: Request): Promise<Response> {
       }
     }
     const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const island = `{"items":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""}}`
+    const island = snapshotIsland(share, body, sessionID, priv)
     const dl = new URL(url.toString())
     dl.searchParams.set("download", "1")
     return serveSnapshot(dl, ps[1], island)
@@ -1029,7 +1103,9 @@ async function httpHandler(req: Request): Promise<Response> {
       auth: share.auth ? { set: true } : null,
       viewerSessions: (JSON.parse(share.tokens || "[]") as unknown[]).length,
       lastViewerAt: (share as any).lastViewerAt ?? 0,
-      ttlHours: ttlH, expiresAt: ttlH > 0 ? share.createdAt + ttlH * 3600000 : 0,
+      // the TTL runs from the last WRITE (the sweep prunes on
+      // lastActive + ttl), so the reported expiry moves with every sync
+      ttlHours: ttlH, expiresAt: ttlH > 0 ? (share.lastActive ?? share.createdAt) + ttlH * 3600000 : 0,
       summaries,
     })
   }
@@ -1072,7 +1148,7 @@ async function httpHandler(req: Request): Promise<Response> {
       // the root session unless a subagent page asks for its own
       const sid = params.get("session") || share.sessionID
       const from = at !== null && Number.isFinite(at) ? Math.max(1, Math.min(at, messageIndex(share, sid).length || 1)) : Number.isFinite(cursor) ? cursor : null
-      const body = messagePage(share, sid, from, forward)
+      const body = messagePage(share, sid, from, forward, pageBudget(params.get("budget")))
       const payload: Record<string, unknown> = {
         v: 2, data: body.items, status: displayStatus(share), rev: share.rev, cursor: body.cursor, total: body.total,
         ...(share.title ? { title: share.title } : {}),
@@ -1089,13 +1165,18 @@ async function httpHandler(req: Request): Promise<Response> {
           messages[sid] = own
           tuples += own.length
         }
-        for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
-          const s = it.type === "session" ? (it.data?.id ?? "") : ""
-          if (!s || messages[s] !== undefined) continue
-          const list = messageIndex(share, s)
-          messages[s] = list
-          tuples += list.length
-          if (tuples > INDEX_TUPLE_CAP) break
+        // the BOOT frame (no session named) carries every session's index;
+        // a named session's first fetch (a subagent page) carries only its
+        // own - the boot frame already delivered the rest (worker parity)
+        if (!params.get("session")) {
+          for (const it of skeleton as Array<{ type: string; data?: { id?: string } }>) {
+            const s = it.type === "session" ? (it.data?.id ?? "") : ""
+            if (!s || messages[s] !== undefined) continue
+            const list = messageIndex(share, s)
+            messages[s] = list
+            tuples += list.length
+            if (tuples > INDEX_TUPLE_CAP) break
+          }
         }
         payload.index = { skeleton, messages }
         if (share.auth) payload.private = JSON.parse(share.private || "{}")
@@ -1147,9 +1228,7 @@ async function httpHandler(req: Request): Promise<Response> {
       sessionID = s?.data?.id ?? ""
     }
     const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const island = `{"items":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${share.title ? `,"title":${JSON.stringify(share.title)}` : ""}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""},"branding":${JSON.stringify({
-      name: process.env.BRAND_NAME ?? "", logoUrl: process.env.BRAND_LOGO_URL ?? "", wordmarkUrl: process.env.BRAND_WORDMARK_URL ?? "", linkUrl: process.env.BRAND_LINK_URL ?? "", accent: process.env.BRAND_ACCENT ?? "", faviconUrl: process.env.BRAND_FAVICON_URL ?? "", backgroundUrl: process.env.BRAND_BACKGROUND_URL ?? "", description: process.env.BRAND_DESCRIPTION ?? "", ogTitle: process.env.BRAND_OG_TITLE ?? "", ogImage: process.env.BRAND_OG_IMAGE ?? "",
-    })}}`
+    const island = snapshotIsland(share, body, sessionID, priv)
     return serveSnapshot(url, id, island)
   }
   // per-share OG card (worker parity), rendered once per rev
@@ -1302,7 +1381,9 @@ async function httpCreate(body: Record<string, unknown>, ownerId: string | null,
   // explicit ttlHours wins (legacy ttlDays converts); else the owner's
   // stored default, re-clamped
   const ttlHours = clampTtlHours(ttlHoursFrom(body) ?? (ownerDefault || undefined), ttlMax)
-  const { id, secret } = await createShare(body.sessionID, ttlHours, ownerId, String(body.authLogin ?? ""), String(body.authPassword ?? ""), normCustom(body.meta), tokenId, typeof body.title === "string" ? body.title : "")
+  // a share born while its plugin is paused is not live (the socket create
+  // path passes the same flag)
+  const { id, secret } = await createShare(body.sessionID, ttlHours, ownerId, String(body.authLogin ?? ""), String(body.authPassword ?? ""), normCustom(body.meta), tokenId, typeof body.title === "string" ? body.title : "", body.paused === true)
   return json(200, { ok: true, id, secret, ttlHours })
 }
 
@@ -1310,6 +1391,9 @@ function removeShare(id: string) {
   broadcast(id, { op: "frame", status: "gone", rev: 1, items: [] })
   db.query("DELETE FROM shares WHERE id = ?").run(id)
   db.query("DELETE FROM items WHERE shareId = ?").run(id)
+  // the message index is derived data: it dies with the share's rows
+  db.query("DELETE FROM msg_index WHERE shareId = ?").run(id)
+  db.query("DELETE FROM msg_index_meta WHERE shareId = ?").run(id)
   const cached = dataCache.get(id)
   if (cached) {
     dataCacheBytes -= cached.bytes
@@ -1753,7 +1837,7 @@ function htmlEscape(s: string): string {
 // Bun imports the wasm module natively)
 import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP } from "../tools/share-index.mjs"
+import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP, INDEX_SCHEMA, pageBudget } from "../tools/share-index.mjs"
 
 const ogPngCache = new Map<string, { rev: number; bytes: Uint8Array }>()
 
@@ -1886,6 +1970,8 @@ type ControlData = {
   attachTokenId?: string | null
   attachTokenKind?: string | null
   earlySyncs: Frame[]
+  /** bytes buffered in earlySyncs (the count cap alone admits a whole backfill) */
+  earlyBytes: number
 }
 type ViewerData = { kind: "viewer"; shareId: string; since?: string; delta?: string; paged?: string }
 type WsData = ControlData | ViewerData
@@ -1917,7 +2003,7 @@ async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
         }
         // explicit ttlHours wins (legacy ttlDays converts); else default
         const ttlHours = clampTtlHours(ttlHoursFrom(createBody) ?? (chk.defaultTtlHours || undefined), chk.ttlMaxHours ?? 0)
-        const { id, secret } = await createShare(String(createBody.sessionID ?? ""), ttlHours, chk.userId ?? null, String(createBody.authLogin ?? ""), String(createBody.authPassword ?? ""), normCustom(createBody.meta), chk.tokenId ?? null, typeof createBody.title === "string" ? createBody.title : "")
+        const { id, secret } = await createShare(String(createBody.sessionID ?? ""), ttlHours, chk.userId ?? null, String(createBody.authLogin ?? ""), String(createBody.authPassword ?? ""), normCustom(createBody.meta), chk.tokenId ?? null, typeof createBody.title === "string" ? createBody.title : "", createBody.paused === true)
         data.attachId = id
         data.attachSecret = secret
         data.attachOwner = chk.userId ?? null
@@ -1929,7 +2015,8 @@ async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
           send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: (early as Frame).seq })
         }
         data.earlySyncs = []
-        return send({ op: "init", ok: true, id, secret, rev: 0, status: "live", ttlHours, policy: resolvePolicy(), auth: !!(frame.create as Record<string, unknown>).authLogin && !!(frame.create as Record<string, unknown>).authPassword })
+        data.earlyBytes = 0
+        return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!(frame.create as Record<string, unknown>).authLogin && !!(frame.create as Record<string, unknown>).authPassword })
       }
       if (frame.attach) {
         const share = q.share(String((frame.attach as Record<string, unknown>).id ?? ""))
@@ -1991,6 +2078,7 @@ async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
           send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: (early as Frame).seq })
         }
         data.earlySyncs = []
+        data.earlyBytes = 0
         // no `data` payload (worker parity): the plugin backfills from the
         // host and ignores attach data
         return send({ op: "init", ok: true, id: share.id, secret: data.attachSecret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused })
@@ -2001,9 +2089,14 @@ async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
       if (!data.attachId) {
         // buffer while init is in flight; a huge cap (frames are chunk-
         // sized client-side) with an error-and-close valve so a burst can
-        // never be silently dropped
-        if (data.earlySyncs.length < 1000) data.earlySyncs.push(frame)
-        else {
+        // never be silently dropped. A byte budget beside the count
+        // (worker parity): 1000 chunk-sized frames would hold a whole
+        // backfill in memory long before the count trips
+        const frameBytes = String(raw).length
+        if (data.earlySyncs.length < 1000 && data.earlyBytes + frameBytes < 8_000_000) {
+          data.earlySyncs.push(frame)
+          data.earlyBytes += frameBytes
+        } else {
           send({ op: "error", error: "early-sync buffer full" })
           try { ws.close(4004, "early-sync overflow") } catch {}
         }
@@ -2094,7 +2187,7 @@ const server = Bun.serve<WsData>({
     const url = new URL(req.url)
     if (url.pathname === "/api/ws") {
       const token = bearer(req) || url.searchParams.get("token") || ""
-      if (srv.upgrade(req, { data: { kind: "control", token, earlySyncs: [] } satisfies ControlData })) return
+      if (srv.upgrade(req, { data: { kind: "control", token, earlySyncs: [], earlyBytes: 0 } satisfies ControlData })) return
       return new Response("upgrade failed", { status: 400 })
     }
     const wm = url.pathname.match(/^\/api\/share\/([0-9a-f]+)\/ws$/)
@@ -2132,7 +2225,7 @@ const server = Bun.serve<WsData>({
             // paged first frame (worker parity): skeleton, message index
             // and the newest body page; older pages come over HTTP
             try {
-              const body = messagePage(share, share.sessionID, null)
+              const body = messagePage(share, share.sessionID, null, false, pageBudget("first"))
               const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
               const skeleton = skeletonItems(share)
               // every session's index (capped: an absent index reads as

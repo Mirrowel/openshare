@@ -189,7 +189,7 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage } from "../tools/share-index.mjs"
+import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 
 // OG card render cache: PNG bytes per share at its rev (bounded LRU-ish;
 // the ?v=<rev> URL makes crawler caches self-busting anyway)
@@ -754,6 +754,9 @@ async function httpCreate(env, json, body, ownerId, ttlMax, ownerDefault = 0, to
       authLogin: body.authLogin ?? "",
       authPassword: body.authPassword ?? "",
       ...(body.title ? { title: String(body.title).slice(0, 300) } : {}),
+      // a share born while its plugin is paused is not live (the DO reads
+      // `paused` at init; the socket create path passes it already)
+      ...(body.paused === true ? { paused: true } : {}),
       ownerId,
       ...(tokenId ? { creatorTokenId: tokenId } : {}),
     }),
@@ -1054,6 +1057,9 @@ export class ControlDO {
               authLogin: frame.create.authLogin ?? "",
               authPassword: frame.create.authPassword ?? "",
               ...(frame.create.title ? { title: String(frame.create.title).slice(0, 300) } : {}),
+              // born paused when the plugin's local tier says so: a live
+              // share would read as an out-of-band unpause at its first probe
+              ...(frame.create.paused === true ? { paused: true } : {}),
               ownerId,
               ...(creatorTokenId ? { creatorTokenId } : {}),
               ...(Object.keys(custom).length ? { custom } : {}),
@@ -1066,7 +1072,7 @@ export class ControlDO {
           await this.flushEarlySyncs(send)
           // auth mirrors what we just sent (the DO builds a gate only
           // from a full non-empty pair)
-          return send({ op: "init", ok: true, id, secret: body.secret, rev: 0, status: "live", ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword) })
+          return send({ op: "init", ok: true, id, secret: body.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword) })
         }
         if (frame.attach) {
           const ident = await this.socketIdentity()
@@ -1211,6 +1217,13 @@ const MAX_ITEM_JSON = 1_500_000
  * share peaked at 170 MB against the 128 MB limit), so the safe body is
  * well under a quarter of the limit. */
 const MAX_CACHE_JSON = 8_000_000
+/** The share's index marker: which index shape (`INDEX_SCHEMA`) its
+ * indexes were built under. At the current shape a session with no index
+ * of its own has no messages, so an unknown `session=` (any anonymous
+ * reader can send one) never re-scans the share; an older shape means a
+ * slot is missing and the share is rebuilt once. New rows maintain their
+ * index at sync, so the marker never expires. */
+const INDEX_BUILT = "idxbuilt"
 
 // Clip the largest string fields (deep) until the item fits the shard cap.
 // The share is a view artifact, not a source of truth — a visible
@@ -1308,11 +1321,39 @@ export class ShareDO {
     return indexes[sid] ?? []
   }
 
-  /** The message index for a session, built on first touch. */
+  /** The message index for a session, built on first touch from the item
+   * rows (bounded storage pages, no bodies held at once). The share's
+   * marker holds the index shape it was built under: at the current shape
+   * nothing is ever re-scanned, so a session with no index of its own
+   * simply has no messages (or is not a session of this share at all) and
+   * an anonymous `session=` for an unknown id costs one storage read. A
+   * share marked under an older shape (a slot that did not exist yet) is
+   * rebuilt exactly once. */
   async indexFor(sid) {
     const list = await this.state.storage.get(indexKey(sid))
-    if (list) return list
-    return this.buildIndexChunked(sid)
+    const built = await this.state.storage.get(INDEX_BUILT)
+    if (built === INDEX_SCHEMA) return list ?? []
+    const fresh = await this.buildIndexChunked(sid)
+    await this.state.storage.put(INDEX_BUILT, INDEX_SCHEMA)
+    return fresh
+  }
+
+  /** Every message of EVERY session, by the indexes alone. The share's
+   * indexes are built first: a share that was never read through the
+   * index has none, and a sum of nothing let the whole-share render the
+   * ceiling exists to prevent (a small root with a large child passed a
+   * root-only sum the same way). */
+  async wholeShareBytes(rootSid) {
+    await this.indexFor(rootSid)
+    let total = 0
+    let cursor
+    do {
+      const page = await this.state.storage.list({ prefix: "idx:", cursor })
+      for (const list of page.values()) for (const t of list) total += t[2] || 0
+      const complete = page.listComplete ?? page.list_complete
+      cursor = complete ? undefined : page.cursor
+    } while (cursor)
+    return total
   }
 
   /** One page of message bodies for a session. `cursor` is the index
@@ -1320,9 +1361,9 @@ export class ShareDO {
    * with `forward` it is the position the previous page ended at and the
    * page runs toward newer messages (the gap a seek jumped over).
    * Bodies are fetched per page in bounded key batches. */
-  async messagePage(meta, sid, cursor, forward = false) {
+  async messagePage(meta, sid, cursor, forward = false, budget = pageBudget()) {
     const list = await this.indexFor(sid)
-    const page = forward ? pageAfter(list, cursor) : pageBefore(list, cursor)
+    const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
     if (!page) return { items: [], cursor: null, total: list.length }
     const items = []
     const keys = pageKeys(page.tuples)
@@ -1437,7 +1478,7 @@ export class ShareDO {
           // A gated share reaching here is authenticated, so the private
           // block rides along.
           const sid = meta2.sessionID ?? ""
-          const body = await this.messagePage(meta2, sid, null)
+          const body = await this.messagePage(meta2, sid, null, false, pageBudget("first"))
           const skeleton = await this.skeletonItems(meta2)
           // every session's index rides the first frame: subagent pages
           // page their own session without a second handshake (capped:
@@ -1468,7 +1509,7 @@ export class ShareDO {
           // unpaged first frame: the whole share, as before. Past the
           // single-response ceiling it cannot be built in memory; the
           // frame says so and the viewer reloads paged.
-          const whole = (await this.indexFor(meta2.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
+          const whole = await this.wholeShareBytes(meta2.sessionID)
           if (whole > MAX_CACHE_JSON) {
             pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: [], paged: true, error: "share exceeds the single-response limit" }))
           } else {
@@ -1501,6 +1542,7 @@ export class ShareDO {
         status: "live",
         ownerId: body.ownerId ?? null,
         frozen: false,
+        paused: body.paused === true ? true : undefined,
         auth,
         // which credential created this share (scoped-authority gate,
         // per-token listings, bulk freeze-by-token)
@@ -1799,9 +1841,13 @@ export class ShareDO {
         // the root session unless a subagent page asks for its own
         const sid = url.searchParams.get("session") || meta.sessionID || ""
         const forward = url.searchParams.get("dir") === "after"
+        // `budget=first|chunk` picks a smaller page (see pageBudget): the
+        // viewer asks for `first` on a session's first page and `chunk`
+        // while scrolling; bulk readers (search, copy, export) send nothing
+        const budget = pageBudget(url.searchParams.get("budget"))
         const body = at !== null && Number.isFinite(at)
-          ? await this.messagePage(meta, sid, Math.max(1, Math.min(at, (await this.indexFor(sid))?.length ?? 1)))
-          : await this.messagePage(meta, sid, Number.isFinite(cursor) ? cursor : null, forward)
+          ? await this.messagePage(meta, sid, Math.max(1, Math.min(at, (await this.indexFor(sid))?.length ?? 1)), false, budget)
+          : await this.messagePage(meta, sid, Number.isFinite(cursor) ? cursor : null, forward, budget)
         const payload = {
           v: 2,
           data: body.items,
@@ -1812,11 +1858,12 @@ export class ShareDO {
           ...(meta.title ? { title: meta.title } : {}),
         }
         if (cursorRaw === null && at === null) {
-          // first page of ANY session: every session's index rides along
-          // (a subagent page pages its own session with no second
-          // handshake — the viewer adopts the index it needs), capped so
-          // pathological shares fall back to per-session on demand (an
-          // absent index reads as "never fetched" viewer-side)
+          // a first page carries indexes: the asked session's own always,
+          // and - only on the BOOT frame (no session named) - every other
+          // session's, capped so pathological shares fall back to
+          // per-session on demand (a session the cap leaves out reads as
+          // "never fetched" viewer-side and fetches its own index with its
+          // first page)
           const skeleton = await this.skeletonItems(meta)
           const indexes = {}
           let tuples = 0
@@ -1824,13 +1871,20 @@ export class ShareDO {
             indexes[sid] = (await this.indexFor(sid)) ?? []
             tuples += indexes[sid].length
           }
-          for (const it of skeleton) {
-            const s = it.type === "session" ? (it.data?.id ?? "") : ""
-            if (!s || indexes[s] !== undefined) continue
-            const list = (await this.indexFor(s)) ?? []
-            indexes[s] = list
-            tuples += list.length
-            if (tuples > INDEX_TUPLE_CAP) break
+          // the BOOT frame (no session named) carries every session's
+          // index; a named session's first fetch (a subagent page) carries
+          // only its own - the boot frame already delivered the rest, and
+          // re-shipping the root's index on every child open was the bulk
+          // of the answer
+          if (!url.searchParams.get("session")) {
+            for (const it of skeleton) {
+              const s = it.type === "session" ? (it.data?.id ?? "") : ""
+              if (!s || indexes[s] !== undefined) continue
+              const list = (await this.indexFor(s)) ?? []
+              indexes[s] = list
+              tuples += list.length
+              if (tuples > INDEX_TUPLE_CAP) break
+            }
           }
           payload.index = { skeleton, messages: indexes }
           if (meta.auth) payload.private = meta.private ?? {}
@@ -1841,7 +1895,7 @@ export class ShareDO {
       // share past the single-response ceiling cannot be rendered that way
       // within the isolate's memory: refuse with the reason instead of
       // dying on the render.
-      const whole = (await this.indexFor(meta.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
+      const whole = await this.wholeShareBytes(meta.sessionID)
       if (whole > MAX_CACHE_JSON) {
         return json(413, { error: "share exceeds the single-response limit", bytes: whole, paged: true })
       }
@@ -1857,7 +1911,7 @@ export class ShareDO {
       if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) {
         return json(401, { authRequired: true })
       }
-      const whole = (await this.indexFor(meta.sessionID ?? "")).reduce((n, t) => n + (t[2] || 0), 0)
+      const whole = await this.wholeShareBytes(meta.sessionID)
       if (whole > MAX_CACHE_JSON) {
         return json(413, { ok: false, error: "share exceeds the single-response limit", bytes: whole })
       }
@@ -1961,7 +2015,10 @@ export class ShareDO {
         summaries,
         auth: meta.auth ? { set: true } : null,
         viewerSessions: meta.tokens?.length ?? 0,
-        expiresAt: ttlH > 0 ? (meta.createdAt ?? 0) + ttlH * 3600000 : 0,
+        // the TTL runs from the last WRITE (the sweep prunes on
+        // lastActive + ttl): a share that keeps syncing stays alive, and
+        // the reported expiry moves with every sync
+        expiresAt: ttlH > 0 ? (meta.lastActive ?? meta.createdAt ?? 0) + ttlH * 3600000 : 0,
         ttlHours: ttlH,
       })
     }

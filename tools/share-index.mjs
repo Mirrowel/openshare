@@ -6,23 +6,48 @@
  * memory limit on sessions past a few thousand messages. The index is a
  * per-session ordered list of message summaries:
  *
- *   idx:<sessionID> = [[messageID, created, bytes, role, tools], ...]
+ *   idx:<sessionID> = [[messageID, created, bytes, role, tools, preview?], ...]
+ *   idx:<sessionID> = [[messageID, created, bytes, role, tools, null, tasks?], ...]
  *
  * ordered by `created` ascending. Readers page through it by position with
- * a byte budget; only the page's keys are fetched from storage.
+ * a byte budget; only the page's keys are fetched from storage. `preview`
+ * (6th slot, user messages only) is a short whitespace-collapsed excerpt of
+ * the prompt so the turn nav can title a turn whose body is not loaded;
+ * `tasks` (7th slot, assistant messages that spawn children only) lists
+ * the spawning calls as `[partID, childSessionID]`.
  *
  * Pure functions over storage-shaped values so both backends (the Cloudflare
  * worker and the Bun server) share one implementation.
  */
 
-/** Message rows per page, the guard against millions of tiny rows. */
+/** Page budgets, the guard against millions of tiny rows: rows and bytes. */
 export const PAGE_ITEMS = 400
-/** Serialized bytes per page; the binding cap on real sessions. */
+/** The default budget a bulk reader uses (search, copy, export): fewer
+ * round trips, the response arrives off the hot path. */
 export const PAGE_BYTES = 1_500_000
+/** A scroll page: what the reader reaches within a second or two of
+ * wheeling up, so the scrollbar moves less per landing and each landing
+ * re-measures a third of the rows a bulk page would. */
+export const PAGE_BYTES_CHUNK = 1_000_000
+/** The FIRST page of a session: about one screen past the end, so the
+ * transcript paints on a quarter of the bytes; the fill pass tops it up
+ * to the viewport before the reader looks. */
+export const PAGE_BYTES_FIRST = 512_000
+/** Prompt preview length (characters) for the index tuple. */
+export const PREVIEW_CHARS = 120
 /** Tuple cap for shipping every session's index on a first frame: past
  * this, remaining sessions are omitted and the viewer pages them on
- * demand (it treats an absent index as "never fetched"). */
+ * demand (a session with no index of its own reads as "never fetched"
+ * there, and its first page carries that index). */
 export const INDEX_TUPLE_CAP = 20_000
+
+/** The budget a reader asked for by name. Unknown names get the bulk
+ * default (an old viewer sending nothing, a bulk reader). */
+export function pageBudget(name) {
+  if (name === "first") return { items: PAGE_ITEMS, bytes: PAGE_BYTES_FIRST }
+  if (name === "chunk") return { items: PAGE_ITEMS, bytes: PAGE_BYTES_CHUNK }
+  return { items: PAGE_ITEMS, bytes: PAGE_BYTES }
+}
 
 const MSG = "message/"
 
@@ -38,19 +63,64 @@ function sessionOf(it) {
   return it?.sessionID ?? it?.data?.sessionID ?? ""
 }
 
+/** A short excerpt of a user message's text: the first text found (v2
+ * top-level `text`, v1 text content parts), whitespace-collapsed. Empty
+ * string when there is no text (a file-only prompt). */
+export function previewOf(d) {
+  let text = ""
+  if (typeof d?.text === "string") text = d.text
+  else if (Array.isArray(d?.content)) {
+    for (const p of d.content) {
+      if (typeof p?.text === "string") {
+        text = p.text
+        break
+      }
+    }
+  }
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > PREVIEW_CHARS ? flat.slice(0, PREVIEW_CHARS) : flat
+}
+
 /** Summary tuple for one message item, or null when it is not one.
  * `bytes` is the item's serialized size: the page budget is computed from
  * the index alone, so a reader never has to load a message to size it.
  * The role is read from either wire shape (v2 `type`, v1 `role`) and is
  * always a string: a NULL here would fail the Bun index row's constraint
- * and reject the whole sync frame. */
+ * and reject the whole sync frame. User messages carry a preview. A
+ * message whose tool parts spawn child sessions carries, at slot 6, the
+ * calls as `[partID, childSessionID]`: the child's own back-link stamps
+ * cannot be written for a child deleted on the client (its prompts are
+ * gone from the host), so the parent side is where the link survives. */
 export function tupleOf(it, bytes) {
   if (it?.type !== "message" || !it?.data?.id) return null
   const d = it.data
   let tools = 0
-  if (Array.isArray(d.content)) for (const p of d.content) if (p?.type === "tool") tools++
+  const tasks = []
+  if (Array.isArray(d.content)) {
+    for (const p of d.content) {
+      if (p?.type !== "tool") continue
+      tools++
+      const meta = p.state?.metadata ?? p.metadata
+      const child = meta?.sessionID ?? meta?.sessionId
+      const partID = p.id ?? p.callID
+      if (typeof child === "string" && child && typeof partID === "string" && partID) tasks.push([partID, child])
+    }
+  }
   const role = d.type === "user" || d.role === "user" ? "user" : String(d.type ?? d.role ?? "")
-  return [d.id, d.time?.created ?? 0, bytes ?? 0, role, tools]
+  const head = [d.id, d.time?.created ?? 0, bytes ?? 0, role, tools]
+  if (role === "user") return [...head, previewOf(d)]
+  return tasks.length ? [...head, null, tasks] : head
+}
+
+/** The index shape this build writes (slot 6: task calls). A stored index
+ * built under an older shape is rebuilt once on first read; a share
+ * marked built at this version is never re-scanned. */
+export const INDEX_SCHEMA = 2
+
+/** The task calls of an index tuple: `[partID, childSessionID]` pairs, or
+ * an empty array. */
+export function tasksOf(tuple) {
+  return Array.isArray(tuple?.[6]) ? tuple[6] : []
 }
 
 const byCreated = (a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
@@ -117,15 +187,15 @@ export function indexFinish(indexes) {
  *
  * @returns {{ tuples: Array, cursor: number | null } | null}
  */
-export function pageBefore(list, cursor) {
+export function pageBefore(list, cursor, budget = pageBudget()) {
   if (!Array.isArray(list) || list.length === 0) return null
   let end = cursor == null ? list.length : Math.min(cursor, list.length)
   if (end <= 0) return null
   let start = end
   let bytes = 0
-  while (start > 0 && end - start < PAGE_ITEMS) {
+  while (start > 0 && end - start < budget.items) {
     const b = list[start - 1][2] || 0
-    if (start < end && bytes + b > PAGE_BYTES) break
+    if (start < end && bytes + b > budget.bytes) break
     bytes += b
     start--
   }
@@ -145,15 +215,15 @@ export function pageKeys(tuples) {
  *
  * @returns {{ tuples: Array, cursor: number | null } | null}
  */
-export function pageAfter(list, cursor) {
+export function pageAfter(list, cursor, budget = pageBudget()) {
   if (!Array.isArray(list) || list.length === 0) return null
   let start = cursor == null ? 0 : Math.max(0, Math.min(cursor, list.length))
   if (start >= list.length) return null
   let end = start
   let bytes = 0
-  while (end < list.length && end - start < PAGE_ITEMS) {
+  while (end < list.length && end - start < budget.items) {
     const b = list[end][2] || 0
-    if (end > start && bytes + b > PAGE_BYTES) break
+    if (end > start && bytes + b > budget.bytes) break
     bytes += b
     end++
   }
