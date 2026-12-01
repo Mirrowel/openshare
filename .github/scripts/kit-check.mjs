@@ -1,63 +1,28 @@
 #!/usr/bin/env node
-// kit-check - keep the release-kit files in sync across the family
-// (openshare is canonical). Three invariants:
-//   1. universal files byte-identical everywhere (listed in IDENTICAL)
-//   2. each repo's workflow paths: trigger equals its conf RELEASE_PATHS
-//   3. repo-adapted files keep their layout: a root-package repo's
+// kit-check - this repository's release kit, checked on its own.
+// Three invariants:
+//   1. the workflow's push paths equal the conf's RELEASE_PATHS
+//   2. repo-adapted files keep their layout: a root-package repo's
 //      compute-version.sh must never carry the monorepo paths (a verbatim
-//      kit sync once shipped share-plugin/ into every plugin repo and
+//      kit copy once shipped share-plugin/ into every plugin repo and
 //      broke all of their Release runs)
+//   3. retired files stay gone
 //
-//   node .github/scripts/kit-check.mjs                  family mode: every
-//                                                       repo in KIT_REPOS
-//                                                       against KIT_CANONICAL
-//   node .github/scripts/kit-check.mjs --self           this repo only,
-//                                                       invariants 2 and 3
-//                                                       (what CI runs)
-//   node .github/scripts/kit-check.mjs --canonical DIR  this repo against
-//                                                       DIR: 1, 2 and 3
+// The kit is a set of plain copies: a changed kit file is copied by hand
+// to every repository that carries it, and nothing knows another
+// repository. Each repository's CI checks its own copy.
 //
-// KIT_CANONICAL and KIT_REPOS (path-list, path.delimiter separated)
-// default to the local checkouts; a CI job that needs invariant 1 checks
-// out the canonical repository and passes --canonical.
-import { existsSync, readFileSync } from "node:fs"
-import { delimiter, join } from "node:path"
+//   node .github/scripts/kit-check.mjs --self    (from the repository root)
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 
 const args = process.argv.slice(2)
-const selfOnly = args.includes("--self")
-const canonicalArg = args.indexOf("--canonical")
-const self = process.cwd()
-const repoName = (dir) => dir.replaceAll("\\", "/").split("/").pop()
-
-let canonical = process.env.KIT_CANONICAL ?? "C:\\Projects\\OC Plugins\\openshare"
-if (canonicalArg !== -1) {
-  canonical = args[canonicalArg + 1]
-  if (!canonical || canonical.startsWith("--")) {
-    console.log("kit-check: --canonical needs the directory of the canonical checkout")
-    process.exit(1)
-  }
+const usage = "usage: node .github/scripts/kit-check.mjs --self (from the repository root)"
+if (args.length > 1 || (args.length === 1 && args[0] !== "--self")) {
+  console.log(usage)
+  process.exit(2)
 }
-const family = selfOnly || canonicalArg !== -1
-  ? []
-  : process.env.KIT_REPOS
-    ? process.env.KIT_REPOS.split(delimiter).filter(Boolean)
-    : ["C:\\Projects\\OC Plugins\\agent-variants", "C:\\Projects\\OC Plugins\\subagent-explorer", "C:\\Projects\\OC Plugins\\opencode-config-studio", "C:\\Projects\\OC Plugins\\plugin-repo"]
-
-// files that must match byte-for-byte everywhere. cliff.toml is here
-// because it once drifted per repo with over-escaped regexes that silently
-// disabled its [skip ci] rule and issue links.
-const IDENTICAL = [
-  ".github/cliff.toml",
-  ".github/scripts/generate-release-notes.sh",
-  ".github/scripts/release-stamp.mjs",
-  ".github/scripts/release-kit.sh",
-  ".github/scripts/kit-lib.sh",
-  ".github/scripts/npm-changed.sh",
-  ".github/scripts/kit-check.mjs",
-  ".github/scripts/kit-selftest.sh",
-  ".github/scripts/kit-notes-test.sh",
-  ".github/workflows/cleanup-releases.yml",
-]
+const self = process.cwd()
 
 // files the kit no longer ships (local stamping is retired; the CI
 // write-back and the release-kit.sh levers replace them)
@@ -82,8 +47,8 @@ function workflowPaths(wf) {
   return m[1].split("\n").filter((l) => /^\s+- /.test(l)).map((l) => l.replace(/^\s+- /, "").trim())
 }
 
-// A family checkout can be behind or half synced: a missing file is a
-// line in the report, never a crash that hides every other repo's result.
+// A checkout can be behind or half synced: a missing file is a line in
+// the report, never a crash that hides every other result.
 function readOpt(repo, rel) {
   try {
     return readFileSync(join(repo, rel), "utf8")
@@ -132,7 +97,7 @@ function checkLayout(label, repo, conf) {
   return problems.length
 }
 
-// retired files must not reappear anywhere, openshare included
+// retired files must not reappear
 function checkRetired(label, repo) {
   let failures = 0
   for (const rel of MUST_NOT_EXIST) {
@@ -145,7 +110,7 @@ function checkRetired(label, repo) {
   return failures
 }
 
-function checkRepo(label, repo, against) {
+function checkRepo(label, repo) {
   // Without the conf nothing can be located or compared: one line says so,
   // instead of a "missing" line for every file of the kit.
   const conf = readOpt(repo, ".github/scripts/release-kit.conf")
@@ -153,53 +118,9 @@ function checkRepo(label, repo, against) {
     console.log(`DRIFT ${label}: .github/scripts/release-kit.conf missing - this checkout does not carry the kit (behind, or a wrong path)`)
     return 1
   }
-  let failures = checkPathSync(label, repo, conf) + checkRetired(label, repo) + checkLayout(label, repo, conf)
-  if (!against) return failures
-  for (const rel of IDENTICAL) {
-    const a = readOpt(against, rel)
-    if (a === null) {
-      console.log(`DRIFT ${label}: ${rel} missing from the canonical checkout`)
-      failures++
-      continue
-    }
-    let b
-    try {
-      b = readFileSync(join(repo, rel), "utf8")
-    } catch {
-      console.log(`DRIFT ${label}: ${rel} missing`)
-      failures++
-      continue
-    }
-    if (a.replaceAll("\r\n", "\n") !== b.replaceAll("\r\n", "\n")) {
-      console.log(`DRIFT ${label}: ${rel} differs from openshare`)
-      failures++
-    }
-  }
-  return failures
+  return checkPathSync(label, repo, conf) + checkRetired(label, repo) + checkLayout(label, repo, conf)
 }
 
-let failures = 0
-if (selfOnly) {
-  failures += checkRepo("self", self, null)
-  console.log(failures === 0 ? "kit-check: self clean" : `kit-check: ${failures} drift(s)`)
-} else {
-  if (!existsSync(canonical)) {
-    console.log(`kit-check: canonical checkout not found at ${canonical} (set KIT_CANONICAL or pass --canonical <dir>)`)
-    process.exit(1)
-  }
-  failures += checkRepo("openshare", canonical, null)
-  // --canonical: the repository this runs in is the one under test
-  if (canonicalArg !== -1) {
-    failures += checkRepo(repoName(self), self, canonical)
-  }
-  for (const repo of family) {
-    if (!existsSync(repo)) {
-      console.log(`DRIFT ${repoName(repo)}: checkout not found at ${repo}`)
-      failures++
-      continue
-    }
-    failures += checkRepo(repoName(repo), repo, canonical)
-  }
-  console.log(failures === 0 ? `kit-check: ${family.length + 1 + (canonicalArg !== -1 ? 1 : 0)} repo(s) clean` : `kit-check: ${failures} drift(s)`)
-}
+const failures = checkRepo("self", self)
+console.log(failures === 0 ? "kit-check: self clean" : `kit-check: ${failures} drift(s)`)
 process.exit(failures === 0 ? 0 : 1)

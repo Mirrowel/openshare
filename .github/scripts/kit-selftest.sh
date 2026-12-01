@@ -189,12 +189,12 @@ check 'cleanup: automated deletion of a feature branch is skipped' "0|skipped=tr
 check 'cleanup: keep_latest must be numeric' '1||keep_latest must be a non-negative integer, got: all' "$(run_cfg workflow_dispatch dev all true)"
 
 echo "== kit-check.mjs"
-# A family checkout can be behind or half synced. The report must name it
-# and go on; it must never die on the first missing file. kitcheck/ is a
-# small clean canonical, its copies the broken checkouts. cygpath hands node
-# a Windows path where bash runs under MSYS (elsewhere it does not exist).
-kc="$fixture/kitcheck"; kitp="$(cygpath -w "$kc" 2>/dev/null || echo "$kc")"
-mkdir -p "$kc/twin" "$kc/other/.github" "$kc/other2/.github"
+# The kit is a set of plain copies: a repository checks its own kit and
+# nothing else. kitcheck/ is a small clean repository, its subdirectories
+# the broken ones. cygpath hands node a Windows path where bash runs under
+# MSYS (elsewhere it does not exist).
+kc="$fixture/kitcheck"
+mkdir -p "$kc/kitless/.github" "$kc/noflow/.github" "$kc/paths" "$kc/monolayout"
 cp -r "$repo/.github" "$kc/"
 cat > "$kc/.github/scripts/release-kit.conf" <<'EOF'
 MANIFESTS="package.json"
@@ -211,28 +211,25 @@ on:
       - src/**
       - package.json
 EOF
-cp -r "$kc/.github" "$kc/twin/"
-cp -r "$kc/.github/scripts" "$kc/other2/.github/"
-touch "$kc/other/.github/cliff.toml"
-kc_run() { # <cwd> <kit-check args...> (KIT_CANONICAL / KIT_REPOS from the caller) -> "<exit>|<report>|<stack lines>"
+cp -r "$kc/.github/scripts" "$kc/noflow/.github/"
+cp -r "$kc/.github" "$kc/paths"
+sed -i 's|      - package.json|      - docs/**|' "$kc/paths/.github/workflows/release.yml"
+# a root-package repository that was handed the monorepo's version script
+cp -r "$kc/.github" "$kc/monolayout"
+printf 'KIT_DEFAULT_PART="package"\n' >> "$kc/monolayout/.github/scripts/release-kit.conf"
+printf '#!/usr/bin/env bash\ncd share-plugin || exit 1\n' > "$kc/monolayout/.github/scripts/compute-version.sh"
+kc_run() { # <cwd> <kit-check args...> -> "<exit>|<report>|<stack lines>"
   local out rc dir="$1"; shift
   out="$(cd "$dir" && node "$kc/.github/scripts/kit-check.mjs" "$@" 2>&1)"; rc=$?
-  printf '%s|%s|%s' "$rc" "$(printf '%s\n' "$out" | grep -E '^(DRIFT|kit-check:)' | tr '\n' ' ' | sed 's/ *$//')" "$(printf '%s\n' "$out" | grep -cE 'ENOENT|^    at ')"
+  printf '%s|%s|%s' "$rc" "$(printf '%s\n' "$out" | grep -E '^(DRIFT|kit-check:|usage:)' | tr '\n' ' ' | sed 's/ *$//')" "$(printf '%s\n' "$out" | grep -cE 'ENOENT|^    at ')"
 }
 KC_NO_KIT='missing - this checkout does not carry the kit (behind, or a wrong path)'
-# exported on their own lines: a `VAR=x check "$(kc_run ...)"` prefix applies
-# to check only, after the command substitution has already run without it
-export KIT_CANONICAL="$kitp" KIT_REPOS="$kitp/other"
-check 'kit-check: a family checkout without the kit is reported, not a crash' "1|DRIFT other: .github/scripts/release-kit.conf $KC_NO_KIT kit-check: 1 drift(s)|0" "$(kc_run "$kc")"
-export KIT_REPOS="$kitp/nowhere"
-check 'kit-check: a family path that does not exist is reported' "1|DRIFT nowhere: checkout not found at $kitp/nowhere kit-check: 1 drift(s)|0" "$(kc_run "$kc")"
-export KIT_REPOS="$kitp/other2"
-check 'kit-check: a family checkout missing kit files is reported' '1|DRIFT other2: .github/workflows/release.yml missing DRIFT other2: .github/cliff.toml missing DRIFT other2: .github/workflows/cleanup-releases.yml missing kit-check: 3 drift(s)|0' "$(kc_run "$kc")"
-unset KIT_CANONICAL KIT_REPOS
-check 'kit-check: self mode on a checkout without the kit is reported' "1|DRIFT self: .github/scripts/release-kit.conf $KC_NO_KIT kit-check: 1 drift(s)|0" "$(kc_run "$kc/other" --self)"
-export KIT_CANONICAL="$kitp" KIT_REPOS="$kitp/twin"
-check 'kit-check: a synced family is clean' '0|kit-check: 2 repo(s) clean|0' "$(kc_run "$kc")"
-unset KIT_CANONICAL KIT_REPOS
+check 'kit-check: a clean repository is clean' '0|kit-check: self clean|0' "$(kc_run "$kc" --self)"
+check 'kit-check: a checkout without the kit is reported, not a crash' "1|DRIFT self: .github/scripts/release-kit.conf $KC_NO_KIT kit-check: 1 drift(s)|0" "$(kc_run "$kc/kitless" --self)"
+check 'kit-check: a missing workflow is reported' '1|DRIFT self: .github/workflows/release.yml missing kit-check: 1 drift(s)|0' "$(kc_run "$kc/noflow" --self)"
+check 'kit-check: a trigger that drifted from RELEASE_PATHS is reported' '1|DRIFT self: workflow paths trigger != conf RELEASE_PATHS kit-check: 1 drift(s)|0' "$(kc_run "$kc/paths" --self)"
+check 'kit-check: a root-package repository with the monorepo version script is reported' '1|DRIFT self: compute-version.sh carries the monorepo package dir (share-plugin) DRIFT self: compute-version.sh does not resolve the repo root as its package dir kit-check: 2 drift(s)|0' "$(kc_run "$kc/monolayout" --self)"
+check 'kit-check: a mode other than --self is refused' '2|usage: node .github/scripts/kit-check.mjs --self (from the repository root)|0' "$(kc_run "$kc" --canonical "$kc")"
 
 printf 'kit-selftest: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
