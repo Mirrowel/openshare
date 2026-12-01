@@ -1687,7 +1687,9 @@ export function VirtualTimeline(props: {
           core.scrollOffset = el.scrollTop
           core.maybeNotify?.()
         }
-        holdRow(key, want, 2600)
+        // a long report keeps growing while its markdown parses: hold the
+        // row until it has settled (any direct input lets go at once)
+        holdRow(key, want, 6000)
         return
       }
       if (++tries > 40) return
