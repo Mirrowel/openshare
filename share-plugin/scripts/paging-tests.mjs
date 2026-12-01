@@ -1,10 +1,12 @@
 // Paged-read suite: the long-session read protocol against the real
 // backend - page budgets, the cursor walk, seek and forward pages, the
 // per-session index, an unknown session, previews, tombstones through
-// `since`. Pure HTTP; wrangler dev (default) or the portable Bun server
+// `since`, the boot-index tuple cap, the unpaged single-response ceiling.
+// Pure HTTP; wrangler dev (default) or the portable Bun server
 // (OPENSHARE_BACKEND=bun / argv "bun") for parity.
 //
-// Run: npm run test:paging  (own worker: it seeds ~2 MB)
+// Run: npm run test:paging  (own worker: it seeds ~2 MB, plus a 28,000
+// message share for the cap and, on wrangler, a 9 MB share for the ceiling)
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -193,6 +195,68 @@ try {
   await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, status: "live", data: [{ type: "message", sessionID: ROOT, data: { id: "msg_pg_ttl", type: "assistant", time: { created: ROOT_MSGS + 2 }, content: [{ type: "text", text: "still here" }] } }] } })
   const meta2 = (await req(W, "GET", `/api/share/${ID}/meta`, { token: CREATE_TOKEN })).json?.expiresAt ?? 0
   ok("P10 a write moves the reported expiry (TTL from the last write, not from creation)", meta1 > Date.now() && meta2 - meta1 >= 1000, `${meta1} -> ${meta2}`)
+
+  // ---- P12 the boot index is capped; a capped-out session still pages --
+  // The first frame carries every session's index only up to a tuple cap
+  // (INDEX_TUPLE_CAP, whole sessions). The shown session's index is
+  // included whole and uncapped, then the skeleton's sessions in order,
+  // whole each, breaking after the one that crosses the cap: 10,000 +
+  // 6,000 + 6,000 = 22,000 tuples, the third session left out. An uncapped
+  // index (28,000) fails the exact count.
+  const R2 = "ses_pg_cap_root"
+  const CAP = [["ses_pg_cap_a", 6000], ["ses_pg_cap_b", 6000], ["ses_pg_cap_c", 6000]]
+  const capItems = [{ type: "session", sessionID: R2, data: { id: R2, title: "cap", time: { created: 0 } } }]
+  for (const [sid, n] of CAP) {
+    capItems.push({ type: "session", sessionID: sid, data: { id: sid, title: sid, parentID: R2, time: { created: 0 } } })
+    for (let i = 0; i < n; i++) capItems.push({ type: "message", sessionID: sid, data: { id: `msg_cap_${sid.slice(-6)}_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i + 1 }, ...(i % 2 ? { content: [{ type: "text", text: "a" }] } : { text: `cap ${i}` }) } })
+  }
+  for (let i = 0; i < 10000; i++) capItems.push({ type: "message", sessionID: R2, data: { id: `msg_cap_root_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i + 1 }, ...(i % 2 ? { content: [{ type: "text", text: "r" }] } : { text: `root ${i}` }) } })
+  const createdCap = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R2 } })
+  const IDC = createdCap.json?.id ?? ""
+  const SECRETC = createdCap.json?.secret ?? ""
+  let capFail = 0
+  for (let i = 0; i < capItems.length; i += 200) {
+    const r = await req(W, "POST", `/api/share/${IDC}/sync`, { body: { secret: SECRETC, data: capItems.slice(i, i + 200), status: "live" } })
+    if (r.json?.ok !== true) capFail++
+  }
+  ok("P12 capped share seeded (28,000 messages over 4 sessions)", createdCap.json?.ok === true && capFail === 0, `${capFail} failed chunks`)
+  const bootCap = await req(W, "GET", `/api/share/${IDC}/data?paged=1&budget=first`, { timeoutMs: 60000 })
+  const idxCap = bootCap.json?.index?.messages ?? {}
+  const tuples = Object.values(idxCap).reduce((n, l) => n + (Array.isArray(l) ? l.length : 0), 0)
+  const leftOut = CAP.filter(([sid]) => idxCap[sid] === undefined).map(([sid]) => sid)
+  const wholeOnly = Object.entries(idxCap).every(([sid, l]) => l.length === (sid === R2 ? 10000 : CAP.find(([s]) => s === sid)?.[1]))
+  ok("P12 the boot index stops at the tuple cap, whole sessions only", idxCap[R2]?.length === 10000 && tuples === 10000 + 6000 + 6000 && wholeOnly && leftOut.length === 1, `tuples=${tuples} sessions=${Object.keys(idxCap).length} leftOut=${leftOut.join(",")}`)
+  for (const sid of leftOut) {
+    const own = await req(W, "GET", `/api/share/${IDC}/data?paged=1&budget=first&session=${sid}`, { timeoutMs: 60000 })
+    ok(`P12 a session the cap left out (${sid.slice(-6)}) answers its own first page with its full index`, own.status === 200 && own.json?.index?.messages?.[sid]?.length === CAP.find(([s]) => s === sid)[1] && own.json.total === CAP.find(([s]) => s === sid)[1] && (own.json.data ?? []).length > 0, `${own.status} idx=${own.json?.index?.messages?.[sid]?.length} total=${own.json?.total}`)
+  }
+  await req(W, "DELETE", `/api/share/${IDC}`, { body: { secret: SECRETC } })
+
+  // ---- P13 the unpaged single-response ceiling (worker: 8 MB) -----------
+  // A share too big to render in one response answers 413 unpaged and a
+  // normal first page when paged. Bun's ceiling is 25 MB: not seeded here.
+  if (BACKEND === "wrangler") {
+    const R3 = "ses_pg_big_root"
+    const BIG = "x".repeat(45_000)
+    // every other message carries the big body: 400 messages = 200 x 45 KB
+    // = 9 MB, past the worker's 8 MB single-response ceiling
+    const N3 = 400
+    const createdBig = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R3 } })
+    const IDB = createdBig.json?.id ?? ""
+    const SECRETB = createdBig.json?.secret ?? ""
+    const bigItems = [{ type: "session", sessionID: R3, data: { id: R3, title: "big", time: { created: 0 } } }]
+    for (let i = 0; i < N3; i++) bigItems.push({ type: "message", sessionID: R3, data: { id: `msg_pg_big_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i + 1 }, ...(i % 2 ? { content: [{ type: "text", text: BIG }] } : { text: `big ${i}` }) } })
+    let bigFail = 0
+    for (let i = 0; i < bigItems.length; i += 60) {
+      const r = await req(W, "POST", `/api/share/${IDB}/sync`, { body: { secret: SECRETB, data: bigItems.slice(i, i + 60), status: "live" }, timeoutMs: 60000 })
+      if (r.json?.ok !== true) bigFail++
+    }
+    ok("P13 a share over the single-response ceiling is seeded (9 MB)", createdBig.json?.ok === true && bigFail === 0, `${bigFail} failed chunks`)
+    const whole = await req(W, "GET", `/api/share/${IDB}/data`, { timeoutMs: 60000 })
+    const paged = await req(W, "GET", `/api/share/${IDB}/data?paged=1&budget=first`, { timeoutMs: 60000 })
+    ok("P13 the unpaged read is refused with 413, the paged first page answers", whole.status === 413 && paged.status === 200 && (paged.json?.data ?? []).length > 0 && typeof paged.json?.cursor === "number", `unpaged=${whole.status} paged=${paged.status} items=${paged.json?.data?.length}`)
+    await req(W, "DELETE", `/api/share/${IDB}`, { body: { secret: SECRETB } })
+  } else console.log("  ..  P13 skipped on Bun (its single-response ceiling is 25 MB)")
 
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
