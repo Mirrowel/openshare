@@ -82,6 +82,13 @@ normalize_changelog() {
   current_group="other"
   cp changes.md "$raw"
 
+  # A merge commit is not a change: the commits it brings in are listed
+  # themselves. The row of a pull request merge stays ("Merge pull request
+  # #N"): it carries the request's link and author.
+  local -A merges=()
+  local merge
+  while read -r merge; do merges["$merge"]=1; done < <(git -C "$workspace" rev-list --merges "$range" 2>/dev/null || true)
+
   local groups=(
     "breaking|Breaking Changes"
     "features|Features"
@@ -129,6 +136,9 @@ normalize_changelog() {
     if [[ "$line" == "- "* ]]; then
       local sha timestamp
       sha="$(printf '%s\n' "$line" | sed -n 's|.*commit/\([a-f0-9]\{40\}\).*|\1|p')"
+      if [ -n "$sha" ] && [ -n "${merges[$sha]+x}" ] && [[ "$line" != "- Merge pull request #"* ]]; then
+        continue
+      fi
       timestamp=""
       if [ -n "$sha" ]; then
         timestamp="$(git show -s --format=%cI "$sha" 2>/dev/null || true)"
@@ -164,13 +174,24 @@ sed_replacement() {
   printf '%s' "$1" | tr -d '\n' | sed -e 's/[\\&|]/\\&/g'
 }
 
+# A failed gh call prints the error body on stdout and applies no --jq to
+# it (a missing issue answers {"message":"Not Found",...}, a rate limit
+# answers its own body). None of that may pass for data: only a successful
+# call's filtered output leaves here, a failed call yields nothing.
+gh_value() { # <jq filter> <gh api arguments...>
+  local out
+  out="$(gh api "${@:2}" --jq "$1" 2>/dev/null)" || return 0
+  printf '%s' "$out"
+}
+
 resolve_author_placeholders() {
   if ! grep -qE '\[\[[a-f0-9]{40}\|' changes.md 2>/dev/null; then
     return
   fi
 
   if [ -n "$previous_tag" ]; then
-    author_map="$(gh api "repos/$repo/compare/$previous_tag...$commit_sha" --jq '[.commits[] | {sha: .sha, username: .author.login}] | map(select(.username != null))' 2>/dev/null || echo '[]')"
+    author_map="$(gh_value '[.commits[] | {sha: .sha, username: .author.login}] | map(select(.username != null))' "repos/$repo/compare/$previous_tag...$commit_sha")"
+    author_map="${author_map:-[]}"
     while read -r entry; do
       [ -z "$entry" ] && continue
       sha="$(printf '%s' "$entry" | jq -r '.sha')"
@@ -184,7 +205,9 @@ resolve_author_placeholders() {
   while read -r placeholder; do
     [ -z "$placeholder" ] && continue
     sha="$(printf '%s' "$placeholder" | sed 's/\[\[\([^|]*\)|.*/\1/')"
-    username="$(gh api "repos/$repo/commits/$sha" --jq '.author.login // empty' 2>/dev/null || true)"
+    username="$(gh_value '.author.login // empty' "repos/$repo/commits/$sha" | tr -d '\r\n')"
+    # a login is letters, digits and hyphens; the value lands in a link
+    [[ "$username" =~ ^[A-Za-z0-9-]+$ ]] || username=""
     if [ -n "$username" ]; then
       sed -i "s|\[\[$sha[^]]*\]\]|[@$username](https://github.com/$username)|g" changes.md
     fi
@@ -237,16 +260,22 @@ collect_contributors() {
     subject="${rest%%$'\x1f'*}"
     body="${rest#*$'\x1f'}"
     { printf '%s\n' "$subject" | grep -oE 'Merge pull request #[0-9]+' | grep -oE '[0-9]+' || true; } | awk -v sha="$sha" '{print sha "\t" $0}' >> pr-map.tmp
+    # only a well-formed row "<sha><TAB><number>" is kept: the body of a
+    # failed call (a rate limit answers one) is not a pull request number
     gh api graphql \
       -f owner="${repo%%/*}" \
       -f name="${repo#*/}" \
       -f oid="$sha" \
       -f query='query($owner:String!, $name:String!, $oid:GitObjectID!) { repository(owner:$owner, name:$name) { object(oid:$oid) { ... on Commit { associatedPullRequests(first: 10) { nodes { number state } } } } } }' \
-      --jq ".data.repository.object.associatedPullRequests.nodes[] | select(.state == \"MERGED\") | .number | \"${sha}\\t\\(.)\"" >> pr-map.tmp 2>/dev/null || true
+      --jq ".data.repository.object.associatedPullRequests.nodes[] | select(.state == \"MERGED\") | .number | \"${sha}\\t\\(.)\"" 2>/dev/null | grep -E "^[0-9a-f]{40}"$'\t'"[0-9]+$" >> pr-map.tmp || true
     printf '%s\n' "$body" | sed -nE 's/^[[:space:]]*[Cc][Oo]-[Aa]uthored-[Bb]y:[[:space:]]*([^<]*)<([^>]*)>.*/\1\t\2/p' >> coauthors.tmp
     # GitHub's closing keywords, with or without a colon ("fixes #12",
-    # "Closes: #34"); \b keeps "prefix #12" from counting as a fix
-    { printf '%s\n' "$subject" "$body" | grep -oiE '\b(closes?|closed|fix(es|ed)?|resolve[sd]?)[[:space:]]*:?[[:space:]]*#[0-9]+' | grep -oE '[0-9]+$' || true; } >> reported.tmp
+    # "Closes: #34"); \b keeps "prefix #12" from counting as a fix. Code is
+    # not a reference, as on GitHub: a keyword inside a code span or a
+    # fenced block documents the syntax (this kit's own commit does) and
+    # links nothing. Fenced blocks go first: the span rule would cut a
+    # fence line down to one backtick.
+    { printf '%s\n' "$subject" "$body" | sed -e '/^```/,/^```/d' -e 's/`[^`]*`//g' | grep -oiE '\b(closes?|closed|fix(es|ed)?|resolve[sd]?)[[:space:]]*:?[[:space:]]*#[0-9]+' | grep -oE '[0-9]+$' || true; } >> reported.tmp
   done < <(git -C "$workspace" log "$range" --format='%x1e%H%x1f%s%x1f%b' 2>/dev/null)
   sort -u -o pr-map.tmp pr-map.tmp
   # tr drops the carriage returns a Windows gh (jq) appends to every value
@@ -260,7 +289,7 @@ collect_pr_details() {
   local pr pr_json pr_author pr_url pr_title
   while read -r pr; do
     [ -z "$pr" ] && continue
-    pr_json="$(gh api "repos/$repo/pulls/$pr" 2>/dev/null || true)"
+    pr_json="$(gh api "repos/$repo/pulls/$pr" 2>/dev/null)" || pr_json=""
     [ -z "$pr_json" ] && continue
     # tr drops \r too: a Windows jq emits CRLF, which would leave a carriage
     # return on every value
@@ -338,11 +367,15 @@ coauthor_handle() {
 }
 
 # The number of the author's earliest merged pull request in this repository.
+# A failed search answers no number.
 first_merged_pr() {
-  gh api graphql \
+  local number
+  # tr drops the carriage returns a Windows gh (jq) appends to every value
+  number="$(gh_value '.data.search.nodes[0].number // empty' graphql \
     -f query='query($q:String!) { search(query:$q, type: ISSUE, first: 1) { nodes { ... on PullRequest { number } } } }' \
-    -F q="repo:$repo is:pr is:merged author:$1 sort:created-asc" \
-    --jq '.data.search.nodes[0].number // empty' 2>/dev/null | tr -d '\r\n' || true
+    -F q="repo:$repo is:pr is:merged author:$1 sort:created-asc" | tr -d '\r\n')"
+  [[ "$number" =~ ^[0-9]+$ ]] && printf '%s' "$number"
+  return 0
 }
 
 generate_community_section() {
@@ -444,10 +477,11 @@ generate_community_section() {
     [ -z "$issue" ] && continue
     checked=$((checked + 1))
     [ "$checked" -gt 15 ] && break
-    reporter="$(gh api "repos/$repo/issues/$issue" --jq 'if .pull_request then empty else (.user.login // empty) end' 2>/dev/null | tr -d '\r\n' || true)"
-    [ -z "$reporter" ] && continue
+    reporter="$(gh_value 'if .pull_request then empty else (.user.login // empty) end' "repos/$repo/issues/$issue" | tr -d '\r\n')"
+    # a login is letters, digits and hyphens: an App identity (x[bot]) and
+    # anything but a login fail this
+    [[ "$reporter" =~ ^[A-Za-z0-9-]+$ ]] || continue
     [ "${reporter,,}" = "${owner,,}" ] && continue
-    [[ "$reporter" == *"[bot]" ]] && continue
     case "$credited" in *" ${reporter,,} "*) continue ;; esac
     [ -z "${reports_of[$reporter]+x}" ] && reporters+=("$reporter")
     reports_of[$reporter]+="[#$issue](https://github.com/$repo/issues/$issue) "

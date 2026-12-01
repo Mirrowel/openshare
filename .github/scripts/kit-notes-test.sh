@@ -20,6 +20,13 @@ check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); printf 'PASS  %s\n' "$1";
 
 # ---- scripted GitHub. jq builds every object and applies the caller's
 # --jq filter the way gh does.
+# What a real gh prints for a failed call: the error body on stdout with
+# NO --jq applied to it, the reason on stderr, exit status 1. A fake that
+# answers with silence hides every path that mistakes the body for data.
+http_error() { # <status> <message> <documentation_url>
+  printf '{"message":"%s","documentation_url":"%s","status":"%s"}\n' "$2" "$3" "$1"
+  echo "gh: $2 (HTTP $1)" >&2
+}
 gh() {
   local args=() jqf="" q="" oid="" qa="" a i json=""
   while [ $# -gt 0 ]; do
@@ -38,7 +45,11 @@ gh() {
           q=*) qa="${a#q=}" ;;
         esac
       done
-      if [[ "$q" == *associatedPullRequests* ]]; then
+      # commits listed in the gqlfail table answer a secondary rate limit
+      if [ -s "$data/gqlfail" ] && grep -q -F -x "$oid" "$data/gqlfail"; then
+        http_error 403 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.' 'https://docs.github.com/rest/overview/resources-in-the-rest-api#secondary-rate-limits'
+        return 1
+      elif [[ "$q" == *associatedPullRequests* ]]; then
         local nodes="[]"
         if grep -q "^$oid	" "$data/prmap"; then
           nodes="[$(awk -F'\t' -v s="$oid" '$1 == s { printf "{\"number\":%s,\"state\":\"MERGED\"},", $2 }' "$data/prmap" | sed 's/,$//')]"
@@ -67,10 +78,12 @@ gh() {
       json="$(jq -cn --arg l "$login" '{author:{login:$l}}')"
       ;;
     *" repos/owner/repo/pulls/"*)
-      json="$(cat "$data/pulls/${args[1]##*/}.json")"
+      echo "${args[1]}" >> "$data/pullcalls"
+      if [ -f "$data/pulls/${args[1]##*/}.json" ]; then json="$(cat "$data/pulls/${args[1]##*/}.json")"; else http_error 404 'Not Found' 'https://docs.github.com/rest/pulls/pulls#get-a-pull-request'; return 1; fi
       ;;
     *" repos/owner/repo/issues/"*)
-      if [ -f "$data/issues/${args[1]##*/}.json" ]; then json="$(cat "$data/issues/${args[1]##*/}.json")"; else echo "HTTP 404" >&2; return 1; fi
+      echo "${args[1]}" >> "$data/issuecalls"
+      if [ -f "$data/issues/${args[1]##*/}.json" ]; then json="$(cat "$data/issues/${args[1]##*/}.json")"; else http_error 404 'Not Found' 'https://docs.github.com/rest/issues/issues#get-an-issue'; return 1; fi
       ;;
     *) echo "scripted gh: unexpected call: ${args[*]}" >&2; return 1 ;;
   esac
@@ -85,7 +98,7 @@ git-cliff() {
   done
   { echo "### Fixes"; echo "$out"; } > "$6"
 }
-export -f gh git-cliff
+export -f gh http_error git-cliff
 export data root KIT_NOTES_ENTRIES="$root/entries"
 
 git -c init.defaultBranch=main init -q "$fixture"
@@ -99,6 +112,7 @@ rm -rf .github; cp -r "$repo/.github" .github
 # the notes must show
 single_part="$( . ./.github/scripts/release-kit.conf >/dev/null 2>&1; echo "${KIT_DEFAULT_PART:-}" )"
 mkdir -p "$data/pulls" "$data/issues"; : > "$data/prmap"; : > "$data/logins"; : > "$data/nologin"; : > "$root/entries"
+: > "$data/gqlfail"; : > "$data/pullcalls"
 printf '{"name":"@kit-notes/never-published","version":"1.0.0"}\n' > package.json
 echo "{}" > package-lock.json
 
@@ -108,9 +122,15 @@ commit() { # commit <login> <name> <email> <subject> [body]
   else
     git -c user.name="$2" -c user.email="$3" commit -q --allow-empty -m "$4"
   fi
-  local sha; sha="$(git rev-parse HEAD)"
-  printf '%s\t%s\n' "$sha" "$1" >> "$data/logins"
-  echo "$sha" >> "$root/entries"
+  record "$1"
+}
+record() { # record <login>: HEAD joins the author table and the entry list
+  printf '%s\t%s\n' "$(git rev-parse HEAD)" "$1" >> "$data/logins"
+  git rev-parse HEAD >> "$root/entries"
+}
+merge() { # merge <login> <branch> <subject>: a real merge commit, listed like a commit
+  git merge -q --no-ff -m "$3" "$2"
+  record "$1"
 }
 pr() { printf '{"number":"%s","title":"%s","user":{"login":"%s"},"html_url":"https://github.com/owner/repo/pull/%s"}\n' "$1" "$2" "$3" "$1" > "$data/pulls/$1.json"; }
 issue() { # issue <n> <login> [anything marks it a pull request]
@@ -141,6 +161,7 @@ git add -A >/dev/null 2>&1
 commit alice Alice alice@example.com "feat: base"
 git tag -m prev v1.0.0
 : > "$root/entries"
+: > "$data/issuecalls"
 
 echo "== one release, every contributor path"
 commit bob Bob bob@example.com "feat: add profiles layer (#12)" "Co-authored-by: Claude <noreply@anthropic.com>
@@ -158,10 +179,36 @@ commit carol Carol carol@example.com "fix: leak, fixes #57"
 commit bob Bob bob@example.com "fix: more, closes #58"
 commit dave Dave dave@example.com "fix: third, resolves #59 and Closes: #60"
 commit bot Bot bot@example.com "fix: bots, fixes #61 and fixes #62"
-commit erin Erin erin@example.com "Merge pull request #14 from owner/feature"
-pr 14 "feat(viewer): file icons and a shared code surface on file cards" erin
+# a commit whose body documents the closing-keyword syntax: the examples are
+# code, GitHub links nothing inside code, and neither issue exists
+commit eve Eve eve@example.com "docs(release): describe the reporters line" "- **Reporters**: issues the release closes (\`fixes #99\`, with or without a colon) become a reporters line
+
+A body that closes an issue:
+
+\`\`\`
+fixes #97
+\`\`\`"
+commit frank Frank frank@example.com "fix: reference to an issue that no longer exists, closes #98"
+# a pull request merged with a merge commit: its row carries the request's link
+git checkout -q -b feature
+commit erin Erin erin@example.com "feat(viewer): file icons and a shared code surface on file cards"
+git checkout -q main
+merge erin feature "Merge pull request #14 from owner/feature"
+printf '%s\t14\n' "$(git rev-parse HEAD)" >> "$data/prmap"; pr 14 "feat(viewer): file icons and a shared code surface on file cards" erin
 commit erin Erin erin@example.com "fix: follow-up without a number in its subject"
 printf '%s\t14\n' "$(git rev-parse HEAD)" >> "$data/prmap"
+# a branch merged in to keep two lines in step: the commits it brings are
+# listed, the merge row itself is not a change
+git checkout -q -b master-sync
+commit owner Owner 1+owner@users.noreply.github.com "chore: 0.3.0 release stamps"
+git checkout -q main
+merge owner master-sync "Merge master into dev: 0.3.0 release stamps"
+# lookups that fail: the pull-request association answers a rate limit, the
+# details of pull request 16 are not served at all
+commit gail Gail gail@example.com "fix: pull request link lost to a rate limit"
+printf '%s\n' "$(git rev-parse HEAD)" >> "$data/gqlfail"
+commit hank Hank hank@example.com "Merge pull request #16 from owner/feature"
+printf '%s\t16\n' "$(git rev-parse HEAD)" >> "$data/prmap"
 # a pull request whose author has since deleted the account: GitHub answers user: null
 commit ghost Ghost ghost@example.com "fix: from a deleted account"
 printf '%s\t15\n' "$(git rev-parse HEAD)" >> "$data/prmap"
@@ -177,6 +224,11 @@ check 'first-time callout on the earliest merged PR' '- **[@bob](https://github.
 check 'contributor without a first PR has no callout' '- **[@erin](https://github.com/erin)** · [#14](https://github.com/owner/repo/pull/14)' "$(sec | grep -F '**[@erin](https://github.com/erin)**')"
 check 'co-authors: agents and the owner filtered, a person listed once' 'Co-authored by [@janedoe](https://github.com/janedoe), John Smith.' "$(sec | grep -F 'Co-authored by')"
 check 'reporters: issue numbers only, PR authors, owner and bots left out' 'Reported by [@carol](https://github.com/carol): [#57](https://github.com/owner/repo/issues/57) · [@dave](https://github.com/dave): [#59](https://github.com/owner/repo/issues/59).' "$(sec | grep -F 'Reported by')"
+check 'a closing keyword inside code documents the syntax: nothing is looked up' '' "$(grep -E '/issues/(97|99)$' "$data/issuecalls")"
+check 'an issue that does not resolve names nobody, and no error body reaches the notes' '0' "$(grep -cE 'Not Found|"message"|documentation_url|exceeded a secondary' release-notes.md)"
+check 'a failed lookup reaches the pull-request details as a number or not at all' '' "$(grep -vE '^repos/owner/repo/pulls/[0-9]+$' "$data/pullcalls")"
+check 'a sync merge is not a change: its row is left out' '0' "$(grep -c 'Merge master into dev' release-notes.md)"
+check 'the commits a sync merge brings in stay listed' '1' "$(grep -c '^- chore: 0.3.0 release stamps (.*by \[@owner\](https://github.com/owner)$' release-notes.md)"
 check 'invitation closes the section' 'Want to see your name here? [open a pull request](https://github.com/owner/repo/compare).' "$(sec | grep -F 'Want to see your name here?')"
 check 'commit entry gains its pull request link when the subject has none' '1' "$(grep -c 'fix: follow-up without a number in its subject .* in \[#14\](https://github.com/owner/repo/pull/14)$' release-notes.md)"
 check 'commit entry whose subject already names the PR gets no second link' '1' "$(grep -c 'Merge pull request #14 from owner/feature .* by \[@erin\](https://github.com/erin)$' release-notes.md)"
@@ -199,7 +251,7 @@ check 'inline layout: title verbatim, then attribution' '- feat(viewer): file ic
 check 'inline layout: first-time callout follows the author' '- feat: add profiles layer ([#12](https://github.com/owner/repo/pull/12)) · [@bob](https://github.com/bob) 🎉 first contribution' "$(sec | grep -F '[@bob]')"
 
 echo "== nobody to thank"
-rm -f "$data"/pulls/*.json "$data"/issues/*.json; : > "$data/prmap"; : > "$data/nologin"; : > "$root/entries"
+rm -f "$data"/pulls/*.json "$data"/issues/*.json; : > "$data/prmap"; : > "$data/nologin"; : > "$root/entries"; : > "$data/gqlfail"
 # the range starts here; the earlier commits stay in the history, out of reach
 git tag -f -m prev v1.0.0 HEAD >/dev/null
 commit owner Owner 1+owner@users.noreply.github.com "fix: solo"
@@ -209,7 +261,7 @@ run_notes false || exit 1
 check 'stable release with no contributors: invitation only' '1' "$(grep -c '^\*Want to see your name here? \[open a pull request\](https://github.com/owner/repo/compare).\*$' release-notes.md)"
 
 echo "== a release with a hundred pull requests"
-rm -f "$data"/pulls/*.json; : > "$data/prmap"; : > "$root/entries"; : > "$data/first"; : > "$data/nologin"
+rm -f "$data"/pulls/*.json; : > "$data/prmap"; : > "$root/entries"; : > "$data/first"; : > "$data/nologin"; : > "$data/gqlfail"
 git tag -f -m prev v1.0.0 HEAD >/dev/null
 total="${KIT_NOTES_PRS:-100}"
 people=(mia noah omar pia quinn ruth sam)
