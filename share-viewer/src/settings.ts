@@ -74,6 +74,10 @@ export type OshSettings = {
   /** jump animation: instant everywhere, smooth for short jumps only
    *  (near), or smooth always (long jumps included) */
   smoothScroll: "instant" | "near" | "always"
+  /** where a subagent page opens when no specific prompt is targeted, and
+   *  which edge of a targeted prompt's turn it lands on: the last response
+   *  before the next prompt (bottom, default) or the prompt itself (top) */
+  subagentOpen: "bottom" | "top"
   /** ghost mode: the pill rests invisible (0 opacity); the proximity
    * strip wakes it and a one-time pulse carries discoverability */
   pillGhost: boolean
@@ -115,6 +119,7 @@ export const SETTINGS_DEFAULTS: OshSettings = {
   fileOverflow: { read: "wrap", write: "wrap", edit: "wrap" },
   promptStyle: "bubble",
   smoothScroll: "near",
+  subagentOpen: "bottom",
   pillGhost: false,
   navSearchBar: false,
   rowPromptLines: 1,
@@ -152,6 +157,7 @@ export function readSettings(): OshSettings {
         // is no longer removable
         delete parsed.showRail
         if (!Array.isArray(parsed.autoExpand)) parsed.autoExpand = []
+        if (parsed.subagentOpen !== "bottom" && parsed.subagentOpen !== "top") delete parsed.subagentOpen
         // fileOverflow migration: an explicit global scroll choice (from
         // before the per-tool split) seeds all three file tools; otherwise
         // the per-tool defaults (wrap) stand

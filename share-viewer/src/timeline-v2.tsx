@@ -251,10 +251,10 @@ export function VirtualTimeline(props: {
    * smooth-scroll setting (long jumps fall back to instant internally).
    * `partID` jumps to a tool part's row instead (back-to-parent), with
    * `id` naming the part's MESSAGE. */
-  scrollTarget?: { id: string; nonce: number; behavior?: ScrollBehavior; force?: boolean; partID?: string }
+  scrollTarget?: { id: string; nonce: number; behavior?: ScrollBehavior; force?: boolean; partID?: string; edge?: "start" | "end"; turn?: string }
   /** imperative controls handed to the parent once the virtualizer is
    * live (focus mode, hotkeys, rail jumps all scroll through this) */
-  onReady?: (controls: { scrollToMessage: (id: string) => void; loadAll: () => Promise<void> }) => void
+  onReady?: (controls: { scrollToMessage: (id: string, edge?: "start" | "end") => void; loadAll: () => Promise<void> }) => void
   /** reports the user message currently in view (the active turn) as the
    * user scrolls — drives the title's active-turn model and the rail's
    * active marker */
@@ -360,7 +360,7 @@ export function VirtualTimeline(props: {
   // a deep link owns the initial position: replaying the last session offset
   // would snap the reader back before/after the jump (the jump lands, then the
   // restored offset overwrites scrollTop)
-  const deepAtMount = !!(rowKeyFromHash(location.hash) || /^p:/.test(location.hash.slice(1)))
+  const deepAtMount = !!(rowKeyFromHash(location.hash) || /^p:/.test(location.hash.slice(1)) || /^#?msg_[\w-]+(?::end)?$/.test(location.hash))
   // snapshots are all-or-nothing: the offset and the heights are a PAIR.
   // Restoring the offset without its heights plants the reader at a
   // position estimate-based layout cannot honor (tall rows born at 90px
@@ -388,8 +388,19 @@ export function VirtualTimeline(props: {
   //   offset  — legacy/unpaged: everything is loaded, the offset is true
   //   none    — no identity and a paged share: no restore
   const unloadedAtMount = (props.unloaded ? props.unloaded() : [])
+  // A view that renders its timeline on an EMPTY document (before the
+  // first data arrives) cannot decide off rows that do not exist yet: the
+  // unloaded list is still empty, so "the anchor is loaded" read as true
+  // and the restore waited for a row no page would ever bring (the reader
+  // followed the end instead). The decision then runs when rows arrive.
+  let deferredRestore = false
+  let restoreDecided = false
   const restoreMode: "end" | "seek" | "rowland" | "assert" | "offset" | "none" = (() => {
     if (!widthOk) return "none"
+    if (rowKeys().length === 0) {
+      deferredRestore = true
+      return "none"
+    }
     if (widthOk.atEnd) return "end"
     const msg = widthOk.topMsgID
     if (msg && unloadedAtMount.includes(msg)) return "seek"
@@ -456,13 +467,15 @@ export function VirtualTimeline(props: {
       return topInset()
     },
     // right on the FIRST render, before any scroll listener exists: a
-    // restored offset (assert/offset modes only — a seek restore has no
+    // restored offset (assert/offset modes only - a seek restore has no
     // honest offset yet, it waits for its page), the end for a mount
-    // that follows live content, else the top
+    // that follows live content, else the top. A restore decided later
+    // (mounted before its data) starts at the top: a mid-page save would
+    // otherwise flash the end before its page lands
     initialOffset:
       restored && (restoreMode === "assert" || restoreMode === "offset")
         ? restored.offset
-        : restoreMode === "seek"
+        : restoreMode === "seek" || deferredRestore
           ? 0
           : props.anchor !== "start" && props.followLive !== false && !deepAtMount
             ? Number.MAX_SAFE_INTEGER
@@ -733,19 +746,54 @@ export function VirtualTimeline(props: {
     }
   }
 
-  const scrollToMessage = (id: string, behavior?: ScrollBehavior, force?: boolean) => {
+  /** The last row of the turn a prompt row starts: the row before the
+   * next prompt, skipping the gap spacer that belongs to that next turn.
+   * A row that is not a prompt is already a turn's row: it is its own end. */
+  const turnEndIndex = (rows: Array<unknown>, idx: number): number => {
+    if ((rows[idx] as any)?._tag !== "UserMessage") return idx
+    let end = idx
+    for (let i = idx + 1; i < rows.length; i++) {
+      if ((rows[i] as any)?._tag === "UserMessage") break
+      if (!String(TimelineRow.key(rows[i] as any)).startsWith("turn-gap:")) end = i
+    }
+    return end
+  }
+
+  /** Jump to a message. With `edge: "end"` the landing row is the LAST row
+   * of the message's turn; `turnID` (the turn's prompt) is the fallback
+   * when `id` names a message that owns no row of its own (grouped under
+   * an earlier message, or a notice) - the turn is then found by its
+   * prompt. An unloaded target arms a seek: one page lands on it. */
+  const scrollToMessage = (id: string, behavior?: ScrollBehavior, force?: boolean, edge: "start" | "end" = "start", turnID?: string) => {
     const rows = projection.rows()
-    const idx = rows.findIndex((row) => {
+    let idx = rows.findIndex((row) => {
       const k = String((row as any)?._tag === "UserMessage" ? `user-message:${(row as any).userMessageID}` : "")
       return k === `user-message:${id}`
     })
+    // the "end" edge of a message that is not a prompt: the last row of
+    // that message is the landing row
+    if (idx < 0 && edge === "end") {
+      idx = rows.findLastIndex((row) => {
+        const k = String(TimelineRow.key(row as any))
+        return rowMessageID(k) === id && !k.startsWith("turn-gap:")
+      })
+    }
+    // no row of its own (grouped, or a notice): the turn found by its prompt
+    if (idx < 0 && edge === "end" && turnID) {
+      idx = rows.findIndex((row) => (row as any)?._tag === "UserMessage" && (row as any).userMessageID === turnID)
+    }
     if (idx < 0) {
       // a turn whose body is not loaded: page toward it; the jump lands
-      // when its row arrives (see fetchOlder)
-      if (unloadedIds().includes(id) && props.loadOlder) {
+      // when its row arrives (see fetchOlder). A page that follows the
+      // end (a subagent page) must stop following for this landing, or the
+      // chase drags the reader to the end the moment the page's rows grow
+      const unloaded = unloadedIds()
+      const toward = unloaded.includes(id) ? id : turnID !== undefined && unloaded.includes(turnID) ? turnID : undefined
+      if (toward !== undefined && props.loadOlder) {
         deliberateJumpAt = performance.now()
         supersedeSteering()
-        pendingSeek = { id, behavior, force, token: seekToken }
+        setPinned(false)
+        pendingSeek = { id: toward, turnID, behavior, force, edge, token: seekToken }
         runHistory({ type: "seek", needed: true })
       }
       return
@@ -778,7 +826,7 @@ export function VirtualTimeline(props: {
     if (target?._tag === "UserMessage" && props.onActiveMessageChange) props.onActiveMessageChange(target.userMessageID)
     // tanstack's own offset math (estimate-based; the measurement pass
     // corrects around the jump)
-    virtualizer.scrollToIndex(idx, { align: "start", behavior: how })
+    virtualizer.scrollToIndex(edge === "end" ? turnEndIndex(rows, idx) : idx, { align: edge === "end" ? "end" : "start", behavior: how })
   }
 
   // which turn (0-based user-message rank) a row index belongs to
@@ -812,6 +860,9 @@ export function VirtualTimeline(props: {
       if (unloadedIds().includes(messageID) && props.loadOlder) {
         deliberateJumpAt = performance.now()
         supersedeSteering()
+        // an end-following page must stop following for this landing too
+        // (see scrollToMessage)
+        setPinned(false)
         pendingSeek = { id: messageID, partID, token: seekToken }
         runHistory({ type: "seek", needed: true })
       }
@@ -903,7 +954,7 @@ export function VirtualTimeline(props: {
     }
     untrack(() => {
       if (target.partID) scrollToPart(target.id, target.partID)
-      else scrollToMessage(target.id, target.behavior, target.force)
+      else scrollToMessage(target.id, target.behavior, target.force, target.edge ?? "start", target.turn)
     })
   })
 
@@ -982,7 +1033,7 @@ export function VirtualTimeline(props: {
 
   // imperative controls for the parent (focus mode, hotkeys, rail)
   onMount(() => {
-    props.onReady?.({ scrollToMessage: (id) => scrollToMessage(id), loadAll: loadAllHistory })
+    props.onReady?.({ scrollToMessage: (id, edge) => scrollToMessage(id, undefined, false, edge), loadAll: loadAllHistory })
     const el = scrollElement
     if (!el) return
     // the offset is seeded at creation (initialOffset) and every scroll
@@ -1007,9 +1058,28 @@ export function VirtualTimeline(props: {
       const delta = lastInset === undefined ? 0 : next - lastInset
       lastInset = next
       setTopInset(next)
-      // something inserted or removed ABOVE the viewport pushes the rows
-      // the way normal flow would: keep the reader on the same row
-      if (Math.abs(delta) > 0.5) queueMicrotask(() => { if (el.scrollTop > 0) el.scrollTop += delta })
+      // An inset change moves the host (normal flow) AND every row's
+      // scroll coordinate (the core's measurements start at the margin).
+      // Refresh the core's items for the new margin at once, so row tops
+      // re-render in the same task (top = start - margin stays equal), and
+      // carry the reader by the delta: the row under their eyes keeps its
+      // place. Done synchronously and in this order - a microtask scroll
+      // write raced the core's own writes and lost.
+      if (Math.abs(delta) > 0.5) {
+        ;(virtualizer as any).maybeNotify?.()
+        if (el.scrollTop > 0) {
+          el.scrollTop += delta
+          // the core's own scroll writes are ABSOLUTE, computed from its
+          // tracked offset: a correction queued in the same frame (rows
+          // measuring in after a page landing) would otherwise write the
+          // pre-compensation offset back and undo this
+          const v = virtualizer as any
+          if (v.scrollOffset !== Number.MAX_SAFE_INTEGER) {
+            v.scrollOffset = el.scrollTop
+            v.maybeNotify?.()
+          }
+        }
+      }
     }
     const insetObserver = new ResizeObserver(syncInset)
     const watchAbove = () => {
@@ -1335,7 +1405,7 @@ export function VirtualTimeline(props: {
   // to scroll (fill), scroll near the top, a jump toward an unloaded turn.
   let history = createHistoryState()
   const [historyLoading, setHistoryLoading] = createSignal(false)
-  let pendingSeek: { id: string; behavior?: ScrollBehavior; force?: boolean; restoreKey?: string; restoreDelta?: number; partID?: string; token: number } | undefined
+  let pendingSeek: { id: string; turnID?: string; behavior?: ScrollBehavior; force?: boolean; restoreKey?: string; restoreDelta?: number; partID?: string; edge?: "start" | "end"; token: number } | undefined
   let cooldownTimer: ReturnType<typeof setTimeout> | undefined
   const unloadedIds = () => (props.unloaded ? props.unloaded() : [])
   // The banner sits IN THE FLOW above the rows, so removing it changes the
@@ -1392,11 +1462,79 @@ export function VirtualTimeline(props: {
     pendingSeek = { id: widthOk.topMsgID, restoreKey: widthOk.topKey, restoreDelta: widthOk.topDelta, token: seekToken }
     setPinned(false)
   }
-  queueMicrotask(() => {
-    history = { status: "idle", filled: 0 }
-    if (pendingSeek) runHistory({ type: "seek", needed: true })
-    else probeHistory()
-  })
+  /** Glue the view to the end through the measurement cascade that follows
+   * an end restore (the chase is idempotent while scrollHeight is stable).
+   * ANY direct input cancels it - a wheel-only cancel let touch swipes,
+   * scrollbar drags and arrow keys get yanked back to the bottom on the
+   * next timer tick. Independent of follow-live: this restores a saved
+   * position, it does not follow new content. */
+  const chaseEnd = (el: HTMLElement) => {
+    const chase = () => {
+      try {
+        el.scrollTop = el.scrollHeight
+        ;(virtualizer as any).scrollOffset = el.scrollTop
+        ;(virtualizer as any).maybeNotify?.()
+      } catch {}
+    }
+    chase()
+    const timers = [600, 1400, 2600, 4200].map((ms) => setTimeout(chase, ms))
+    const cancel = () => {
+      for (const t of timers) clearTimeout(t)
+      el.removeEventListener("wheel", cancel)
+      el.removeEventListener("touchstart", cancel)
+      el.removeEventListener("pointerdown", cancel)
+      window.removeEventListener("keydown", keyCancel)
+    }
+    const keyCancel = (e: KeyboardEvent) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) cancel()
+    }
+    el.addEventListener("wheel", cancel, { passive: true })
+    el.addEventListener("touchstart", cancel, { passive: true })
+    el.addEventListener("pointerdown", cancel, { passive: true })
+    window.addEventListener("keydown", keyCancel)
+    restoreCleanups.push(cancel)
+  }
+  if (deferredRestore) {
+    // mounted before the first data: decide once the rows exist (see the
+    // restoreMode note). The anchor is either unloaded (one targeted page
+    // lands on it, as a mount-time seek would) or loaded (it lands by
+    // identity); an at-end save pins to the end explicitly - a start-
+    // anchored or non-following mount would otherwise sit at the top
+    createEffect(
+      on(
+        rowKeys,
+        (keys) => {
+          if (!keys.length || !widthOk || restoreDecided) return
+          restoreDecided = true
+          const msg = widthOk.topMsgID
+          const atEnd = !!widthOk.atEnd
+          if (!atEnd && msg && (props.unloaded ? props.unloaded() : []).includes(msg)) {
+            pendingSeek = { id: msg, restoreKey: widthOk.topKey, restoreDelta: widthOk.topDelta, token: seekToken }
+            setPinned(false)
+          } else if (!atEnd && widthOk.topKey) {
+            queueMicrotask(() => restoreWhenReady(widthOk.topKey!, widthOk.topDelta ?? 0, 4200))
+          } else if (atEnd) {
+            setPinned(true)
+            queueMicrotask(() => {
+              if (scrollElement) chaseEnd(scrollElement)
+            })
+          }
+          queueMicrotask(() => {
+            history = { status: "idle", filled: 0 }
+            if (pendingSeek) runHistory({ type: "seek", needed: true })
+            else probeHistory()
+          })
+        },
+        { defer: true },
+      ),
+    )
+  } else {
+    queueMicrotask(() => {
+      history = { status: "idle", filled: 0 }
+      if (pendingSeek) runHistory({ type: "seek", needed: true })
+      else probeHistory()
+    })
+  }
   // a seek lands on the turn the reader asked for once its row exists;
   // scrollToIndex keeps reconciling its target while the jumped rows mount
   // and measure, so the prompt lands (and stays) at the viewport top. The
@@ -1404,17 +1542,27 @@ export function VirtualTimeline(props: {
   // The token is the one ARMED WITH THE SEEK, not the one live at landing
   // time: input during the network await must kill the landing too (the
   // landing helpers run after the await).
-  const seekWhenReady = (id: string, armed = seekToken) => {
+  const seekWhenReady = (id: string, armed = seekToken, edge: "start" | "end" = "start", turnID?: string) => {
     const token = armed
     let tries = 0
     const attempt = () => {
       if (token !== seekToken) return
-      const idx = projection.rows().findIndex((row) => (row as any)?._tag === "UserMessage" && (row as any).userMessageID === id)
+      const rows = projection.rows()
+      let idx = rows.findIndex((row) => (row as any)?._tag === "UserMessage" && (row as any).userMessageID === id)
+      if (idx < 0 && edge === "end") {
+        idx = rows.findLastIndex((row) => {
+          const k = String(TimelineRow.key(row as any))
+          return rowMessageID(k) === id && !k.startsWith("turn-gap:")
+        })
+      }
+      if (idx < 0 && edge === "end" && turnID) {
+        idx = rows.findIndex((row) => (row as any)?._tag === "UserMessage" && (row as any).userMessageID === turnID)
+      }
       if (idx < 0) {
         if (++tries < 120) requestAnimationFrame(attempt)
         return
       }
-      virtualizer.scrollToIndex(idx, { align: "start", behavior: "auto" })
+      virtualizer.scrollToIndex(edge === "end" ? turnEndIndex(rows, idx) : idx, { align: edge === "end" ? "end" : "start", behavior: "auto" })
     }
     requestAnimationFrame(attempt)
   }
@@ -1486,6 +1634,13 @@ export function VirtualTimeline(props: {
     const t0 = performance.now()
     const assertRow = () => {
       if (cancelled) return
+      // a deliberate jump that landed AFTER this hold armed (back-to-parent
+      // through a remount) owns the position: the hold was re-pinning the
+      // row the reader left, 400px from the card they asked for
+      if (deliberateJumpAt > t0) {
+        detach()
+        return
+      }
       // a row outside the mounted window has no element to assert; the
       // loop simply waits for it to mount (the virtualizer brings it in
       // as the offset bootstrap lands) or gives up at the window's end
@@ -1575,7 +1730,7 @@ export function VirtualTimeline(props: {
         runHistory({ type: "page.loaded", progressed, more: unloadedIds().length > 0 })
         if (seek.restoreKey !== undefined) restoreWhenReady(seek.restoreKey, seek.restoreDelta ?? 0, 2600, seek.token)
         else if (seek.partID) partWhenReady(seek.partID, seek.token)
-        else seekWhenReady(seek.id, seek.token)
+        else seekWhenReady(seek.id, seek.token, seek.edge, seek.turnID)
       } else {
         runHistory({ type: "page.loaded", progressed, more: unloadedIds().length > 0 })
         if (history.status === "idle" && unloadedIds().length > 0) probeHistory()
@@ -1586,9 +1741,9 @@ export function VirtualTimeline(props: {
     } catch {
       // a failed seek must not sit armed: a later page load would retry
       // the stale jump (and block the machine's seek handling while the
-      // cooldown runs). Clear only THIS seek - a newer click that took
-      // the slot during the load keeps it
-      if (pendingSeek === seek) pendingSeek = undefined
+      // cooldown runs). Clear only THIS seek - a newer click that took the
+      // slot during the load keeps it
+      if (seek && pendingSeek === seek) pendingSeek = undefined
       runHistory({ type: "page.failed" })
       if (pendingSeek) runHistory({ type: "seek", needed: true })
     }
@@ -2001,6 +2156,10 @@ export function VirtualTimeline(props: {
           // their late measurements keep shifting the layout after a
           // short hold released the row 107px off
           queueMicrotask(() => {
+            // a deliberate jump fired during the navigation flush, BEFORE
+            // this microtask armed: it owns the position (same rule as the
+            // offset replay below)
+            if (performance.now() - deliberateJumpAt < 2000) return
             if (restored.topKey) restoreWhenReady(restored.topKey, restored.topDelta ?? 0, 4200)
           })
           return
@@ -2016,35 +2175,8 @@ export function VirtualTimeline(props: {
           el.scrollTop = restored.offset
           setPinned(el.scrollHeight - el.scrollTop - el.clientHeight <= END_EPSILON)
           if (restoreMode === "end") {
-            // end-pinned restores stay glued to the end (the chase is
-            // idempotent while the grace window holds scrollHeight stable).
-            // ANY direct input cancels the chase - a wheel-only cancel let
-            // touch swipes, scrollbar drags and arrow keys get yanked back
-            // to the bottom on the next timer tick
-            const chase = () => {
-              try {
-                el.scrollTop = el.scrollHeight
-                ;(virtualizer as any).scrollOffset = el.scrollTop
-                ;(virtualizer as any).maybeNotify?.()
-              } catch {}
-            }
-            chase()
-            const timers = [600, 1400, 2600, 4200].map((ms) => setTimeout(chase, ms))
-            const cancel = () => {
-              for (const t of timers) clearTimeout(t)
-              el.removeEventListener("wheel", cancel)
-              el.removeEventListener("touchstart", cancel)
-              el.removeEventListener("pointerdown", cancel)
-              window.removeEventListener("keydown", keyCancel)
-            }
-            const keyCancel = (e: KeyboardEvent) => {
-              if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) cancel()
-            }
-            el.addEventListener("wheel", cancel, { passive: true })
-            el.addEventListener("touchstart", cancel, { passive: true })
-            el.addEventListener("pointerdown", cancel, { passive: true })
-            window.addEventListener("keydown", keyCancel)
-            restoreCleanups.push(cancel)
+            // end-pinned restores stay glued to the end
+            if (el) chaseEnd(el)
           } else if (restored.topKey) {
             // the saved heights can disagree with the real DOM (estimate-
             // poisoned slots from a mass flip); the offset alone then

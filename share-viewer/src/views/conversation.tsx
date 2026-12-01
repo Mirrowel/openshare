@@ -16,7 +16,7 @@ import { ProviderIcon } from "@opencode/ui/provider-icon"
 import { Mark } from "@opencode/ui/logo"
 import { DateTime } from "luxon"
 import { visibleMessages, sessionStatus, sessionStatusFor } from "../fold"
-import { buildTurns, leaderOf, groupOfLeader } from "../turns"
+import { buildTurns, leaderOf, groupOfLeader, turnEndMessageID } from "../turns"
 import { VirtualTimeline } from "../timeline-v2"
 import { registerPromptNav } from "../prompt-nav"
 import { findParentTurn, parentHash } from "../parent-link"
@@ -34,7 +34,7 @@ export function ConversationView(props: ViewProps) {
   const [focused, setFocused] = createSignal(false)
   const [relativeDate, setRelativeDate] = createSignal(false)
   const [turnsCollapsed, setTurnsCollapsed] = createSignal(false)
-  let timeline: { scrollToMessage: (id: string, behavior?: ScrollBehavior) => void; loadAll?: () => Promise<void> } | undefined
+  let timeline: { scrollToMessage: (id: string, edge?: "start" | "end") => void; loadAll?: () => Promise<void> } | undefined
 
   // this entry owns its chrome, so it opts itself into the SDK code
   // surface (registry views get it from their entry's codeSurface flag)
@@ -61,7 +61,7 @@ export function ConversationView(props: ViewProps) {
   function setActiveMessage(message: any, behavior?: ScrollBehavior) {
     if (!message) return
     setMessageId(message.id)
-    if (!focused()) timeline?.scrollToMessage(message.id, behavior)
+    if (!focused()) timeline?.scrollToMessage(message.id)
   }
   function focusMessage(message: any) {
     setMessageId(message.id)
@@ -106,8 +106,11 @@ export function ConversationView(props: ViewProps) {
   const consumedHashes = new Set<string>()
   createEffect(() => {
     const sid = props.sessionID
-    const raw = location.hash.slice(1).replace(/^n\d+:/, "")
+    // `#<prompt>:end` (the subagent "bottom" setting) lands on the last
+    // response of the prompt's turn
+    const raw = location.hash.slice(1).replace(/^n\d+:/, "").replace(/:end$/, "")
     if (!raw) return
+    const edge = /:end$/.test(location.hash) ? "end" : "start"
     let id = decodeURIComponent(raw)
     const part = /^p:([^:]+):(.+)$/.exec(raw)
     if (part) {
@@ -121,10 +124,14 @@ export function ConversationView(props: ViewProps) {
     // a hash may point at any prompt of a burst; the group jumps as one
     const leader = leaderOf(turnGroups(), id)
     if (!leader) return
-    const mark = `${sid}:${raw}`
+    const mark = `${sid}:${location.hash}`
     if (consumedHashes.has(mark)) return
     consumedHashes.add(mark)
-    queueMicrotask(() => timeline?.scrollToMessage(leader.id))
+    // the bottom edge lands on the turn's last response: an unloaded turn
+    // must page to that message, not to its prompt (the page ending at the
+    // prompt carries no reply to land on)
+    const target = edge === "end" ? (turnEndMessageID(props.source.index?.(props.sessionID) ?? [], leader.id) ?? leader.id) : leader.id
+    queueMicrotask(() => timeline?.scrollToMessage(target, edge))
   })
 
   // the model of the ACTIVE turn: user metadata first (stamped at

@@ -452,6 +452,15 @@ export function SettingsBody(props: {
           ]}
           onChange={(smoothScroll) => props.update({ smoothScroll })}
         />
+        <Lever
+          label="subagent opens at"
+          value={props.settings.subagentOpen}
+          options={[
+            { id: "bottom" as const, label: "bottom" },
+            { id: "top" as const, label: "top" },
+          ]}
+          onChange={(subagentOpen) => props.update({ subagentOpen })}
+        />
       </Section>
 
       <Section label="transcript">

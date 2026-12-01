@@ -29,11 +29,11 @@ import { ProviderIcon } from "@opencode/ui/provider-icon"
 import { DateTime } from "luxon"
 import { Title } from "@solidjs/meta"
 import { Icon } from "@opencode/ui/icon"
-import { createEffect, createMemo, createSignal, ErrorBoundary, For, onCleanup, Show, untrack } from "solid-js"
+import { createEffect, createMemo, createSignal, ErrorBoundary, For, on, onCleanup, Show, untrack } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import { useShareSource, isEmbeddedShare, type Branding, type SubRoute } from "./data-source"
-import { buildTurns, leaderOf, groupOfLeader, turnLabel } from "./turns"
+import { buildTurns, leaderOf, groupOfLeader, turnLabel, turnEndMessageID } from "./turns"
 import { copySessionMarkdown } from "./copy-markdown"
 import { downloadSessionExport } from "./export-session"
 import { SearchControl } from "./search-palette"
@@ -73,9 +73,9 @@ function FullPageView(props: {
   // every fold (a page, a delta) reaches them
   createEffect(() =>
     setVendoredData(props.source.data(), {
-      sessionHref: (id, anchor) => subHref(props.source, id, anchor),
+      sessionHref: (id, anchor) => subHref(props.source, id, anchor, subagentEdge(props.settings)),
       navigateToSession: (id, anchor) => {
-        const href = subHref(props.source, id, anchor)
+        const href = subHref(props.source, id, anchor, subagentEdge(props.settings))
         if (!href) return
         scrollMemory.set(location.pathname, window.scrollY)
         window.history.pushState({}, "", href)
@@ -362,67 +362,92 @@ function SessionView(props: {
               // resolves via the plugin's metadata.sessionID stamp on task
               // tool parts; the back chip and the nav's parent row return
               // to EXACTLY this turn
-               const parentTurn = () => findParentTurn(props.data, sessionID(), info()?.parentID)
-               // a long child page loads only its newest page, and the
-               // back-link stamp sits on its FIRST prompt: history still
-               // unloaded and no link yet means the stamp is simply not in
-               // view - bring in the oldest page once; the chip appears
-               // when the stamped prompt lands
-               // bring one turn's body in. Another loader can hold the
-               // session at that moment (the shell's first-page fetch on a
-               // cold child page, the palette's walk): "already in flight"
-               // then waits for that page and asks again - a turn must
-               // never stay blank, or a back chip never appear, because its
-               // first ask was busy
+              const parentTurn = () => findParentTurn(props.data, sessionID(), info()?.parentID)
+               // Bring one turn's body in (a long child page loads only its
+               // newest page, and the back-link stamp sits on its FIRST
+               // prompt: no link yet means the stamp is not in view). Another
+               // loader can hold the session at that moment (the shell's
+               // first-page fetch on a cold child page, the palette's walk):
+               // "already in flight" then waits for that page and asks again
+               // - a turn must never stay blank, or a back chip never appear,
+               // because its first ask was busy
                const pageIn = (sid: string, toward: string, attempt = 0) => {
                  void props.source.loadOlder?.(sid, toward).catch((e: unknown) => {
                    if (attempt < 100 && /in flight/.test(String((e as Error)?.message ?? e))) setTimeout(() => pageIn(sid, toward, attempt + 1), 100)
                  })
                }
-                const askedOldest = new Set<string>()
-                createEffect(() => {
-                  const child = sessionID()
-                  if (child === props.data.sessionID || askedOldest.has(child) || parentTurn()) return
-                  const unloaded = props.source.unloaded?.(child) ?? []
-                  if (!unloaded.length) return
-                  askedOldest.add(child)
-                  pageIn(child, unloaded[0])
-                })
-              // arriving at the parent page with #<messageID> (the
-              // turn-anchored return) jumps to that turn
-              const hashJump = () => {
-                // a snapshot's compound child-route hash carries the sub
-                // page and a prompt anchor (n<index>:<msgID>); only the
-                // message id is a jump target
-                const raw = location.hash.slice(1).replace(/^n\d+:/, "")
-                // back-to-parent part anchor: the spawning task call's
-                // card (`p:<messageID>:<partID>`)
-                const part = /^p:([^:]+):(.+)$/.exec(raw)
-                if (part) {
-                  jumpToPart(decodeURIComponent(part[1]), decodeURIComponent(part[2]))
-                  return
-                }
-                const id = decodeURIComponent(raw)
-                // a hash may point at any prompt of a burst; the group jumps as one
-                const leader = leaderOf(turnGroups(), id)
-                if (!id || !leader) return
-                // hash navigation is restore navigation (back-to-parent
-                // return, anchor on load) - land instantly, never animate
-                jumpTo(leader.id, true)
-              }
+               const askedOldest = new Set<string>()
+               createEffect(() => {
+                 const child = sessionID()
+                 if (child === props.data.sessionID || askedOldest.has(child) || parentTurn()) return
+                 const unloaded = props.source.unloaded?.(child) ?? []
+                 if (!unloaded.length) return
+                 askedOldest.add(child)
+                 pageIn(child, unloaded[0])
+               })
+               // arriving with #<messageID> (a turn-anchored return, a task
+               // card's link) jumps to that turn. A target whose session index
+               // is not here YET (a child the boot frame's index cap left out)
+               // becomes known with its first page: the jump waits for that
+               // instead of being lost
+               let hashPending: { id: string; edge: "start" | "end" } | undefined
+               const hashJump = () => {
+                 hashPending = undefined
+                 // a snapshot's compound child-route hash carries the sub
+                 // page and a prompt anchor (n<index>:<msgID>); only the
+                 // message id is a jump target
+                 const raw = location.hash.slice(1).replace(/^n\d+:/, "")
+                 if (!raw) return
+                 // back-to-parent part anchor: the spawning task call's
+                 // card (`p:<messageID>:<partID>`)
+                 const part = /^p:([^:]+):(.+)$/.exec(raw)
+                 if (part) {
+                   jumpToPart(decodeURIComponent(part[1]), decodeURIComponent(part[2]))
+                   return
+                 }
+                 const id = decodeURIComponent(raw.split(":")[0])
+                 // `#<prompt>:end` lands on the last response of the
+                 // prompt's turn (the subagent "bottom" setting)
+                 const edge = /:end$/.test(raw) ? "end" : "start"
+                 // only a message id is a turn jump (a `row=` anchor or a
+                 // stray fragment is not)
+                 if (!/^msg[\w-]+$/.test(id)) return
+                 // a hash may point at any prompt of a burst; the group jumps as one
+                 const leader = leaderOf(turnGroups(), id)
+                 if (!leader) {
+                   // unknown to a session index that IS here: a stale link,
+                   // never a late one - drop it rather than retry forever
+                   const list = props.source.index?.(sessionID())
+                   if (list && !list.some((t) => t[0] === id)) return
+                   hashPending = { id, edge }
+                   return
+                 }
+                 // hash navigation is restore navigation (back-to-parent
+                 // return, anchor on load) - land instantly, never animate
+                 jumpTo(leader.id, true, edge)
+               }
               const onHashNav = () => hashJump()
               window.addEventListener("popstate", onHashNav)
               onCleanup(() => window.removeEventListener("popstate", onHashNav))
               queueMicrotask(hashJump)
-               const focusTurn = (i: number) => {
-                 const m = userTurns()[i]
-                 if (!m) return
-                 setActiveMessage(m)
-                 setFocused(true)
-                 // a turn whose body is not loaded pages in; the overlay is
-                 // keyed on the turn, so its rows appear under the reader
-                  if ((props.source.unloaded?.(sessionID()) ?? []).includes(m.id)) pageIn(sessionID(), m.id)
-               }
+              createEffect(
+                on(
+                  () => props.source.index?.(sessionID())?.length,
+                  () => {
+                    if (hashPending) hashJump()
+                  },
+                  { defer: true },
+                ),
+              )
+              const focusTurn = (i: number) => {
+                const m = userTurns()[i]
+                if (!m) return
+                setActiveMessage(m)
+                setFocused(true)
+                // a turn whose body is not loaded pages in; the overlay is
+                // keyed on the turn, so its rows appear under the reader
+                if ((props.source.unloaded?.(sessionID()) ?? []).includes(m.id)) pageIn(sessionID(), m.id)
+              }
               // the active turn's index among the turns, computed ONCE per
               // change: the nav reads it six times per turn row, so an
               // unmemoized findIndex there is quadratic in the turn count
@@ -441,7 +466,7 @@ function SessionView(props: {
               // restarts at 1 on every view switch / auth-gate remount,
               // colliding with nonces the previous mount already consumed
               // (the first nav click after the switch silently did nothing)
-              const [jumpTarget, setJumpTarget] = createSignal<{ id: string; nonce: number; behavior?: ScrollBehavior; force?: boolean }>()
+               const [jumpTarget, setJumpTarget] = createSignal<{ id: string; nonce: number; behavior?: ScrollBehavior; force?: boolean; edge?: "start" | "end"; turn?: string }>()
               // one prompt-nav implementation for classic: always jump the
               // virtualizer - classic has no paged mode,
               // focus mode is the one-turn surface. Tri-state smoothness:
@@ -680,35 +705,44 @@ function SessionView(props: {
               // above still names the disposed one, whose frozen row keys
               // ended the walk after a single page
               const loadHistory = () => (narrow() ? undefined : classicTimeline?.loadAll?.()) ?? props.source.loadAll?.(sessionID()) ?? Promise.resolve()
-               const withHistory = async (run: () => unknown, verb = "copied") => {
-                 try {
-                   await loadHistory()
-                   // the timeline walk pages older history; a seek's gap in
-                   // the middle is the data source's to close
-                   await props.source.loadAll?.(sessionID())
-                 } catch (e) {
-                   // an incomplete history must never copy as if whole
-                   console.warn("[openshare] history could not be loaded fully:", e)
-                   setHistoryNotice(historyFailureNotice(verb))
-                   return
-                 }
-                 run()
-               }
+              const withHistory = async (run: () => unknown, verb = "copied") => {
+                try {
+                  await loadHistory()
+                  // the timeline walk pages older history; a seek's gap in
+                  // the middle is the data source's to close
+                  await props.source.loadAll?.(sessionID())
+                } catch (e) {
+                  // an incomplete history must never copy as if whole
+                  console.warn("[openshare] history could not be loaded fully:", e)
+                  setHistoryNotice(historyFailureNotice(verb))
+                  return
+                }
+                run()
+              }
               // the narrow paged view shows ONE turn: a turn whose body is
               // not loaded must page in, or the page mounts blank
               const narrowTurn = (leader: any) => {
                 if (!leader) return
                 setActiveMessage(leader)
-                  if ((props.source.unloaded?.(sessionID()) ?? []).includes(leader.id)) pageIn(sessionID(), leader.id)
+                if ((props.source.unloaded?.(sessionID()) ?? []).includes(leader.id)) pageIn(sessionID(), leader.id)
               }
-              const jumpTo = (id: string, instant = false) => {
+              // The "bottom" landing target: the last assistant message of the
+              // prompt's turn, read from the index (see turnEndMessageID)
+              const turnEndOf = (promptID: string) => turnEndMessageID(props.source.index?.(sessionID()) ?? [], promptID)
+              const jumpTo = (id: string, instant = false, edge: "start" | "end" = "start") => {
                 if (!id) return
                 if (narrow()) {
                   narrowTurn(leaderOf(turnGroups(), id))
                   return
                 }
                 setJumpTarget({
-                  id,
+                  // the bottom edge lands on the turn's last message; the
+                  // prompt rides along for a last message that owns no row
+                  // (grouped under an earlier one) - the timeline finds the
+                  // turn by it then
+                  id: edge === "end" ? (turnEndOf(id) ?? id) : id,
+                  turn: id,
+                  edge,
                   nonce: jumpNonce++,
                   behavior: instant ? "auto" : jumpBehavior(),
                   force: instant ? false : jumpForce(),
@@ -964,12 +998,13 @@ function SessionView(props: {
                                   followLive={props.settings.followLive && !focused()}
                                   unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
                                   loadOlder={(toward, bulk) => props.source.loadOlder?.(sessionID(), toward, bulk) ?? Promise.resolve(false)}
-                                  // subagent pages start at the TOP: the
-                                  // default end-anchor pins a fresh (no
-                                  // snapshot) mount to the bottom as rows
-                                  // arrive; revisits restore their saved
-                                  // position regardless of anchor
-                                  anchor={isSub() ? "start" : undefined}
+                                  // subagent pages open per the "subagent opens
+                                  // at" setting: top pins a fresh mount to the
+                                  // first row, bottom (the default end-anchor)
+                                  // to the last as rows arrive; a link that
+                                  // names a prompt lands on that turn instead,
+                                  // and a revisit restores its saved position
+                                  anchor={isSub() ? (props.settings.subagentOpen === "top" ? "start" : "end") : undefined}
                                  onActiveMessageChange={focused() ? undefined : (id) => { const leader = leaderOf(turnGroups(), id); if (leader) setActiveMessage(leader) }}
                                 reasoningMode={reasoningMode() as any}
                                 shellToolDefaultOpen={false}
@@ -1125,9 +1160,9 @@ function SessionView(props: {
             }}
             directory={info().directory}
             sessionID={sessionID()}
-            onSessionHref={(id, anchor) => subHref(props.source, id, anchor)}
+            onSessionHref={(id, anchor) => subHref(props.source, id, anchor, subagentEdge(props.settings))}
             onNavigateToSession={(id, anchor) => {
-              const href = subHref(props.source, id, anchor)
+              const href = subHref(props.source, id, anchor, subagentEdge(props.settings))
               if (!href) return
               scrollMemory.set(location.pathname, window.scrollY)
               window.history.pushState({}, "", href)
@@ -1148,7 +1183,12 @@ function SessionView(props: {
   )
 }
 
-function subHref(source: ReturnType<typeof useShareSource>, childSessionID: string, anchor?: string): string | undefined {
+/** The edge of a targeted prompt's turn a subagent link lands on, from the
+ * "subagent opens at" setting (bottom = the last response before the next
+ * prompt, top = the prompt itself). */
+const subagentEdge = (settings: OshSettings): "start" | "end" => (settings.subagentOpen === "top" ? "start" : "end")
+
+function subHref(source: ReturnType<typeof useShareSource>, childSessionID: string, anchor?: string, edge: "start" | "end" = "start"): string | undefined {
   const d = source.data()
   if (!d) return undefined
   // no link until the child's session item exists: the route resolves an
@@ -1163,9 +1203,9 @@ function subHref(source: ReturnType<typeof useShareSource>, childSessionID: stri
     const hit = children(d).find((s) => s.sessionID === childSessionID)
     // the embedded form is positional and children() lists the root's
     // own subagents only: a nested one has no number to address it by
-    return hit ? `#n${hit.index}${anchor ? `:${anchor}` : ""}` : undefined
+    return hit ? `#n${hit.index}${anchor ? `:${anchor}${edge === "end" ? ":end" : ""}` : ""}` : undefined
   }
-  return `/s/${source.shareID}/${childSessionID}${anchor ? `#${anchor}` : ""}`
+  return `/s/${source.shareID}/${childSessionID}${anchor ? `#${anchor}${edge === "end" ? ":end" : ""}` : ""}`
 }
 
 // serialize the visible session to markdown (clipboard)
@@ -1244,7 +1284,10 @@ export function App() {
     const sid = resolveSessionID(data, sub())
     if (askedFirst.has(sid) || !source.neverFetched?.(sid)) return
     askedFirst.add(sid)
-    source.loadOlder?.(sid).catch(() => {
+    // a subagent's first page is its WHOLE session when that fits one bulk
+    // page (they are short next to the root): opening at its top or bottom,
+    // or on the prompt a task card names, then needs no second request
+    source.loadOlder?.(sid, undefined, sid !== data.sessionID).catch(() => {
       askedFirst.delete(sid)
       // a failed first page changes no data, so nothing re-runs this on a
       // quiet share: ask again a few times, then leave it to the next frame
@@ -1423,9 +1466,9 @@ export function App() {
                   }}
                   sessionID={source.data()?.sessionID ?? ""}
                   directory={source.data()?.session?.find((s: any) => s.id === source.data()?.sessionID)?.directory ?? ""}
-                  onSessionHref={(id, anchor) => subHref(source, id, anchor)}
+                  onSessionHref={(id, anchor) => subHref(source, id, anchor, subagentEdge(settings()))}
                   onNavigateToSession={(id, anchor) => {
-                    const href = subHref(source, id, anchor)
+                    const href = subHref(source, id, anchor, subagentEdge(settings()))
                     if (!href) return
                     scrollMemory.set(location.pathname, window.scrollY)
                     window.history.pushState({}, "", href)

@@ -64,3 +64,22 @@ export function turnLabel(msg: any): string | undefined {
   const t = typeof msg.text === "string" && msg.text.trim() ? msg.text : typeof msg._oshPreview === "string" ? msg._oshPreview : ""
   return t.trim().split("\n")[0] || undefined
 }
+
+/** The last ASSISTANT message of a prompt's turn, read from a session's
+ * index tuples (`[id, created, bytes, role, ...]`): the "bottom" landing
+ * target. Only an assistant message is guaranteed to own rows of its own (a
+ * system or compaction tuple at a turn's end is skipped); a turn with no
+ * assistant reply has no end but its prompt: undefined. */
+export function turnEndMessageID(index: ReadonlyArray<ReadonlyArray<unknown>>, promptID: string): string | undefined {
+  const p = index.findIndex((t) => t[0] === promptID)
+  if (p < 0) return undefined
+  let end = index.length - 1
+  for (let q = p + 1; q < index.length; q++) {
+    if (index[q][3] === "user") {
+      end = q - 1
+      break
+    }
+  }
+  for (let q = end; q > p; q--) if (index[q][3] === "assistant") return String(index[q][0])
+  return undefined
+}
