@@ -301,6 +301,11 @@ function liveSource(ctx: any): Source {
   // deltas merge (the merge path deletes on tombstones). A PAGED first
   // frame replaces the skeleton and merges its one page of bodies.
   let firstFrame = true
+  // true until the boot poll's first page landed: the session id is not
+  // known before it (no items yet), so the per-session loading slot
+  // cannot stand in for it, and the shell's first-page effect runs the
+  // moment the index signal is written
+  let booting = true
 
   /** A paged envelope (first frame or first poll): adopt the index, the
    * skeleton, and the page of bodies; record where older pages start. */
@@ -317,9 +322,14 @@ function liveSource(ctx: any): Source {
       })
       replaceSkeleton(body.index.skeleton ?? [])
     }
-    merge(body.data ?? [])
+    // the cursor is recorded BEFORE the bodies merge: effects flush
+    // synchronously on a signal write, and one that ran in between saw
+    // "indexed, never fetched" and fetched the same first page again
     const sid = ctx.sessionID()
     if (body.cursor !== undefined) setCursors((prev) => ({ ...prev, [sid]: body.cursor ?? null }))
+    // a paged envelope names its bodies `data`; the WebSocket first frame
+    // spells it `items`
+    merge(body.data ?? body.items ?? [])
   }
 
   /** Keep the index in step with live deltas: a new message appends to
@@ -380,7 +390,7 @@ function liveSource(ctx: any): Source {
     // BUSY is not "no more history": returning false here read as an
     // empty page and exhausted the session's history machine for good.
     // Throw instead - the caller's cooldown path retries
-    if (loading()[sid]) throw new Error("history load already in flight")
+    if (loading()[sid] || (booting && sid === ctx.sessionID())) throw new Error("history load already in flight")
     setLoading((prev: Record<string, boolean>) => ({ ...prev, [sid]: true }))
     const isRoot = sid === ctx.sessionID()
     const sessionParam = isRoot ? "" : `&session=${encodeURIComponent(sid)}`
@@ -580,7 +590,7 @@ function liveSource(ctx: any): Source {
       // a first load asks for the paged envelope; a reload at a rev keeps
       // the since handshake (older servers ignore `paged`)
       const since = Number.isFinite(r) && r > 0 ? `?since=${r}` : "?paged=1&budget=first"
-      const res = await fetch(`/api/share/${shareID}/data${since}`, { cache: "no-store" })
+      const res = await fetch(`/api/share/${shareID}/data${since}`, { cache: "no-store", signal: AbortSignal.timeout(30_000) })
       if (res.status === 401) {
         const body = await res.json().catch(() => ({}))
         if (body.authRequired) {
@@ -747,7 +757,9 @@ function liveSource(ctx: any): Source {
   }
 
   let lastFrameAt = 0
-  tick().then(wire)
+  tick()
+    .finally(() => (booting = false))
+    .then(wire)
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || stopped || needsAuth()) return
     // heal on user intent: a socket that is OPEN but silently dead (no
@@ -809,6 +821,9 @@ function liveSource(ctx: any): Source {
     // session has no entry to be "unloaded" through - its first page
     // brings its own index
     neverFetched: (sid: string) => {
+      // the boot poll is fetching the shown (root) session's first page;
+      // a subagent page entered cold is nobody's first page but its own
+      if (booting && sid === ctx.sessionID()) return false
       if (cursors()[sid] !== undefined) return false
       const idx = index()
       if (!idx) return false
