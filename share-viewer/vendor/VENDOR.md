@@ -142,7 +142,11 @@ idempotently or throws "upstream drifted". Files are under
   collapse animation can run. Content unmounts ~420ms after closing (an
   `on(open)` effect with defer:false also releases panels that load
   closed and follows programmatic opens) — measured 362 DOM nodes per
-  resting closed panel otherwise, 74% of page DOM. The animated height
+  resting closed panel otherwise, 74% of page DOM. A panel that LOADS
+  closed starts unmounted (`createSignal(props.open ?? props.defaultOpen
+  ?? false)`): with `true` there, every closed panel parsed its whole
+  markdown on row mount and dropped it 420ms later, so a 100 KB+ thought
+  stalled the scroll that brought it into view. The animated height
   target is cached as `--osh-anim-h` on the reasoning PART element
   (survives the content unmount; a var on the content element dies with
   every remount), measured while the body is live; a freshly remounted

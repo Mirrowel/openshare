@@ -1990,6 +1990,11 @@ $2`,
          "    }", "  }, { defer: false }))"].join(nl),
         )
         must(s.includes("createEffect(on(open"), "keepAlive effect")
+        s = s.replace(
+          ["  const [keepAlive, setKeepAlive] = createSignal(true)"].join(nl),
+          ["  // openshare fork: a panel that LOADS closed starts with its body", "  // unmounted. With `true` here every closed panel mounted its whole", "  // markdown on row mount and dropped it 420ms later - a long thought", "  // (100 KB+) cost a full parse and DOM build for content nobody saw,", "  // which is the stall seen around big reasoning rows while scrolling", "  const [keepAlive, setKeepAlive] = createSignal(props.open ?? props.defaultOpen ?? false)"].join(nl),
+        )
+        must(s.includes("createSignal(props.open ?? props.defaultOpen ?? false)"), "born-closed reasoning starts unmounted")
         writeFileSync(p, s)
       }
     }

@@ -1340,7 +1340,12 @@ export function AssistantReasoningContent(props: {
     }
     requestAnimationFrame(tick)
   }
-  const [keepAlive, setKeepAlive] = createSignal(true)
+  // openshare fork: a panel that LOADS closed starts with its body
+  // unmounted. With `true` here every closed panel mounted its whole
+  // markdown on row mount and dropped it 420ms later - a long thought
+  // (100 KB+) cost a full parse and DOM build for content nobody saw,
+  // which is the stall seen around big reasoning rows while scrolling
+  const [keepAlive, setKeepAlive] = createSignal(props.open ?? props.defaultOpen ?? false)
   // true only across an OPEN->CLOSED transition: the keepAlive effect runs
   // at mount for every born-closed panel, and those must not mark
   // themselves as closing (no wipe ever ran)
