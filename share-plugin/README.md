@@ -148,7 +148,7 @@ queue, spool or wire:
   copy links (per server, or all), **per-share settings** — read auth,
   lifetime (TTL), custom title (sticky: a set title survives session
   renames; empty follows them), paused (freeze-parity: syncing stops, the
-  page keeps its last state, unpause backfills) —, share to another
+  page shows `paused` with its content frozen, unpause backfills) —, share to another
   server, per-server stop (delete or leave a snapshot) on multi-server
   shares, stop sharing everywhere. Per-share rows show the EFFECTIVE
   value and its tier (general < server default < this share); inherited

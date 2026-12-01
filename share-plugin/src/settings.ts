@@ -1357,10 +1357,10 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
     rows.push({
       title: "Paused",
       value: "session:paused",
-      description: res.paused?.value ? "paused — syncing stopped, page keeps its last state" : "syncing normally",
+      description: res.paused?.value ? "paused — syncing stopped, the page shows paused with its content frozen" : "syncing normally",
       dim: !res.paused?.value,
       edited: !!res.paused?.value,
-      help: `Freeze-parity, self-served: while paused NOTHING syncs — the page keeps its last status and content, exactly as a viewer last saw it. Everything keeps queueing locally, and unpausing backfills the gap (same machinery as a long reconnect). Data writes to the page are refused while paused.`,
+      help: `Freeze-parity, self-served: while paused nothing is sent — the page shows a paused status with its content frozen, exactly as a viewer last saw it. Everything keeps queueing locally, and unpausing backfills the gap (same machinery as a long reconnect). Data writes to the page are refused while paused.`,
     })
 
     if (live.length) {
@@ -1715,7 +1715,7 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
         if (next) {
           const sure = await showConfirm(host.ui, {
             title: "Pause syncing",
-            message: "Stop syncing every page of this session?\nThe page keeps its last status and content — viewers see nothing change. Everything queues locally; unpausing backfills the gap.",
+            message: "Stop syncing every page of this session?\nThe page shows paused with its content frozen — viewers see nothing change. Everything queues locally; unpausing backfills the gap.",
             confirmLabel: "Pause",
           })
           if (!sure) return
@@ -1734,7 +1734,7 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
         if (next) {
           await Promise.all(live.map((b) => (b.id && b.secret ? patchShareOpts(b.server, b.id, { paused: true }, b.secret) : Promise.resolve({ ok: false }))))
         }
-        host.ui.toast({ variant: "success", title: "OpenShare", message: next ? "Paused — pages keep their last state; unpausing backfills everything." : "Unpaused — backfilling now." })
+        host.ui.toast({ variant: "success", title: "OpenShare", message: next ? "Paused — pages show paused with their content frozen; unpausing backfills everything." : "Unpaused — backfilling now." })
         return
       }
     }

@@ -26,7 +26,7 @@ const relFuture = (ms?: number): string => {
 }
 function StatusText(props: { status?: string | null; frozen?: boolean; children?: React.ReactNode }) {
   const s = props.status ?? "?"
-  const color = props.frozen ? "red" : s === "live" ? "green" : s === "completed" ? "cyan" : s === "error" ? "red" : s === "interrupted" ? "yellow" : "gray"
+  const color = props.frozen ? "red" : s === "live" ? "green" : s === "completed" ? "cyan" : s === "error" ? "red" : s === "interrupted" ? "yellow" : s === "paused" ? "magenta" : "gray"
   return <Text color={color} bold>{s}{props.frozen ? "/FROZEN" : ""}</Text>
 }
 
