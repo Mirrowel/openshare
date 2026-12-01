@@ -94,6 +94,10 @@ git config user.email kit-notes@example.invalid
 git config user.name kit-notes-test
 git config core.autocrlf false
 rm -rf .github; cp -r "$repo/.github" .github
+# the scratch repo inherits THIS repository's kit configuration: whether it
+# is a single-part repository (KIT_DEFAULT_PART in the conf) decides what
+# the notes must show
+single_part="$( . ./.github/scripts/release-kit.conf >/dev/null 2>&1; echo "${KIT_DEFAULT_PART:-}" )"
 mkdir -p "$data/pulls" "$data/issues"; : > "$data/prmap"; : > "$data/logins"; : > "$data/nologin"; : > "$root/entries"
 printf '{"name":"@kit-notes/never-published","version":"1.0.0"}\n' > package.json
 echo "{}" > package-lock.json
@@ -178,7 +182,13 @@ check 'commit entry gains its pull request link when the subject has none' '1' "
 check 'commit entry whose subject already names the PR gets no second link' '1' "$(grep -c 'Merge pull request #14 from owner/feature .* by \[@erin\](https://github.com/erin)$' release-notes.md)"
 check 'the trigger is kept as an invisible comment' '1' "$(grep -c '^<!-- release-kit: trigger=workflow_dispatch -->$' release-notes.md)"
 check 'no trigger row in the table' '0' "$(grep -c 'Trigger' release-notes.md)"
-check 'no parts row in a single-part repo' '0' "$(grep -c 'Parts changed' release-notes.md)"
+# "Parts changed" names the parts of a multi-part repository that moved; a
+# single-part repository has one answer and shows no row
+if [ -n "$single_part" ]; then
+  check 'no parts row in a single-part repo' '0' "$(grep -c 'Parts changed' release-notes.md)"
+else
+  check 'parts row in a multi-part repo' '1' "$(grep -c 'Parts changed' release-notes.md)"
+fi
 check 'authors resolved to links' '0' "$(grep -c '\[\[[0-9a-f]' release-notes.md)"
 check 'author without a GitHub account falls back to the plain name' '1' "$(grep -c 'fix: third, resolves #59 and Closes: #60 .* by Dave$' release-notes.md)"
 check 'no scratch files left' '' "$(ls pr-map.tmp pr-detail.tmp community-prs.tmp coauthors.tmp reported.tmp 2>/dev/null | tr '\n' ' ')"
