@@ -18,18 +18,68 @@ type Envelope = {
 import type { Branding } from "./data-source"
 
 async function fetchEnvelope(shareID: string): Promise<Envelope> {
-  const r = await fetch(`/api/share/${shareID}/data`, { cache: "no-store", credentials: "same-origin" })
-  if (!r.ok) throw new Error(`share data unavailable (${r.status})`)
-  const body = (await r.json()) as { v?: number; data?: unknown[]; status?: string; rev?: number; private?: Envelope["private"] }
-  const items = (body.data ?? []) as Array<{ type?: string; data?: { id?: string; parentID?: string } }>
-  const root = items.find((i) => i.type === "session" && i.data && !i.data.parentID)
-  return {
-    items,
-    status: body.status ?? "completed",
-    rev: body.rev ?? 0,
-    sessionID: root?.data?.id ?? "",
-    private: body.private,
+  const getJson = async (query: string) => {
+    const r = await fetch(`/api/share/${shareID}/data?${query}`, { cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(60_000) })
+    if (!r.ok) throw new Error(`share data unavailable (${r.status})`)
+    return r.json() as Promise<any>
   }
+  const items: unknown[] = []
+  const seen = new Set<string>()
+  const add = (list: unknown[] | undefined) => {
+    for (const it of list ?? []) {
+      const d = (it as any)?.data
+      const key = `${(it as any)?.type ?? ""}/${(it as any)?.sessionID ?? d?.sessionID ?? ""}/${d?.id ?? ""}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      items.push(it)
+    }
+  }
+  const first = await getJson("paged=1")
+  if (!first.index) {
+    // an unpaged server (or a small share on an old one): one body is the
+    // whole share
+    const all = (first.data ?? first.items ?? []) as Envelope["items"]
+    const root = (all as Array<{ type?: string; data?: { id?: string; parentID?: string } }>).find((i) => i.type === "session" && i.data && !i.data.parentID)
+    return { items: all, status: first.status ?? "completed", rev: first.rev ?? 0, sessionID: root?.data?.id ?? "", private: first.private }
+  }
+  add(first.index.skeleton)
+  add(first.data)
+  // every session that has messages: the root's own pages first, then each
+  // subagent's. The share is assembled here, in the browser, because the
+  // server-built whole share is capped by the worker's memory ceiling -
+  // this walk has no such cap. Sessions come from the SKELETON (every
+  // `session` item, complete): the first page's index stops at a tuple
+  // cap, so an index-only list would silently drop every subagent behind it
+  const sessions: string[] = []
+  const skeleton = (first.index.skeleton ?? []) as Array<{ type?: string; data?: { id?: string; parentID?: string } }>
+  const root = skeleton.find((i) => i.type === "session" && i.data && !i.data.parentID)?.data.id ?? ""
+  const known = new Set<string>([root])
+  for (const it of skeleton) {
+    const id = it.type === "session" ? it.data?.id : undefined
+    if (id && !known.has(id)) {
+      known.add(id)
+      sessions.push(id)
+    }
+  }
+  const walk = async (sid: string) => {
+    const isRoot = sid === root
+    let cursor: number | null | undefined = isRoot ? first.cursor : undefined
+    for (let i = 0; i < 2000; i++) {
+      const body = await getJson(`paged=1${isRoot ? "" : `&session=${encodeURIComponent(sid)}`}${cursor == null ? "" : `&cursor=${cursor}`}`)
+      add(body.data)
+      if (body.cursor == null) return
+      // a page that does not move the cursor would spin the loop: that is
+      // a failed walk, and the caller must hear it (a snapshot missing
+      // pages is worse than an error)
+      if (body.cursor === cursor) throw new Error("snapshot walk stalled")
+      cursor = body.cursor
+    }
+    throw new Error("snapshot walk exceeded its page bound")
+  }
+  // the first read already IS the root's whole body when its cursor is spent
+  if (root && first.cursor != null) await walk(root)
+  for (const sid of sessions) await walk(sid)
+  return { items, status: first.status ?? "completed", rev: first.rev ?? 0, sessionID: root, private: first.private }
 }
 
 /**
