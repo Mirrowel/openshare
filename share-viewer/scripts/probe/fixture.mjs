@@ -128,18 +128,18 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
     items.push({ type: "message", sessionID: child, data: { id: `msg_c${t}_user`, type: "user", time: { created: t * 1000 + 4 }, text: prompt, metadata: userMeta } })
     const replies = big ? 10 : 3
 
-    // one child carries a SECOND turn (a subagent can be prompted again)
-    // behind a long FIRST turn (the call's turn, taller than the view):
-    // its first turn's end is then neither the session's end nor on
-    // screen at the top, so a landing on the call's prompt is
-    // distinguishable from "open at the bottom" and from "open at the top"
+    // two children carry a turn long enough that ESTIMATED row heights
+    // cannot land a jump on it: child 18 has one 40-reply turn (a deep
+    // landing far from anything ever measured), child 32 a long first turn
+    // behind a second one (the call's turn is then neither the session's
+    // end nor on screen at the top)
     const turns = t === 32 ? 2 : 1
     let n = 0
     for (let k = 0; k < turns; k++) {
       // the follow-up prompt sits in time between the previous turn's
       // last reply and its own first reply (the index orders by creation)
       if (k > 0) items.push({ type: "message", sessionID: child, data: { id: `msg_c${t}_user${k}`, type: "user", time: { created: t * 1000 + 10 + n * 2 - 1 }, text: `Subagent job ${t + 1}, follow-up ${k}: re-check every finding in detail and report again` } })
-      const nReplies = k === 0 ? (turns === 2 ? 8 : replies) : 3
+      const nReplies = k === 0 ? (t === 32 ? 8 : t === 18 ? 40 : replies) : 3
       for (let r = 0; r < nReplies; r++, n++) {
         const parts = [{ type: "reasoning", text: filler(rand, 300 + Math.floor(rand() * 300)), time: { start: 0, end: 800 } }]
         for (let c = 0; c < (big ? 2 : 1); c++) parts.push(tool(`prt_c${t}_${n}_read${c}`, "read", { path: `src/part${n}${c}.ts`, offset: 0, limit: 900 }, { content: filler(rand, big ? 105_000 : 9_000 + Math.floor(rand() * 9_000), "  "), metadata: { language: "typescript", lineStart: 1 } }))

@@ -824,9 +824,11 @@ export function VirtualTimeline(props: {
     // turns during an instant jump)
     const target = rows[idx] as any
     if (target?._tag === "UserMessage" && props.onActiveMessageChange) props.onActiveMessageChange(target.userMessageID)
-    // tanstack's own offset math (estimate-based; the measurement pass
-    // corrects around the jump)
-    virtualizer.scrollToIndex(edge === "end" ? turnEndIndex(rows, idx) : idx, { align: edge === "end" ? "end" : "start", behavior: how })
+    // tanstack's own offset math (estimate-based); an instant landing is
+    // then corrected to the row's real position (see convergeOnRow)
+    const landIdx = edge === "end" ? turnEndIndex(rows, idx) : idx
+    virtualizer.scrollToIndex(landIdx, { align: edge === "end" ? "end" : "start", behavior: how })
+    if (how !== "smooth") convergeOnRow(String(TimelineRow.key(rows[landIdx] as any)), edge === "end" ? "end" : "start")
   }
 
   // which turn (0-based user-message rank) a row index belongs to
@@ -1562,7 +1564,9 @@ export function VirtualTimeline(props: {
         if (++tries < 120) requestAnimationFrame(attempt)
         return
       }
-      virtualizer.scrollToIndex(edge === "end" ? turnEndIndex(rows, idx) : idx, { align: edge === "end" ? "end" : "start", behavior: "auto" })
+      const landIdx = edge === "end" ? turnEndIndex(rows, idx) : idx
+      virtualizer.scrollToIndex(landIdx, { align: edge === "end" ? "end" : "start", behavior: "auto" })
+      convergeOnRow(String(TimelineRow.key(rows[landIdx] as any)), edge === "end" ? "end" : "start", token)
     }
     requestAnimationFrame(attempt)
   }
@@ -1654,6 +1658,56 @@ export function VirtualTimeline(props: {
     }
     requestAnimationFrame(assertRow)
     restoreCleanups.push(detach)
+  }
+  /** Land a jump on its row exactly. `scrollToIndex` works from ESTIMATES
+   * for rows that were never mounted; on a long session that lands far
+   * from the target (a 56-message subagent: 4,462px past its content, in
+   * blank space). Once the target is mounted its real position is the
+   * truth: correct the scroll by it and hold the row through the cascade.
+   * Until then, the mounted row nearest the target carries the estimates'
+   * error where it sits: step by that and look again. Bounded; direct input
+   * (the token) ends it. */
+  const convergeOnRow = (key: string, align: "start" | "end", armed = seekToken) => {
+    const el = scrollElement
+    if (!el) return
+    let tries = 0
+    const step = () => {
+      if (armed !== seekToken || !el.isConnected) return
+      const target = rowEls.get(key)
+      if (target?.el?.isConnected) {
+        const r = target.el.getBoundingClientRect()
+        const want = align === "end" ? el.clientHeight - r.height : 0
+        const d = r.top - el.getBoundingClientRect().top - want
+        // the core's own post-jump reconcile re-targets the ESTIMATED
+        // offset every frame; it would pull the view back into the blank
+        const core = virtualizer as any
+        if (Math.abs(d) > 1) {
+          core.scrollState = null
+          el.scrollTop += d
+          core.scrollOffset = el.scrollTop
+          core.maybeNotify?.()
+        }
+        holdRow(key, want, 2600)
+        return
+      }
+      if (++tries > 40) return
+      let best: { err: number; dist: number } | undefined
+      const targetIdx = rowKeys().indexOf(key)
+      const hostTop = host?.getBoundingClientRect().top ?? 0
+      for (const [k, entry] of rowEls) {
+        if (!entry.el.isConnected) continue
+        const idx = Number(entry.el.dataset.index)
+        const dist = Math.abs(idx - targetIdx)
+        if (best && dist >= best.dist) continue
+        const err = entry.el.getBoundingClientRect().top - hostTop - (parseFloat(entry.el.style.top) || 0)
+        best = { err, dist }
+      }
+      // the nearest mounted row sits on the window's edge toward the
+      // target; its error moves the window that much closer
+      if (best && Math.abs(best.err) > 2) el.scrollTop += best.err
+      requestAnimationFrame(step)
+    }
+    requestAnimationFrame(step)
   }
   // RESIZE ANCHOR: a viewport re-wrap re-measures only the mounted rows
   // above the fold, and the core's size-change rule declines the

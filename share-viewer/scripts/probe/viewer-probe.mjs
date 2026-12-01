@@ -90,7 +90,7 @@ const GEOM = `(() => {
     ov = Math.max(ov, a.top + a.h - b.top)
   }
   const vis = rows.filter((r) => r.top + r.h > 0 && r.top < ch)
-  return { st: Math.round(sc.scrollTop), sh: sc.scrollHeight, ch, n: rows.length, ov, top: vis[0] ?? null, last: rows[rows.length - 1] ?? null }
+  return { st: Math.round(sc.scrollTop), sh: sc.scrollHeight, ch, n: rows.length, ov, vis: vis.length, top: vis[0] ?? null, last: rows[rows.length - 1] ?? null }
 })()`
 /** Geometry; the page can answer a moment before the scroller exists. */
 const geom = async () => {
@@ -715,8 +715,27 @@ check("snapshot", async () => {
   }
 })
 
+// A deep landing on a long child: rows never mounted sit at ESTIMATED
+// heights, so an estimate-based scroll lands in blank space (seen on
+// production: 4,462px past the content). The landing corrects to the
+// target's real position and the view shows content, not blank space.
+check("deepland", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "/ses_probe_child_18#msg_c18_user:end", 4500)
+  const g = await geom()
+  const end = await waitFor(async () => { const v = await js(BOTTOM("msg_c18_as39")); return v && typeof v === "object" && v.key && v.key.endsWith("text:0") ? v : null }, 10_000, 150)
+  ok("deepland", !!g && g.vis > 3, "the view shows rows, not blank space", `mounted=${g?.n} visible=${g?.vis}`)
+  ok("deepland", !!g && !!end && Math.abs(end.bottom - g.ch) <= 12 && end.top > 0, "the turn's last row sits at the viewport bottom", `turn end=${JSON.stringify(end)} ch=${g?.ch}`)
+  ok("deepland", !!g && g.ov === 0, "no overlapping rows", `ov=${g?.ov}`)
+  await open(base(LIVE), "/ses_probe_child_18#msg_c18_user", 4500)
+  const g2 = await geom()
+  const prompt = await rowAt("msg_c18_user")
+  ok("deepland", !!g2 && g2.vis > 3 && !!prompt && Math.abs(prompt.top) <= 6, "the top edge lands on the prompt with content below it", `prompt=${JSON.stringify(prompt)} visible=${g2?.vis}`)
+})
+
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "ws-live", "poll-live", "paused", "conversation", "narrow", "snapshot"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "poll-live", "paused", "conversation", "narrow", "snapshot"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {
