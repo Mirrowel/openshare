@@ -1,0 +1,759 @@
+// Viewer probe battery: drives the REAL built viewer (share-viewer/dist) in
+// headless Chrome against a local rig that speaks the production paged
+// protocol (rig.mjs + fixture.mjs). Opt-in: needs the agent-browser CLI
+// (npm i -g agent-browser; `agent-browser install`).
+//
+//   npm run build && npm run test:viewer              # every check
+//   npm run test:viewer -- seek reload child          # named checks only
+//   npm run test:viewer -- --keep                    # leave rigs + browser up
+//
+// Every check starts from a fresh page and a reset rig, asserts on what the
+// page SHOWS (rows, scroll position, nav text, status), and fails on any
+// uncaught page error. Checks that reproduce a reported bug name it.
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const dist = path.resolve(here, "../../dist")
+const SHARE = "aaaaaaaabbbbbbbbccccccccdddddddd"
+// the browser CLI: an explicit path, the global npm install, else whatever
+// `agent-browser` resolves to on PATH
+const CLI_ON_PATH = "agent-browser"
+const npmCli = process.env.APPDATA ? path.join(process.env.APPDATA, "npm/node_modules/agent-browser/bin/agent-browser.js") : undefined
+const AB = process.env.AGENT_BROWSER ?? (npmCli && existsSync(npmCli) ? npmCli : CLI_ON_PATH)
+const SESSION = "viewer-probe"
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const args = process.argv.slice(2)
+const keep = args.includes("--keep")
+// fail fast on the two things every check needs: a built viewer and the
+// browser CLI (a missing one would otherwise read as a page that never
+// renders, thirty seconds per check)
+if (!existsSync(path.join(dist, "index.html"))) {
+  console.error(`no built viewer at ${dist}: run "npm run build" in share-viewer first`)
+  process.exit(2)
+}
+if (AB !== CLI_ON_PATH && !existsSync(AB)) {
+  console.error(`agent-browser CLI not found at ${AB}: npm i -g agent-browser && agent-browser install (or set AGENT_BROWSER)`)
+  process.exit(2)
+}
+const wanted = args.filter((a) => !a.startsWith("--"))
+
+// ---------------------------------------------------------------- browser
+const cmdLog = []
+const ab = (args) => {
+  const r = spawnSync(process.execPath, [AB, "--session", SESSION, ...args], { encoding: "utf8", timeout: 90_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
+  const out = { out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim(), status: r.status }
+  cmdLog.push(`${new Date().toISOString().slice(11, 23)} ${args.slice(0, 2).join(" ").slice(0, 40)}${args[0] === "eval" ? "" : " " + args.slice(2).join(" ").slice(0, 50)} -> ${out.status}${out.err ? " " + out.err.replace(/\s+/g, " ").slice(0, 80) : ""}`)
+  if (cmdLog.length > 400) cmdLog.shift()
+  return out
+}
+/** Evaluate a script in the page; a JSON answer comes back parsed. (The
+ * CLI's eval rejects an expression that ENDS in `??` or `||` with a syntax
+ * error that reads as "nothing there"; mid-expression ones are fine.) */
+const js = (code) => {
+  const r = ab(["eval", "-b", Buffer.from(code).toString("base64")])
+  try { return JSON.parse(r.out) } catch { return r.out }
+}
+async function waitFor(fn, ms = 15_000, step = 150) {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    try {
+      // await: an async probe returns a promise, which is truthy on its own
+      const v = await fn()
+      if (v) return v
+    } catch {}
+    await sleep(step)
+  }
+  return null
+}
+const rowsNow = () => (js("document.querySelectorAll('[data-row-key]').length") ?? 0)
+const pageErrors = () => ab(["errors"]).out
+
+/** Page geometry as the reader sees it: mounted rows by visual order. */
+const GEOM = `(() => {
+  const sc = document.querySelector('[data-transcript-scroll]')
+  if (!sc) return null
+  const top = sc.getBoundingClientRect().top
+  const ch = sc.clientHeight
+  const rows = [...document.querySelectorAll('[data-row-key]')].map((el) => {
+    const r = el.getBoundingClientRect()
+    const inner = el.querySelector('[data-message-id]')
+    return { key: el.dataset.rowKey, id: inner ? inner.dataset.messageId : '', top: Math.round(r.top - top), h: Math.round(r.height) }
+  }).filter((r) => r.h > 0).sort((a, b) => a.top - b.top)
+  let ov = 0
+  for (let i = 1; i < rows.length; i++) {
+    const a = rows[i - 1], b = rows[i]
+    if (a.top + a.h <= 0 || b.top >= ch) continue
+    ov = Math.max(ov, a.top + a.h - b.top)
+  }
+  const vis = rows.filter((r) => r.top + r.h > 0 && r.top < ch)
+  return { st: Math.round(sc.scrollTop), sh: sc.scrollHeight, ch, n: rows.length, ov, top: vis[0] ?? null, last: rows[rows.length - 1] ?? null }
+})()`
+/** Geometry; the page can answer a moment before the scroller exists. */
+const geom = async () => {
+  for (let i = 0; i < 4; i++) {
+    const v = js(GEOM)
+    if (v && typeof v === "object") return v
+    await sleep(300)
+  }
+  console.log(`    (geometry unavailable: rows=${rowsNow()} status=${status()} url=${js("location.href")} errors=${pageErrors().slice(0, 200)} viewport=${js("window.innerWidth")}`)
+  console.log("    recent browser commands:\n      " + cmdLog.filter((l) => !/\beval /.test(l)).slice(-14).join("\n      "))
+  return null
+}
+// the turn nav: the classic sidebar rows, or the conversation view's list
+const NAV_SEL = ".osh-pnav-row, nav[aria-label='Conversation turns'] button[title^='Prompt']"
+const navCount = () => js(`document.querySelectorAll(${JSON.stringify(NAV_SEL)}).length`)
+const navTexts = () => js(`[...document.querySelectorAll(${JSON.stringify(NAV_SEL)})].map((b) => (b.textContent || '').replace(/\\s+/g, ' ').trim())`)
+const banner = () => js(`(() => { const b = document.querySelector('.osh-older'); return b ? (b.textContent || '').replace(/\\s+/g, ' ').trim() : '' })()`)
+const status = () => js(`(() => { const h = document.querySelector('header'); return h ? (h.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60) : '' })()`)
+/** Is a message row visible (its box intersects the viewport)? */
+/** A message's row once it is mounted: the prompt's own row, or the first
+ * row of an assistant message's parts. (A row's `data-message-id` names
+ * the TURN's prompt for every row of the turn, so the row key is the
+ * identity here.) */
+const visibleRow = (id) => js(`(() => {
+  const rows = [...document.querySelectorAll('[data-row-key]')]
+  const el = rows.find((e) => e.dataset.rowKey === ${JSON.stringify("user-message:" + id)}) ?? rows.find((e) => !e.dataset.rowKey.startsWith('turn-gap') && e.dataset.rowKey.includes(${JSON.stringify(":" + id + ":")}))
+  if (!el) return null
+  const sc = document.querySelector('[data-transcript-scroll]').getBoundingClientRect()
+  const r = el.getBoundingClientRect()
+  return { key: el.dataset.rowKey, top: Math.round(r.top - sc.top), h: Math.round(r.height), inView: r.bottom > sc.top && r.top < sc.bottom }
+})()`)
+/** The row of a message once it is mounted (an object: a top of 0 is a
+ * landing, not "not yet"). */
+const rowAt = async (id) => {
+  const v = await visibleRow(id)
+  return v ? v : null
+}
+const partRow = (partID) => js(`(() => { const p = document.querySelector('[data-timeline-part-id=${JSON.stringify(partID)}]'); if (!p) return null; const sc = document.querySelector('[data-transcript-scroll]').getBoundingClientRect(); const r = p.getBoundingClientRect(); return { top: Math.round(r.top - sc.top), h: Math.round(r.height), inView: r.bottom > sc.top && r.top < sc.bottom } })()`)
+/** A row's place on screen, by its key. */
+const rowTopByKey = (key) => js(`(() => { const el = [...document.querySelectorAll('[data-row-key]')].find((e) => e.dataset.rowKey === ${JSON.stringify(key)}); if (!el) return null; const sc = document.querySelector('[data-transcript-scroll]').getBoundingClientRect(); return { top: Math.round(el.getBoundingClientRect().top - sc.top), h: Math.round(el.getBoundingClientRect().height) } })()`)
+
+/** Leave the page and forget everything it stored for the rig origin.
+ * The browser itself stays up: relaunching it between checks dropped the
+ * next navigation (the page sat at about:blank). */
+async function freshPage() {
+  ab(["open", "about:blank"])
+  await waitFor(() => js("location.href") === "about:blank", 10_000, 200)
+}
+async function launchBrowser() {
+  ab(["close"])
+  ab(["open"])
+  // a command sent before the relaunched browser answers is dropped: the
+  // viewport then stays at the default width and the page renders narrow
+  await waitFor(() => js("1") === 1, 20_000, 200)
+  ab(["set", "viewport", "1280", "900"])
+  await waitFor(() => js("window.innerWidth") === 1280, 10_000, 200)
+}
+const forgetOrigin = () => js(`(() => { try { sessionStorage.clear(); document.cookie = 'osh_settings=; Path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT' } catch {} return 1 })()`)
+async function open(base, hash = "", settle = 2500) {
+  const url = `${base}/s/${SHARE}${hash}`
+  let there = false
+  for (let attempt = 0; attempt < 3 && !there; attempt++) {
+    const r = ab(["open", url])
+    // a browser command costs ~100ms and can be dropped right after a heavy
+    // page unloaded: verify the navigation instead of trusting it
+    there = !!(await waitFor(() => js(`location.href.startsWith(${JSON.stringify(base)})`), 10_000, 250))
+    if (!there) {
+      console.log(`    (navigation did not land: ${(r.err || r.out).replace(/\s+/g, " ").slice(0, 160)})`)
+      await freshPage()
+    }
+  }
+  const rows = await waitFor(() => rowsNow() > 3, 25_000)
+  if (!rows || process.env.PROBE_DEBUG) console.log(`    (after open: rows=${rowsNow()} href=${js("location.href")} tabs=${ab(["tab"]).out.replace(/\s+/g, " ").slice(0, 160)}${rows ? "" : " body=" + js("(document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 160)")}`)
+  await sleep(settle)
+}
+/** Jump with a real nav click (the reader's way). `n` is 1-based. */
+const clickNav = (n) => js(`(() => { const b = document.querySelectorAll(${JSON.stringify(NAV_SEL)})[${n - 1}]; if (!b) return false; b.click(); return true })()`)
+async function wheel(dy, times = 1, pause = 450) {
+  ab(["mouse", "move", "800", "500"])
+  for (let i = 0; i < times; i++) {
+    // `mouse wheel <dy> [dx]`: dy comes FIRST. A horizontal wheel is
+    // Chrome's swipe navigation - it left the page for about:blank
+    ab(["mouse", "wheel", String(dy)])
+    await sleep(pause)
+  }
+}
+const resetRig = async (port) => {
+  await fetch(`http://127.0.0.1:${port}/__reset`)
+  await fetch(`http://127.0.0.1:${port}/__latency?ms=0`)
+}
+const rigState = async (port) => (await fetch(`http://127.0.0.1:${port}/__state`)).json()
+const rigLog = async (port) => (await fetch(`http://127.0.0.1:${port}/__log`)).json()
+const rigPost = async (port, path) => (await fetch(`http://127.0.0.1:${port}${path}`)).json()
+
+// ------------------------------------------------------------------ rigs
+const rigs = []
+async function startRig(port, env = {}) {
+  const child = spawn(process.execPath, [path.join(here, "rig.mjs"), dist, String(port)], { env: { ...process.env, ...env }, stdio: "ignore", windowsHide: true })
+  rigs.push(child)
+  const up = await waitFor(async () => {
+    try { return (await rigState(port)).items > 0 } catch { return false }
+  }, 15_000, 250)
+  if (!up) throw new Error(`rig on ${port} did not start`)
+}
+const LIVE = 8791, PAUSED = 8794, NOWS = 8796
+const base = (port) => `http://127.0.0.1:${port}`
+
+// --------------------------------------------------------------- checks
+const checks = new Map()
+const check = (name, fn, needs = [LIVE]) => checks.set(name, { fn, needs })
+const results = []
+const ok = (name, cond, label, detail = "") => {
+  results.push({ name, label, pass: !!cond, detail })
+  console.log(`  ${cond ? "ok  " : "FAIL"} ${label}${detail ? "  [" + detail + "]" : ""}`)
+  return !!cond
+}
+const near = (a, b, tol) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol
+
+// A fresh load asks for the FIRST page exactly once (the boot poll). The
+// shell's first-page effect and the history machine's probe used to fetch
+// it twice more before it landed: three first pages per load.
+check("boot", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  const g = await geom()
+  ok("boot", g && g.n > 3, "rows render", `${g?.n} rows`)
+  ok("boot", js("document.querySelector('[data-osh-vc]')?.dataset.oshVc") === "patched", "patched virtual core is the one running")
+  ok("boot", /live/.test(await status()), "status live", await status())
+  ok("boot", (await navCount()) === 56, "nav lists every turn from the index", `${await navCount()}`)
+  const firsts = (await rigLog(LIVE)).filter((l) => /budget=first/.test(l.q) && !/session=/.test(l.q))
+  ok("boot", firsts.length === 1, "the first page is fetched exactly once", `${firsts.length}x`)
+  ok("boot", /earlier messages/.test(await banner()), "banner names the unloaded count", await banner())
+  ok("boot", g.st + g.ch >= g.sh - 4, "opens at the end", `st=${g.st} sh=${g.sh}`)
+})
+
+// A nav click to a LOADED turn lands on its prompt and stays there.
+check("seek", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(54)
+  const landed = await waitFor(() => rowAt("msg_p53_user"), 5000, 100)
+  ok("seek", landed !== null && landed.top >= -2 && landed.top <= 8, "lands on the prompt at the viewport top", `top=${landed}`)
+  const st1 = (await geom()).st
+  await sleep(2500)
+  const g = await geom()
+  ok("seek", near(g.st, st1, 2), "holds after landing (no snap)", `st ${st1} -> ${g.st}`)
+  ok("seek", g.ov === 0, "no overlapping rows", `ov=${g.ov}`)
+})
+
+// A nav click into UNLOADED history pages toward the turn, lands on it, and
+// reconnects the gap to the newest page without moving the reader.
+check("seek-unloaded", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(20)
+  // the landing's own geometry: where the prompt sits over time (a landing
+  // that is right and then drifts is a different bug from one that never lands)
+  const series = []
+  let landed = null
+  for (let t = 0; t < 4000; t += 120) {
+    if (t) await sleep(120)
+    const row = await rowAt("msg_p19_user")
+    if (row) series.push(row.top)
+  }
+  landed = await rowAt("msg_p19_user")
+  ok("seek-unloaded", landed !== null && landed.top >= -2 && landed.top <= 8, "lands on the unloaded prompt", `top=${landed?.top} row=${landed?.key} over time: ${series.join(",")}`)
+  const st1 = (await geom()).st
+  const rowNow = (await geom()).top
+  const filled = await waitFor(async () => ((await rigLog(LIVE)).some((l) => /dir=after/.test(l.q))), 8000, 250)
+  await sleep(1500)
+  const g = await geom()
+  ok("seek-unloaded", filled, "the gap toward the newest page is filled in the background")
+  ok("seek-unloaded", g && g.top && rowNow && g.top.key === rowNow.key && near(g.top.top, rowNow.top, 4), "the reader is not moved by the fill", `${rowNow?.key?.slice(-28)}@${rowNow?.top} -> ${g?.top?.key?.slice(-28)}@${g?.top?.top} st ${st1} -> ${g?.st}`)
+  ok("seek-unloaded", g.ov === 0, "no overlapping rows", `ov=${g.ov}`)
+  // the fill reconnects the gap TOWARD THE NEWEST page (history older than
+  // the seek page stays lazy): a turn inside the former gap is then loaded,
+  // and a jump to it needs no page request
+  const logLen = (await rigLog(LIVE)).length
+  await clickNav(41)
+  const mid = await waitFor(() => rowAt("msg_p40_user"), 6000, 150)
+  ok("seek-unloaded", !!mid && (await rigLog(LIVE)).length === logLen, "a turn inside the former gap is loaded (the jump fetched nothing)", `landed=${!!mid} new requests=${(await rigLog(LIVE)).length - logLen} banner=${await banner()}`)
+})
+
+// Reported: "after clicking turn 49, then scrolling up until a page loads,
+// it scrolls me back to 49". The row under the reader must survive landing.
+check("noyank", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(49)
+  await waitFor(() => rowAt("msg_p48_user"), 5000, 100)
+  await sleep(2000)
+  let landed = null
+  for (let i = 0; i < 60 && !landed; i++) {
+    const before = await geom()
+    const log0 = (await rigLog(LIVE)).length
+    await wheel(-500, 1, 350)
+    await sleep(450)
+    if ((await rigLog(LIVE)).length > log0) {
+      await sleep(2500)
+      landed = { before, after: await geom() }
+    }
+  }
+  ok("noyank", !!landed, "a history page landed", `banner=${await banner()}`)
+  // the row that sat at the viewport top before the wheel must sit lower
+  // by exactly the wheel's own scroll afterwards - a landing adds nothing
+  // on screen (it does grow scrollTop by the prepended height: that is
+  // the anchor compensation doing its job, not the reader moving)
+  const row = landed ? await rowTopByKey(landed.before.top.key) : null
+  ok("noyank", !!row && near(row.top - landed.before.top.top, 500, 4), "the row under the reader moved only by the wheel's own scroll", `${landed?.before?.top?.key?.slice(-28)}@${landed?.before?.top?.top} -> ${row?.top}  st=${landed?.after?.st}`)
+  ok("noyank", landed && landed.after.ov === 0, "no overlapping rows", `ov=${landed?.after?.ov}`)
+})
+
+// Wheeling to the very top keeps loading until the first prompt, each
+// landing anchored.
+check("topland", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  let worst = 0
+  let landings = 0
+  const shifts = []
+  for (let i = 0; i < 80; i++) {
+    const before = await geom()
+    if (!before) break
+    if (before.st <= 1 && !/earlier messages/.test(await banner())) break
+    const log0 = (await rigLog(LIVE)).length
+    await wheel(-700, 1, 350)
+    await sleep(450)
+    if ((await rigLog(LIVE)).length > log0) {
+      landings++
+      await sleep(1600)
+      const after = await geom()
+      // at the very top a landing may legitimately scroll to 0 (the reader
+      // asked for the top); everywhere else the row that sat at the top
+      // before the wheel sits lower by the wheel's own scroll, nothing more
+      if (after.st > 2 && before.st > 700 && before.top) {
+        const row = await rowTopByKey(before.top.key)
+        if (row) {
+          const d = row.top - before.top.top - 700
+          shifts.push(`${before.top.key.slice(-22)}:${d > 0 ? "+" : ""}${d}`)
+          worst = Math.max(worst, Math.abs(d))
+        }
+      }
+    }
+  }
+  const g = await geom()
+  ok("topland", landings >= 3, "several pages landed on the way up", `${landings}`)
+  ok("topland", g.st <= 2 && !/earlier messages/.test(await banner()), "reaches the first prompt", `st=${g.st} banner=${await banner()}`)
+  ok("topland", worst <= 4, "no landing shifted the reader", `worst=${worst}px  ${shifts.join(" ")}`)
+  ok("topland", g.ov === 0, "no overlapping rows", `ov=${g.ov}`)
+})
+
+// Reported: "reload while inside the loaded zone landed me far away".
+check("reload", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(30)
+  await waitFor(() => rowAt("msg_p29_user"), 8000, 150)
+  await sleep(2500)
+  const before = await geom()
+  const beforeRow = await rowAt("msg_p29_user")
+  ab(["reload"])
+  await waitFor(() => rowsNow() > 3, 25_000)
+  // where the prompt sits over time: a landing that is right and then
+  // drifts is a different bug from one that never lands
+  const series = []
+  for (let t = 0; t < 4500; t += 150) {
+    if (t) await sleep(150)
+    const g = await geom()
+    series.push(g && g.top ? `${g.top.key.slice(-14)}@${g.top.top}` : "-")
+  }
+  console.log(`    top row over time: ${series.join(" ")}`)
+  const after = await geom()
+  const afterRow = await rowAt("msg_p29_user")
+  // the prompt itself is the anchor (the 16px gap row above it may or may
+  // not count as "at the top" by a pixel or two)
+  ok("reload", !!afterRow && !!beforeRow && Math.abs(afterRow.top - beforeRow.top) <= 6, "the prompt sits where it sat", `prompt top ${beforeRow?.top} -> ${afterRow?.top}  st ${before.st} -> ${after.st}`)
+  // scrollTop itself is not the contract: rows above the anchor that were
+  // never mounted sit at estimates, so the document above it can differ
+  ok("reload", after.ov === 0, "no overlapping rows", `ov=${after.ov}`)
+})
+
+// A closed thinking panel mounts no body; opening one pours in and ends
+// at its cap. Reported: pop-in around rows with a long thought.
+check("think", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(21)
+  await waitFor(() => rowAt("msg_p20_as0"), 8000, 150)
+  await sleep(1500)
+  const LONG_ROW = `[...document.querySelectorAll('[data-row-key]')].find((e) => e.dataset.rowKey.includes(':msg_p20_as0:'))`
+  const stats = js(`(() => { const row = ${LONG_ROW}; if (!row) return null; return { nodes: row.querySelectorAll('*').length, bodies: row.querySelectorAll('.osh-think-panel').length, h: Math.round(row.getBoundingClientRect().height) } })()`)
+  ok("think", stats && stats.nodes > 0, "the long-thought row is mounted", JSON.stringify(stats))
+  ok("think", stats && stats.bodies === 0, "a closed panel mounts no body", `${stats?.bodies} bodies`)
+  ok("think", stats && stats.nodes < 400, "the row stays light while closed", `${stats?.nodes} nodes`)
+  // the row box reserves its full height at the click (rows below move at
+  // once); the pour is the CONTENT's clip growing inside it. Sampled in
+  // the page per frame: every browser command costs ~100ms, far longer
+  // than the whole 290ms animation
+  const clicked = js(`(() => {
+    const row = ${LONG_ROW}
+    const part = row && row.querySelector('[data-component="reasoning-part"]')
+    const b = part && part.querySelector('button')
+    if (!b) return false
+    const frames = []
+    window.__thinkFrames = frames
+    const t0 = performance.now()
+    b.click()
+    const tick = () => {
+      const c = part.querySelector('[data-slot="collapsible-content"]')
+      frames.push(c ? Math.round(c.getBoundingClientRect().height) : -1)
+      if (performance.now() - t0 < 560) requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
+    return true
+  })()`)
+  await sleep(900)
+  const clips = js("window.__thinkFrames ?? []")
+  const bodies = js(`(() => { const row = ${LONG_ROW}; return row ? row.querySelectorAll('.osh-think-panel').length : -1 })()`)
+  const finalRow = await visibleRow("msg_p20_as0")
+  ok("think", clicked && bodies === 1, "opening mounts the body", `clicked=${clicked} bodies=${bodies}`)
+  ok("think", (finalRow?.h ?? 0) > (stats?.h ?? 0) + 200, "the row grows to the panel", `${stats?.h} -> ${finalRow?.h}`)
+  const rising = clips.filter((c, i) => i > 0 && c > 2 && c < (clips.at(-1) ?? 0) - 2)
+  ok("think", rising.length >= 3 && clips[0] <= 2, "the content pours in through intermediate heights on a first open", `${clips.length} frames, ${rising.length} rising: ${clips.filter((_, i) => i % 2 === 0).join(",")}`)
+})
+
+// Subagent pages load their own content and link back to the spawning card.
+check("child", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(5)
+  await waitFor(() => rowAt("msg_p4_user"), 5000, 100)
+  await sleep(1500)
+  const card = js(`(() => { const a = document.querySelector('a[href*="ses_probe_child_4"]'); return a ? a.getAttribute('href') : null })()`)
+  ok("child", !!card, "the task card links to its child session", String(card))
+  ok("child", card && !/ses_probe_internal/.test(card), "an internal (no task call) child is never linked")
+  js(`(() => { const a = document.querySelector('a[href*="ses_probe_child_4"]'); a.click(); return 1 })()`)
+  await waitFor(() => js("location.pathname.includes('ses_probe_child_4')"), 5000, 100)
+  await waitFor(() => rowsNow() > 0, 10_000, 150)
+  await sleep(2000)
+  ok("child", rowsNow() > 0, "the child page renders rows", `${rowsNow()} rows`)
+  ok("child", !!js("document.querySelector('button[title^=\\\"back to parent\\\"]')"), "the back chip is present")
+  ok("child", (await geom())?.n > 0 && js("document.querySelectorAll('[data-running]').length") === 0, "nothing is marked running on a settled share")
+})
+
+// A cold link straight into a child's prompt lands on that prompt.
+check("child-cold", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "/ses_probe_child_4#msg_c4_user")
+  const landed = await waitFor(() => rowAt("msg_c4_user"), 10_000, 150)
+  const g = await geom()
+  // a child shorter than the viewport cannot scroll the prompt to the top:
+  // then "landed" means it is on screen
+  const fits = !!g && g.sh <= g.ch + 2
+  ok("child-cold", landed !== null && (fits ? landed.top < 160 : landed.top >= -2 && landed.top <= 8), "lands on the linked prompt", `top=${landed?.top} row=${landed?.key} fits=${fits}`)
+  ok("child-cold", !!js("document.querySelector('button[title^=\\\"back to parent\\\"]')"), "the back chip is present")
+})
+
+// "Back to parent" lands on the spawning tool call: for a child deleted on
+// the client (no stamps) the link is the parent's index tuple alone.
+check("backto", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "/ses_probe_child_11")
+  await waitFor(() => rowsNow() > 0, 10_000, 150)
+  await sleep(1500)
+  ok("backto", !!js("document.querySelector('button[title^=\\\"back to parent\\\"]')"), "an unstamped child still has the back chip")
+  js(`(() => { document.querySelector('button[title^="back to parent"]').click(); return 1 })()`)
+  await waitFor(() => js("!location.pathname.includes('ses_probe_child_11')"), 5000, 100)
+  const landed = await waitFor(async () => (await partRow("prt_p11_task"))?.inView, 10_000, 150)
+  const p = await partRow("prt_p11_task")
+  ok("backto", !!landed, "the spawning card is in view", JSON.stringify(p))
+  ok("backto", (await geom())?.ov === 0, "no overlapping rows")
+  // the same return made in-app (card -> child -> back chip): a remount
+  // of the parent timeline used to re-pin the row the reader left, far
+  // from the card; it must land where the cold load does
+  await open(base(LIVE))
+  await clickNav(12)
+  await waitFor(() => rowAt("msg_p11_user"), 5000, 100)
+  const card = await waitFor(() => js(`(() => { const a = document.querySelector('a[href*="ses_probe_child_11"]'); return a ? a.getAttribute('href') : null })()`), 8000, 250)
+  if (card) js(`(() => { document.querySelector('a[href*="ses_probe_child_11"]').click(); return 1 })()`)
+  await waitFor(() => js("location.pathname.includes('ses_probe_child_11')"), 5000, 100)
+  await waitFor(() => rowsNow() > 0, 10_000, 150)
+  await sleep(1200)
+  js(`(() => { document.querySelector('button[title^="back to parent"]').click(); return 1 })()`)
+  await waitFor(() => js("!location.pathname.includes('ses_probe_child_11')"), 5000, 100)
+  const inApp = await waitFor(async () => (await partRow("prt_p11_task"))?.inView, 10_000, 150)
+  const p2 = await partRow("prt_p11_task")
+  ok("backto", !!card && !!inApp && !!p && !!p2 && Math.abs(p2.top - p.top) <= 12, "an in-app return lands on the card where a cold load does", `cold=${p?.top} in-app=${p2?.top}`)
+})
+
+// Live updates on a paged share while the reader sits in loaded history:
+// the new turn appears, the nav grows, nothing moves, and an undone turn
+// leaves no phantom in the nav. WebSocket path.
+check("ws-live", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(40)
+  await waitFor(() => rowAt("msg_p39_user"), 5000, 100)
+  await sleep(2000)
+  const before = await geom()
+  ok("ws-live", ((await rigState(LIVE)).sockets ?? 0) >= 1, "the page holds a socket", `sockets=${(await rigState(LIVE)).sockets}`)
+  await rigPost(LIVE, "/__append?role=assistant&bytes=3000")
+  // the new message sits at the end, far below the reader, so only its
+  // ESTIMATE enters the document: any growth means it landed
+  const grew = await waitFor(async () => (await geom()).sh > before.sh + 20, 10_000, 250)
+  await sleep(600)
+  const afterAssist = await geom()
+  ok("ws-live", !!grew, "the streamed assistant message arrives", `sh ${before.sh} -> ${afterAssist?.sh} sockets=${(await rigState(LIVE)).sockets} rev=${(await rigState(LIVE)).rev} log=${(await rigLog(LIVE)).map((l) => l.q.replace(/^./, "")).join(" | ")}`)
+  ok("ws-live", afterAssist.top && before.top && afterAssist.top.id === before.top.id && near(afterAssist.st, before.st, 2), "the reader is not moved", `${before.top?.id}@${before.st} -> ${afterAssist.top?.id}@${afterAssist.st}`)
+  await rigPost(LIVE, "/__append?role=user&text=" + encodeURIComponent("Live prompt from the rig"))
+  await waitFor(async () => (await navCount()) === 57, 6000, 200)
+  const texts = await navTexts()
+  ok("ws-live", texts.length === 57 && /Live prompt from the rig/.test(texts.at(-1) ?? ""), "the new prompt joins the nav with its title", texts.at(-1))
+  await rigPost(LIVE, "/__tombstone?id=msg_live_2")
+  const gone = await waitFor(async () => (await navCount()) === 56, 6000, 200)
+  ok("ws-live", !!gone && !(await navTexts()).some((t) => /Live prompt from the rig/.test(t)), "an undone turn leaves no phantom in the nav", `${await navCount()}`)
+  ok("ws-live", (await geom())?.ov === 0, "no overlapping rows")
+})
+
+// The same over the polling path (no socket).
+check("poll-live", async () => {
+  await resetRig(NOWS)
+  await freshPage()
+  await open(base(NOWS))
+  await sleep(5500)
+  await rigPost(NOWS, "/__append?role=user&text=" + encodeURIComponent("Polled prompt"))
+  const grew = await waitFor(async () => (await navCount()) === 57, 14_000, 300)
+  ok("poll-live", !!grew, "a new prompt arrives by polling", `${await navCount()}`)
+  await rigPost(NOWS, "/__tombstone?id=msg_live_1")
+  const gone = await waitFor(async () => (await navCount()) === 56, 14_000, 300)
+  ok("poll-live", !!gone, "the undone prompt leaves by polling", `${await navCount()}`)
+}, [NOWS])
+
+// `paused` is a status the page shows; nothing animates.
+check("paused", async () => {
+  await resetRig(PAUSED)
+  await freshPage()
+  await open(base(PAUSED))
+  ok("paused", /paused/.test(await status()), "status reads paused", await status())
+  ok("paused", js("document.querySelectorAll('[data-running]').length") === 0, "no running indicators", `${js("document.querySelectorAll('[data-running]').length")}`)
+}, [PAUSED])
+
+// The conversation view (the second core view) under paging.
+check("conversation", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  js(`(() => { document.cookie = 'osh_settings=' + encodeURIComponent(JSON.stringify({ view: 'conversation' })) + '; Path=/; Max-Age=31536000; SameSite=Lax'; return 1 })()`)
+  ab(["reload"])
+  await waitFor(() => rowsNow() > 3, 25_000)
+  await sleep(2500)
+  const view = js("document.documentElement.dataset.oshView ?? document.body.dataset.oshView ?? ''")
+  ok("conversation", (await navCount()) > 0, "turn nav renders", `nav=${await navCount()} view=${view}`)
+  await clickNav(20)
+  const landed = await waitFor(() => rowAt("msg_p19_user"), 8000, 150)
+  ok("conversation", landed !== null && landed.top >= -2 && landed.top <= 300, "a jump into unloaded history lands", `top=${landed?.top}`)
+  // the scroll save is debounced: give it the landing before reloading
+  await sleep(1500)
+  const before = await geom()
+  const beforeRow = await rowAt("msg_p19_user")
+  ab(["reload"])
+  await waitFor(() => rowsNow() > 3, 25_000)
+  await sleep(4500)
+  const after = await geom()
+  const afterRow = await rowAt("msg_p19_user")
+  ok("conversation", !!afterRow && !!beforeRow && Math.abs(afterRow.top - beforeRow.top) <= 6, "reload restores the row", `prompt top ${beforeRow?.top} -> ${afterRow?.top}  top row ${before.top?.id} -> ${after.top?.id}`)
+  await clickNav(5)
+  await sleep(1200)
+  js(`(() => { const a = document.querySelector('a[href*="ses_probe_child_4"]'); if (a) a.click(); return !!a })()`)
+  await waitFor(() => js("location.pathname.includes('ses_probe_child_4')"), 5000, 100)
+  const rows = await waitFor(() => rowsNow() > 0, 10_000, 150)
+  ok("conversation", !!rows, "a child page renders", `${rowsNow()} rows`)
+  js(`(() => { document.cookie = 'osh_settings=; Path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT'; return 1 })()`)
+})
+
+// The narrow (<900px) single-turn view.
+check("narrow", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  ab(["set", "viewport", "820", "900"])
+  try {
+    await waitFor(() => js("window.innerWidth") === 820, 10_000, 200)
+    await open(base(LIVE))
+    ok("narrow", rowsNow() > 0 && js("window.innerWidth") === 820, "the single-turn view renders", `${rowsNow()} rows width=${js("window.innerWidth")}`)
+    await open(base(LIVE), "#msg_p19_user")
+    const landed = await waitFor(async () => (await visibleRow("msg_p19_user"))?.inView, 8000, 150)
+    ok("narrow", !!landed, "a link into unloaded history lands in the narrow view")
+  } finally {
+    // the viewport is browser state: every later check expects the desktop width
+    ab(["set", "viewport", "1280", "900"])
+    await waitFor(() => js("window.innerWidth") === 1280, 10_000, 200)
+  }
+}, [LIVE])
+
+// "Subagent opens at" (owner decision): a task card lands on the prompt
+// the call made - bottom (default) = that prompt's last response at the
+// viewport bottom, top = the prompt itself at the top.
+// The LAST row of a message (a response can span reasoning, tool and text
+// rows: the bottom edge lands on its final row) and its place on screen.
+const BOTTOM = (id) => `(() => { const all = [...document.querySelectorAll('[data-row-key]')]; let el = null; for (let i = all.length - 1; i >= 0; i--) { const k = all[i].dataset.rowKey; if (k.indexOf('turn-gap') !== 0 && k.indexOf(${JSON.stringify(":" + id + ":")}) >= 0) { el = all[i]; break } } if (!el) return null; const sc = document.querySelector('[data-transcript-scroll]').getBoundingClientRect(); const r = el.getBoundingClientRect(); return { top: Math.round(r.top - sc.top), bottom: Math.round(r.bottom - sc.top), h: Math.round(r.height), ch: Math.round(sc.height), key: el.dataset.rowKey.slice(-24) } })()`
+check("subopen", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  await clickNav(33)
+  await waitFor(() => rowAt("msg_p32_user"), 5000, 100)
+  await sleep(1500)
+  const href = await waitFor(() => js(`(() => { const l = [...document.querySelectorAll('a[href*="ses_probe_child_32"]')]; return l.length ? l[0].getAttribute('href') : null })()`), 8000, 250)
+  if (!href) console.log(`    (no card link: href=${js("location.href")} nav=${await navCount()} vis=${JSON.stringify((await geom())?.top)} links=${JSON.stringify(js("[...document.querySelectorAll('a[href*=\\\"ses_probe_child\\\"]')].map((a) => a.getAttribute('href').slice(-30))"))} cards=${JSON.stringify(js("[...document.querySelectorAll('[data-component=\\\"task-tool-card\\\"]')].map((c) => (c.textContent || '').replace(/\\s+/g, ' ').slice(0, 40))"))}`)
+  ok("subopen", !!href && /#msg_c32_user:end$/.test(href), "the card links to the call's prompt, bottom edge (the default)", String(href))
+  if (!href) return
+  js(`(() => { document.querySelector('a[href*="ses_probe_child_32"]').click(); return 1 })()`)
+  await waitFor(() => js("location.pathname.includes('ses_probe_child_32')"), 5000, 100)
+  await waitFor(() => rowsNow() > 0, 10_000, 150)
+  // child 32 has TWO turns (the first one taller than the view): the landing is on the FIRST turn's last
+  // response (its final row at the viewport bottom), with the second turn
+  // below the fold - "open at the bottom" would show the second turn instead
+  const b = await waitFor(async () => { const v = await js(BOTTOM("msg_c32_as7")); return v && typeof v === "object" && v.key && v.key.endsWith("text:0") ? v : null }, 10_000, 150)
+  const later = await js(BOTTOM("msg_c32_as10"))
+  if (!b) console.log(`    (no landing: href=${js("location.href")} geom=${JSON.stringify(await geom())} as2rows=${JSON.stringify(js("(() => { const sc = document.querySelector('[data-transcript-scroll]').getBoundingClientRect().top; return [...document.querySelectorAll('[data-row-key]')].filter((e) => e.dataset.rowKey.indexOf(':msg_c32_as2:') >= 0).map((e) => e.dataset.rowKey.slice(-22) + '@' + Math.round(e.getBoundingClientRect().top - sc) + '+' + Math.round(e.getBoundingClientRect().height)) })()"))} banner=${await banner()} log=${(await rigLog(LIVE)).map((l) => l.q.replace(/^./, "")).join(" | ")} console=${ab(["console"]).out.split("\n").filter((l) => /error|warn/i.test(l)).slice(0, 3).join(" | ").slice(0, 300)}`)
+  ok("subopen", !!b && b.bottom >= b.ch - 150 && b.top > 40 && !!later && later.top >= b.ch - 2, "lands on the call's turn: its last response at the viewport bottom, the next turn below the fold", `turn end=${JSON.stringify(b)} next turn end=${JSON.stringify(later)}`)
+  // a child opened without a target opens at its end
+  await open(base(LIVE), "/ses_probe_child_53")
+  await waitFor(() => rowsNow() > 0, 10_000, 150)
+  const end = await js(BOTTOM("msg_c53_as2"))
+  const g = await geom()
+  // a child shorter than the viewport has no end to sit at: it all fits
+  const fits = !!g && g.sh <= g.ch + 2
+  ok("subopen", !!g && (fits || g.st + g.ch >= g.sh - 4) && !!end && end.bottom <= g.ch, "a child opened without a target sits at its end", `st=${g?.st} sh=${g?.sh} fits=${fits} last=${JSON.stringify(end)}`)
+})
+
+check("subopen-top", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  js(`(() => { document.cookie = 'osh_settings=' + encodeURIComponent(JSON.stringify({ subagentOpen: 'top' })) + '; Path=/; Max-Age=31536000; SameSite=Lax'; return 1 })()`)
+  ab(["reload"])
+  await waitFor(() => rowsNow() > 3, 25_000)
+  await sleep(2000)
+  await clickNav(47)
+  await waitFor(() => rowAt("msg_p46_user"), 5000, 100)
+  await sleep(1500)
+  const href = await waitFor(() => js(`(() => { const l = [...document.querySelectorAll('a[href*="ses_probe_child_46"]')]; return l.length ? l[0].getAttribute('href') : null })()`), 8000, 250)
+  ok("subopen-top", !!href && /#msg_c46_user$/.test(href), "the card links to the call's prompt, top edge", String(href))
+  js(`(() => { document.querySelector('a[href*="ses_probe_child_46"]').click(); return 1 })()`)
+  await waitFor(() => js("location.pathname.includes('ses_probe_child_46')"), 5000, 100)
+  const landed = await waitFor(() => rowAt("msg_c46_user"), 10_000, 150)
+  await sleep(1500)
+  const after = await rowAt("msg_c46_user")
+  ok("subopen-top", !!after && after.top >= -2 && after.top <= 8, "lands on the prompt at the viewport top", `top=${landed?.top} then ${after?.top}`)
+  // a child opened without a target opens at its first prompt
+  await open(base(LIVE), "/ses_probe_child_53")
+  await waitFor(() => rowsNow() > 0, 10_000, 150)
+  const first = await rowAt("msg_c53_user")
+  // a child shorter than the viewport cannot scroll: then it is on screen
+  // under the header
+  const g = await geom()
+  const fits = !!g && g.sh <= g.ch + 2
+  ok("subopen-top", !!first && (fits ? first.top < 160 : first.top >= -2 && first.top <= 8), "a child opened without a target sits at its first prompt", `top=${first?.top} fits=${fits}`)
+  forgetOrigin()
+})
+
+// "Download snapshot" assembles the WHOLE share in the browser, page by
+// page and session by session (the server-built whole share is capped by
+// the worker's memory ceiling, so big shares used to fail with 413).
+check("snapshot", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  ab(["find", "role", "button", "click", "--name", "transcript actions"])
+  await sleep(700)
+  const snap = ab(["snapshot", "-i"]).out
+  // not a turn of the fixture (its prompts mention the word too)
+  const line = snap.split("\n").find((l) => /snapshot/i.test(l) && !/Prompt \d+:/.test(l))
+  ok("snapshot", !!line, "the actions menu offers the snapshot download", (line ?? snap.split("\n").slice(0, 8).join(" | ")).slice(0, 160))
+  if (!line) return
+  // headless Chrome cancels the anchor-click download of a blob built over
+  // several seconds: hand the blob to the rig instead (the page's own
+  // build path runs unchanged; only the final "save as" is replaced)
+  js(`(() => {
+    URL.createObjectURL = (blob) => { window.__snapSize = blob.size; blob.arrayBuffer().then((buf) => fetch('/__snapshot', { method: 'POST', body: buf })).then((r) => { window.__snapSent = r.status }, (e) => { window.__snapSent = 'err ' + e }); return 'blob:probe' }
+    HTMLAnchorElement.prototype.click = function () {}
+    return 1
+  })()`)
+  const file = path.join(os.tmpdir(), "osh-probe-snapshot.html")
+  try { unlinkSync(file) } catch {}
+  const label = /^[^"]*"([^"]+)"/.exec(line)?.[1] ?? ""
+  ab(["find", "text", label, "click"])
+  const got = await waitFor(() => existsSync(file) && statSync(file).size > 200_000, 120_000, 1000)
+  const size = existsSync(file) ? statSync(file).size : 0
+  ok("snapshot", !!got, "the file is built", `${(size / 1048576).toFixed(1)} MB size=${js("window.__snapSize")} sent=${js("window.__snapSent")} label=${label} href=${js("location.href")} console=${ab(["console"]).out.split("\n").filter((l) => /error|snapshot/i.test(l)).slice(0, 3).join(" | ").slice(0, 300)}`)
+  if (!got) return
+  const html = readFileSync(file, "utf8")
+  ok("snapshot", html.includes("msg_p0_user") && html.includes("msg_c53_as2") && html.includes("msg_c46_as9"), "it carries the whole share: the oldest prompt and every subagent", "")
+  const url = pathToFileURL(file).href
+  ab(["open", url])
+  await waitFor(() => rowsNow() > 3, 25_000, 250)
+  await sleep(2500)
+  ok("snapshot", rowsNow() > 3 && js("location.protocol") === "file:", "the offline file renders the transcript", `${rowsNow()} rows`)
+  // the file opens at its end; a turn with a subagent card may be far above
+  await clickNav(47)
+  await waitFor(() => rowsNow() > 0, 5000, 150)
+  const href = await waitFor(() => js(`(() => { const a = document.querySelector('a[href^="#n"]'); return a ? a.getAttribute('href') : null })()`), 10_000, 250)
+  ok("snapshot", !!href, "subagent links use the embedded route", String(href))
+  if (!href) return
+  js(`(() => { document.querySelector('a[href^="#n"]').click(); return 1 })()`)
+  await waitFor(() => js("location.hash.startsWith('#n')"), 8000, 200)
+  await sleep(2000)
+  ok("snapshot", rowsNow() > 0 && js("location.hash.startsWith('#n')"), "a subagent page opens inside the offline file", `${rowsNow()} rows hash=${js("location.hash")}`)
+  if (!process.env.PROBE_KEEP_SNAPSHOT) {
+    try { unlinkSync(file) } catch {}
+  }
+})
+
+// ------------------------------------------------------------------ run
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "ws-live", "poll-live", "paused", "conversation", "narrow", "snapshot"]
+const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
+const unknown = wanted.filter((n) => !checks.has(n))
+if (unknown.length) {
+  console.error("unknown checks: " + unknown.join(", ") + "\nknown: " + order.join(", "))
+  process.exit(2)
+}
+// a check defined but missing from `order` would never run in a full pass
+const unlisted = [...checks.keys()].filter((n) => !order.includes(n))
+if (unlisted.length) {
+  console.error("checks missing from the run order: " + unlisted.join(", "))
+  process.exit(2)
+}
+const started = Date.now()
+try {
+  await launchBrowser()
+  const ports = new Set(run.flatMap((n) => checks.get(n).needs))
+  for (const port of ports) await startRig(port, port === PAUSED ? { PROBE_STATUS: "paused" } : port === NOWS ? { PROBE_NOWS: "1" } : {})
+  for (const name of run) {
+    console.log(`\n[${name}]`)
+    try {
+      await checks.get(name).fn()
+      const errs = pageErrors()
+      ok(name, errs === "", "no uncaught page errors", errs.split("\n").slice(0, 3).join(" | ").slice(0, 300))
+    } catch (e) {
+      ok(name, false, "check crashed", String(e?.stack ?? e).split("\n").slice(0, 3).join(" | ").slice(0, 400))
+    }
+    if (!keep) {
+      forgetOrigin()
+      await freshPage()
+    }
+  }
+} finally {
+  if (!keep) {
+    for (const r of rigs) r.kill()
+    ab(["close"])
+  }
+}
+const failed = results.filter((r) => !r.pass)
+console.log(`\n${results.length - failed.length}/${results.length} checks passed${failed.length ? "  FAILED: " + failed.map((f) => f.name + ":" + f.label).join("; ") : ""}  (${((Date.now() - started) / 1000).toFixed(0)}s)`)
+process.exit(failed.length ? 1 : 0)

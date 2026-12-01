@@ -1,0 +1,152 @@
+// Deterministic synthetic share for the viewer probes (share-viewer/scripts/probe/).
+// Nothing here is random per run: the same options give the same items, so a
+// probe's index positions mean the same thing on every machine.
+//
+// Wire shape: OpenShare contract v2, items as the plugin sends them. Every
+// item carries the session it belongs to at the item level.
+
+export const ROOT = "ses_probe_root"
+
+export function idOfUser(t) {
+  return `msg_p${t}_user`
+}
+export function idOfAssistant(t, n = 0) {
+  return `msg_p${t}_as${n}`
+}
+export function childOf(t) {
+  return `ses_probe_child_${t}`
+}
+
+const TASKS = [
+  "Check the failing auth suite and fix the regression",
+  "Profile the timeline scroll and find the long tasks",
+  "Write the release notes for the paged share round",
+  "Investigate why the subagent pages render empty",
+  "Reduce memory use of collapsed reasoning panels",
+  "Add a regression test for the tombstone path",
+  "Review the index rebuild for old shares",
+  "Trace the WebSocket reconnect loop on a paused share",
+  "Compare page budgets against the production share",
+  "Document the snapshot download limits",
+  "Rework the navigation cancel rules",
+  "Measure first paint on a 16 MB share",
+]
+
+function mulberry32(seed) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const WORDS = "share viewer index page cursor tombstone session message tool call prompt turn scroll window row measure cache worker socket frame delta gap fill seek landing anchor prompt nav title".split(" ")
+
+/** Pseudo-text of about `bytes` ASCII bytes, line-wrapped like source code. */
+export function filler(rand, bytes, linePrefix = "") {
+  const out = []
+  let n = 0
+  let line = linePrefix
+  let i = 0
+  while (n < bytes) {
+    const w = WORDS[Math.floor(rand() * WORDS.length)]
+    line += (line === linePrefix ? "" : " ") + w
+    if (line.length > 70 + linePrefix.length || rand() < 0.08) {
+      out.push(line)
+      n += line.length + 1
+      line = linePrefix + String(++i).padStart(3, " ") + " "
+      if (line.length > 200) line = linePrefix
+    }
+  }
+  return out.join("\n")
+}
+
+function tool(id, name, input, extra = {}) {
+  const { content, ...rest } = extra
+  // v2 tool state carries its output as content BLOCKS, never a string
+  return { type: "tool", id, callID: "call_" + id.slice(4), name, state: { status: "completed", input, time: { start: 0, end: 40 }, content: typeof content === "string" ? (content ? [{ type: "text", text: content }] : []) : (content ?? []), ...rest } }
+}
+
+/**
+ * Build the share. Options:
+ *  - turns: prompts in the root session (default 56)
+ *  - bigThinkingTurn: the prompt whose reasoning block is ~120 KB
+ *  - bigChildTurn: the child that is too large for one bulk page (~2.2 MB)
+ */
+export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 46 } = {}) {
+  const rand = mulberry32(20261130)
+  const items = [{ type: "session", sessionID: ROOT, data: { id: ROOT, title: "viewer probe fixture", time: { created: 0 } } }]
+  items.push({ type: "model", sessionID: ROOT, data: { id: "md_probe", name: "probe-model", providerID: "probe", modelID: "probe-1" } })
+  const spawnTurns = []
+  for (let t = 0; t < turns; t++) {
+    const base = t * 1000
+    const prompt = `Prompt ${t + 1}: ${TASKS[t % TASKS.length]} (step ${t + 1} of ${turns})`
+    items.push({ type: "message", sessionID: ROOT, data: { id: idOfUser(t), type: "user", time: { created: base + 1 }, text: prompt } })
+    const reasoning = t === bigThinkingTurn ? filler(rand, 120_000) : filler(rand, 400 + Math.floor(rand() * 500))
+    const parts = [{ type: "reasoning", text: reasoning, time: { start: base + 2, end: base + (t === bigThinkingTurn ? 90_000 : 2_500) } }]
+    parts.push(tool(`prt_p${t}_bash`, "shell", { command: `git log --oneline -n ${5 + (t % 7)}`, description: `list recent commits for step ${t + 1}` }, { content: filler(rand, 600 + Math.floor(rand() * 1_800)) }))
+    parts.push(tool(`prt_p${t}_read1`, "read", { path: "src/timeline.ts", offset: (t % 5) * 40, limit: 220 }, { content: filler(rand, 18_000 + Math.floor(rand() * 30_000), "  "), metadata: { language: "typescript", lineStart: (t % 5) * 40 + 1 } }))
+    parts.push(tool(`prt_p${t}_edit`, "edit", { path: "src/timeline.ts" }, { metadata: { language: "typescript", filediff: { patch: [`--- a/src/timeline.ts`, `+++ b/src/timeline.ts`, `@@ -${10 + t},6 +${10 + t},7 @@`, ` const rows = useRows()`, `-const step = ${t}`, `+const step = ${t + 1}`, `+const next = step + 1`, ` export const layout = step`, ` `, " return rows"].join("\n") } } }))
+    if (t % 2 === 0) parts.push(tool(`prt_p${t}_read2`, "read", { path: "src/data-source.ts", offset: t, limit: 300 }, { content: filler(rand, 22_000 + Math.floor(rand() * 34_000), "  "), metadata: { language: "typescript", lineStart: t + 1 } }))
+    parts.push(tool(`prt_p${t}_grep`, "grep", { pattern: "cursor", path: "src" }, { content: filler(rand, 900) }))
+    if (t % 3 === 1) parts.push(tool(`prt_p${t}_mem`, "ctx_reduce", { action: "drop", ids: "12-30,44,50-62", reason: "stamped reads of the layout probes and the older search outputs are no longer needed for the next round" }, { content: "stamped" }))
+    // a task call spawns a child session on every 7th prompt; every other
+    // such child is "old": no back-link stamps anywhere (deleted on the
+    // client), its only link is the parent's index tuple
+    const spawns = t % 7 === 4 && t !== 9
+    const old = spawns && spawnTurns.length % 2 === 1
+    if (spawns) {
+      spawnTurns.push(t)
+      const childPrompt = `Subagent job ${t + 1}: ${TASKS[(t + 5) % TASKS.length]} - report findings only, do not edit files`
+      const meta = { sessionID: childOf(t), agent: "explore" }
+      if (!old) meta.promptID = `msg_c${t}_user`
+      parts.push(tool(`prt_p${t}_task`, "subagent", { description: `Subagent job ${t + 1}`, subagent_type: "explore", prompt: childPrompt }, { content: "", metadata: meta }))
+    }
+    items.push({ type: "message", sessionID: ROOT, data: { id: idOfAssistant(t), type: "assistant", modelID: "md_probe", time: { created: base + 2, completed: base + 9_000 }, content: parts } })
+    items.push({
+      type: "message",
+      sessionID: ROOT,
+      data: { id: idOfAssistant(t, 1), type: "assistant", modelID: "md_probe", time: { created: base + 9_100, completed: base + 9_900 }, content: [{ type: "text", text: `Completion ${t + 1}: the ${WORDS[t % WORDS.length]} path now holds. Two things changed: the ${WORDS[(t + 3) % WORDS.length]} is read once per fold, and the ${WORDS[(t + 7) % WORDS.length]} no longer re-fires on a page landing.\n\nNext step is ${TASKS[(t + 1) % TASKS.length].toLowerCase()}.` }] },
+    })
+  }
+  // an internal child (memory/dreamer style): parentID but no task call, so
+  // it must never appear in the share's subagent list
+  items.push({ type: "session", sessionID: "ses_probe_internal", data: { id: "ses_probe_internal", title: "memory: dreamer notes", parentID: ROOT, time: { created: 9_500 } } })
+  items.push({ type: "message", sessionID: "ses_probe_internal", data: { id: "msg_internal_0", type: "user", time: { created: 9_501 }, text: "Summarize the session for memory" } })
+  items.push({ type: "message", sessionID: "ses_probe_internal", data: { id: "msg_internal_1", type: "assistant", time: { created: 9_502 }, content: [{ type: "text", text: "internal notes" }] } })
+
+  for (const t of spawnTurns) {
+    const child = childOf(t)
+    const old = spawnTurns.indexOf(t) % 2 === 1
+    const big = t === bigChildTurn
+    items.push({ type: "session", sessionID: child, data: { id: child, title: `subagent job ${t + 1}`, parentID: ROOT, time: { created: t * 1000 + 3 } } })
+    const userMeta = old ? {} : { toolCallID: `prt_p${t}_task`, toolSessionID: ROOT }
+    const prompt = `Subagent job ${t + 1}: ${TASKS[(t + 5) % TASKS.length]} - report findings only, do not edit files`
+    items.push({ type: "message", sessionID: child, data: { id: `msg_c${t}_user`, type: "user", time: { created: t * 1000 + 4 }, text: prompt, metadata: userMeta } })
+    const replies = big ? 10 : 3
+
+    // one child carries a SECOND turn (a subagent can be prompted again)
+    // behind a long FIRST turn (the call's turn, taller than the view):
+    // its first turn's end is then neither the session's end nor on
+    // screen at the top, so a landing on the call's prompt is
+    // distinguishable from "open at the bottom" and from "open at the top"
+    const turns = t === 32 ? 2 : 1
+    let n = 0
+    for (let k = 0; k < turns; k++) {
+      // the follow-up prompt sits in time between the previous turn's
+      // last reply and its own first reply (the index orders by creation)
+      if (k > 0) items.push({ type: "message", sessionID: child, data: { id: `msg_c${t}_user${k}`, type: "user", time: { created: t * 1000 + 10 + n * 2 - 1 }, text: `Subagent job ${t + 1}, follow-up ${k}: re-check every finding in detail and report again` } })
+      const nReplies = k === 0 ? (turns === 2 ? 8 : replies) : 3
+      for (let r = 0; r < nReplies; r++, n++) {
+        const parts = [{ type: "reasoning", text: filler(rand, 300 + Math.floor(rand() * 300)), time: { start: 0, end: 800 } }]
+        for (let c = 0; c < (big ? 2 : 1); c++) parts.push(tool(`prt_c${t}_${n}_read${c}`, "read", { path: `src/part${n}${c}.ts`, offset: 0, limit: 900 }, { content: filler(rand, big ? 105_000 : 9_000 + Math.floor(rand() * 9_000), "  "), metadata: { language: "typescript", lineStart: 1 } }))
+        if (r === nReplies - 1) parts.push({ type: "text", text: `Subagent report ${t + 1} (turn ${k + 1}): three findings, no edits. The ${WORDS[t % WORDS.length]} is the one to fix first.` })
+        items.push({ type: "message", sessionID: child, data: { id: `msg_c${t}_as${n}`, type: "assistant", modelID: "md_probe", time: { created: t * 1000 + 10 + n * 2, completed: t * 1000 + 900 + n }, content: parts } })
+      }
+    }
+  }
+  return { items, root: ROOT, spawnTurns, bigThinkingTurn, bigChildTurn }
+}

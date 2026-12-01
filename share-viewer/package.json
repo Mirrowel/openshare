@@ -6,6 +6,7 @@
     "vendor": "node scripts/vendor-v2.mjs && node scripts/vendor-solid.mjs && bun install && node scripts/vendor-virtual-core.mjs && node scripts/link-vendor.mjs",
     "build": "node scripts/link-vendor.mjs && vite build && node scripts/build-themes.mjs",
     "typecheck": "bunx tsc --noEmit",
+    "test:viewer": "node scripts/probe/viewer-probe.mjs",
     "dev": "vite",
     "preview:tools": "vite --open /?preview",
     "vendor:check": "node scripts/vendor-v2.mjs --check && node scripts/vendor-virtual-core.mjs --check",
