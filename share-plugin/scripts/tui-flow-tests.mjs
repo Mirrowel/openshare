@@ -198,6 +198,10 @@ try {
   const homeDir = join(sandbox, "xdghome")
   mkdirSync(join(homeDir, "opencode"), { recursive: true })
   process.env.XDG_CONFIG_HOME = homeDir
+  // the engine's spool root for this process too: the dashboard reads the
+  // sync-state files the engine writes next to it, and the suite must never
+  // touch the user's own spool (the serve child gets the same path)
+  process.env.OPENSHARE_SPOOL_DIR = join(sandbox, "spool")
   // TUI presence -> manual mode on the server
   writeFileSync(join(projectDir, "tui.json"), JSON.stringify({ plugin: [join(ROOT, "dist", "tui.js").replace(/\\/g, "/")] }))
 
@@ -440,6 +444,7 @@ try {
       const { spoolDirFor } = await import(new URL("../dist/config.js", import.meta.url).href)
       const { currentConfig } = await import(new URL("../dist/share-flow.js", import.meta.url).href)
       const file18 = join(spoolDirFor(currentConfig()), `${sid}.sync-state.json`)
+      check("F18a0: the dashboard's sync-state dir is the engine's (sandboxed) spool", file18.startsWith(sandbox), file18)
       mkdirSync(dirname(file18), { recursive: true })
       const srv18 = { url: WORKER_URL, status: "live", mode: "live", watched: true, viewers: 1, intervalMs: 10000, baseMs: 10000, lastFlushAt: Date.now() - 2000, queued: false, pending: 0, pace: 2.5, hintMs: 500, paused: false, quotaUntil: null, socket: "ws", error: null, frozen: false, rev: 5, gov: { rows: 1240, fair: 8000, n: 7, budget: 70000 } }
       const publish18 = (gov) => writeFileSync(file18, JSON.stringify({ v: 1, sessionID: sid, status: "live", busy: true, at: Date.now(), servers: [{ ...srv18, gov }] }))

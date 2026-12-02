@@ -42,13 +42,13 @@
 //  - The plugin strips this key from everything it syncs — the write
 //    secret must never reach viewers.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { createHash, randomBytes } from "node:crypto"
 import { isAbsolute, join } from "node:path"
 import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOverrides, loadConfig, resolveShareMode, spoolDirFor, URL_FILE_NONE, resolveServer, saveServerToken, saveShareOverrides, type ShareConfig, type ShareMode, type ServerEntry } from "./config.js"
 import { resolveFor } from "./share-settings.js"
-import { syncStateOf, type SyncGov, type SyncServerState, type SyncState } from "./sync-state.js"
+import { syncStateOf, type SyncGov, type SyncServerState } from "./sync-state.js"
 import { pairPromptID, promptChanged, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, itemTombstone, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
 import { isV2Page, walkMessagePages } from "./backfill-pages.js"
@@ -1519,6 +1519,7 @@ export function createEngine(deps: EngineDeps): Engine {
       for (const r of st.remotes.values()) r.serverPaused = undefined
     }
     st.paused = nextPaused
+    schedulePublish(st)
     // the gate transition is handled BEFORE the opts-unchanged
     // short-circuit: the resolved pause can change through the config
     // tier while the binding opts stay identical, and that path used to
@@ -1833,6 +1834,7 @@ export function createEngine(deps: EngineDeps): Engine {
 
   const scheduleReconnect = (st: SessionState, r: RemoteState) => {
     if (st.closed || r.reconnectTimer) return
+    schedulePublish(st)
     // jitter (±20%) so fan-out remotes and multiple sessions never sync
     // their retry storms onto the same second
     const wait = Math.max(250, Math.round(r.backoff * (0.8 + Math.random() * 0.4)))
@@ -2045,6 +2047,7 @@ export function createEngine(deps: EngineDeps): Engine {
     r.unwatchTimer = setTimeout(() => {
       r.unwatchTimer = null
       r.watched = false
+      schedulePublish(st)
       if (debugEvents) log(`viewers: 0 on ${r.url.slice(0, 24)} - unwatched cadence`)
       if (st.closed) return
       st.hintOn = cfg.hints && [...st.remotes.values()].some((x) => x.watched)
@@ -2105,7 +2108,17 @@ export function createEngine(deps: EngineDeps): Engine {
     }, wait)
   }
 
+  // every frame can move the published facts (an ack's viewers, a nack's
+  // pause or freeze, a refused handshake): one funnel, content-compared
   const handleFrame = async (st: SessionState, r: RemoteState, frame: Record<string, unknown>) => {
+    try {
+      await handleFrameInner(st, r, frame)
+    } finally {
+      schedulePublish(st)
+    }
+  }
+
+  const handleFrameInner = async (st: SessionState, r: RemoteState, frame: Record<string, unknown>) => {
     if (frame.op === "viewers") {
       setViewers(st, r, Number(frame.n), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
       return
@@ -2685,8 +2698,9 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       const body = (await res.json().catch(() => ({}))) as { rev?: number; pace?: unknown; gov?: unknown }
       r.ackedRev = body.rev ?? r.ackedRev
+      // the HTTP path authenticates with the share secret, never as the
+      // admin: its acks carry no operator numbers
       applyPace(st, r, body.pace)
-      noteGov(r, body.gov)
       schedulePublish(st)
     }
     // retire EXACTLY what this run sent: a concurrent flush may have
@@ -2768,6 +2782,7 @@ export function createEngine(deps: EngineDeps): Engine {
       if (w < wait) wait = w
     }
     if (!Number.isFinite(wait)) return
+    schedulePublish(st)
     st.timer = setTimeout(() => {
       st.timer = null
       if (debugEvents) log(`flush timer fired sid=${st.sid.slice(0, 18)} queue=${st.queue.size} remotes=${st.remotes.size}`)
@@ -3195,32 +3210,35 @@ export function createEngine(deps: EngineDeps): Engine {
   const syncStatePath = (st: SessionState) => join(spoolRoot, `${st.sid}.sync-state.json`)
   const syncStateBody = (st: SessionState): string => {
     const servers: SyncServerState[] = [...st.remotes.values()].map((r) => {
-      const watched = r.watched && r.viewers > 0
-      const raw = watched ? cfg.debounceMs : cfg.syncMode === "turn" ? null : cfg.unwatchedDebounceMs
-      const intervalMs = raw === null ? null : paced(st.busy ? raw : cfg.debounceMs, r, watched || !st.busy ? "liveMaxMs" : "unwatchedMaxMs")
+      // the same interval the flush scheduler uses (null = nothing is
+      // scheduled mid-turn), so the chip's countdown never disagrees with it
+      const event = eventInterval(st, r)
+      // a socket object that is neither ready nor connecting is a dead one
+      // waiting out its reconnect backoff; no object at all is the HTTP
+      // path (or a deliberate turn-mode drop)
+      const socket = r.wsReady ? "ws" : r.connecting ? "connecting" : r.ws ? "down" : "http"
+      const parkUntil = r.quotaUntil ?? null
       return {
         url: r.url,
         status: st.status,
-        mode: cfg.syncMode,
-        watched,
+        watched: r.viewers > 0,
         viewers: r.viewers,
-        intervalMs,
-        baseMs: raw ?? cfg.unwatchedDebounceMs,
+        intervalMs: Number.isFinite(event) ? event : null,
         lastFlushAt: r.lastFlushAt || null,
         queued: st.queue.size > 0,
         pending: r.pending.filter((f) => !f.sent).length,
         pace: policyOf(r.url).pace.factor,
         hintMs: st.hintOn && cfg.hints ? st.hintMs : null,
-        paused: !!st.paused,
-        quotaUntil: r.quotaUntil ?? null,
-        socket: r.wsReady ? "ws" : r.connecting || r.ws ? "connecting" : "http",
+        paused: !!st.paused || !!r.pausedRemote,
+        parkUntil,
+        park: !parkUntil ? null : r.fairRemote ? "fair" : "quota",
+        socket: socket as "ws" | "http" | "down" | "connecting",
         error: r.collided ?? st.lastError ?? null,
         frozen: !!r.frozenRemote,
-        rev: r.ackedRev,
         gov: r.gov ?? null,
       }
     })
-    return JSON.stringify(syncStateOf({ sessionID: st.sid, status: st.status, busy: st.busy, servers }, 0))
+    return JSON.stringify(syncStateOf({ sessionID: st.sid, servers }, 0))
   }
   const publishSyncState = (st: SessionState) => {
     if (st.closed) return
@@ -3231,10 +3249,14 @@ export function createEngine(deps: EngineDeps): Engine {
       return
     }
     if (body === st.lastSyncState) return
-    st.lastSyncState = body
     try {
       mkdirSync(spoolRoot, { recursive: true })
-      writeFileSync(syncStatePath(st), JSON.stringify({ ...JSON.parse(body), at: Date.now() }))
+      // written beside the real file and renamed over it: the TUI's 1s
+      // poller never reads a half-written body
+      const path = syncStatePath(st)
+      writeFileSync(`${path}.tmp`, JSON.stringify({ ...JSON.parse(body), at: Date.now() }))
+      renameSync(`${path}.tmp`, path)
+      st.lastSyncState = body
     } catch (e) {
       if (!st.syncStateWarned) {
         st.syncStateWarned = true
@@ -3258,13 +3280,13 @@ export function createEngine(deps: EngineDeps): Engine {
       rmSync(syncStatePath(st), { force: true })
     } catch {}
   }
-  /** The operator numbers ride an ack/init-ok the server already sends;
-   * present only when the socket authenticated with the admin token. */
+  /** The operator numbers ride a socket ack/init-ok the server already
+   * sends; present only when that socket authenticated with the admin
+   * token, so an ack without them (the token changed) clears the old ones. */
   const noteGov = (r: RemoteState, raw: unknown) => {
-    if (!raw || typeof raw !== "object") return
-    const g = raw as Record<string, unknown>
-    const gov: SyncGov = { rows: Number(g.rows) || 0, fair: Number(g.fair) || 0, n: Number(g.n) || 1, budget: Number(g.budget) || 0 }
-    r.gov = gov.rows || gov.fair || gov.budget ? gov : undefined
+    const g = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined
+    const gov: SyncGov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0 }
+    r.gov = g && (gov.rows || gov.fair || gov.budget) ? gov : undefined
   }
   // Wave 3 preflight counts: the module-level accessor delegates here
   statsProvider = (sid: string) => {
@@ -4759,6 +4781,7 @@ export function createEngine(deps: EngineDeps): Engine {
               r.ws?.close()
             } catch {}
           }
+          clearSyncState(st)
         }
       },
     },

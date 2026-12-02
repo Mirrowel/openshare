@@ -1332,8 +1332,10 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
 
     // live sync facts: the engine's published state for the root session
     // (children share their parent's engine state), read once on open
+    // the engine's published state, read once for this dialog open (the
+    // sync row, the budget row and the notes below all come from it)
+    const sync = binding?.url ? readSyncState(spoolDirFor(cfg), root) : undefined
     if (binding?.url) {
-      const sync = readSyncState(spoolDirFor(cfg), root)
       const srv = sync?.servers.find((s) => s.url === scopeServer) ?? sync?.servers[0]
       rows.push({
         title: "Sync",
@@ -1348,7 +1350,7 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
           title: "Server budget",
           value: "__gov",
           disabled: true,
-          description: `${srv.gov.rows.toLocaleString()} / ${srv.gov.fair.toLocaleString()} rows today · ${srv.gov.n} active · pace ×${srv.pace < 10 ? srv.pace.toFixed(1) : Math.round(srv.pace)}`,
+          description: `${srv.gov.rows.toLocaleString("en-US")} / ${srv.gov.fair.toLocaleString("en-US")} rows today · ${srv.gov.n} active · pace ×${srv.pace < 10 ? srv.pace.toFixed(1) : Math.round(srv.pace)}`,
           help: GOV_HELP(srv.gov),
         })
       }
@@ -1452,23 +1454,26 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
         help: `Choose per run: DELETE every page server-side (links stop working — final "gone" state), or LEAVE AS-IS (stop updating; pages stay readable until their TTL — a frozen snapshot).\n\nURLs:\n${live.map((b) => b.url).join("\n")}\n\nSharing again later always creates fresh page(s) with new URLs.`,
       })
     }
-    if (binding?.lastError || binding?.ttlClamped) {
-      const syncNotes = live
-        .map((b) => readSyncState(spoolDirFor(cfg), root)?.servers.find((s) => s.url === b.server))
-        .filter((s) => s?.quotaUntil && (s.quotaUntil as number) > Date.now())
-        .map((s) => `${hostOf(s!.url)}: over today's row share - persisting again at ${new Date(s!.quotaUntil as number).toISOString().slice(11, 16)} UTC (live viewers unaffected)`)
-      const bits: string[] = [...syncNotes]
-      if (binding?.ttlClamped) bits.push(`TTL clamped ${binding.ttlClamped.requested}h -> ${binding.ttlClamped.effective}h by server/token policy`)
-      if (binding?.lastError) bits.push(`last share error: ${binding.lastError}`)
-      if (bits.length)
-        rows.push({
-          title: "Share status notes",
-          value: "__notes",
-          description: bits[0].slice(0, 60),
-          disabled: true,
-          help: `Engine-recorded notes for this session's share(s):\n\n${bits.join("\n")}\n\nThe clamp note appears when the server or your token's policy reduced a requested TTL. The error note is the engine's last create/attach refusal (quota, freeze, rate limit) - it clears on the next successful sync. The row-share note appears while the server's write governor holds this share's writes back until a retry time.`,
-        })
-    }
+    // a write hold-back (the day's quota, or this share's fair row share) is
+    // a standing state the engine publishes; it needs no binding error
+    const syncNotes = live
+      .flatMap((b) => sync?.servers.filter((s) => s.url === b.server) ?? [])
+      .filter((s) => s.parkUntil && s.parkUntil > Date.now())
+      .map((s) => {
+        const at = new Date(s.parkUntil as number).toISOString().slice(11, 16)
+        return `${hostOf(s.url)}: ${s.park === "fair" ? `over today's row share - persisting again at ${at} UTC` : `parked - the server's daily write quota is exhausted, back ${at} UTC`} (live viewers unaffected)`
+      })
+    const bits: string[] = [...syncNotes]
+    if (binding?.ttlClamped) bits.push(`TTL clamped ${binding.ttlClamped.requested}h -> ${binding.ttlClamped.effective}h by server/token policy`)
+    if (binding?.lastError) bits.push(`last share error: ${binding.lastError}`)
+    if (bits.length)
+      rows.push({
+        title: "Share status notes",
+        value: "__notes",
+        description: bits[0].slice(0, 60),
+        disabled: true,
+        help: `Engine-recorded notes for this session's share(s):\n\n${bits.join("\n")}\n\nThe clamp note appears when the server or your token's policy reduced a requested TTL. The error note is the engine's last create/attach refusal (quota, freeze, rate limit) - it clears on the next successful sync. The hold-back notes appear while the server's write governor keeps this share's writes waiting (its fair row share, or the day's quota); nothing is lost, the plugin keeps queueing.`,
+      })
     return rows
   }
 

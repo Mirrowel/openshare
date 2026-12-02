@@ -27,8 +27,9 @@ export type ChipState = {
   /** undefined: the session is not shared (or archived) - no chip line */
   status: "live" | undefined
   /** some live-bound server's page died: the click opens the share manager
-   *  instead of copying a dead link */
+   * instead of copying a dead link */
   anyGone: boolean
+  /** the chip's text after the dot glyph (each host's chip draws the dot) */
   label: string
   url?: string
 }
@@ -40,7 +41,7 @@ export function chipState(info: SessionInfo | undefined, sid: string): ChipState
   // gone detection: any live-bound server whose page died server-side
   const anyGone = live.filter((b) => b.id && b.server).some((b) => goneVerdict(sid, b.server, b.id)?.status === "gone")
   const multi = live.length > 1 ? `·${live.length} ` : ""
-  const label = anyGone ? "⊘ re:share — gone (removed/expired) — click to fix" : `◉ re:share ${multi}— click to copy link`
+  const label = anyGone ? "re:share — gone (removed/expired) — click to fix" : `re:share ${multi}— click to copy link`
   return { status: "live", anyGone, label, url: binding.url }
 }
 

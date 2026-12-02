@@ -884,7 +884,7 @@ try {
     // operator numbers come from the worker's governor; Bun has none
     check(
       "M8: operator numbers reach the file through the admin token (worker) or stay absent (Bun)",
-      process.env.OPENSHARE_MATRIX_BACKEND === "bun"
+      (process.env.OPENSHARE_MATRIX_BACKEND ?? process.env.OPENSHARE_BACKEND) === "bun"
         ? st8.servers[0].gov === null
         : st8.servers[0].gov?.budget > 0 && typeof st8.servers[0].gov.rows === "number" && typeof st8.servers[0].gov.fair === "number",
       JSON.stringify(st8.servers[0].gov),
@@ -898,7 +898,7 @@ try {
       setTimeout(() => reject(new Error("M8 viewer open timeout")), 8000)
     })
     const watched8 = await waitFor(() => { const s = read8(); return s?.servers[0]?.watched === true ? s : false }, "M8: a viewer makes the share watched", 15000)
-    check("M8: a viewer attaching flips the state to watched with hints on", watched8.servers[0].viewers >= 1 && watched8.servers[0].hintMs > 0 && watched8.servers[0].mode === "live", JSON.stringify(watched8.servers[0]))
+    check("M8: a viewer attaching flips the state to watched with hints on and a live interval", watched8.servers[0].viewers >= 1 && watched8.servers[0].hintMs > 0 && watched8.servers[0].intervalMs > 0, JSON.stringify(watched8.servers[0]))
     await sleepAsync(2500) // the join flush lands and is acked; then nothing moves
     const idle8 = statSync(file8).mtimeMs
     await sleepAsync(2500)

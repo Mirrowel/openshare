@@ -1059,9 +1059,25 @@ export class ShareDO {
    * share count and the account's budget are operator data, so a plain
    * user token never receives them. Rides the ack the apply answers
    * anyway - no request of its own. */
-  govInfo(fair) {
+  /** The governor's view for a handshake: its persisted state (an evicted
+   * object wakes with the constructor's defaults) and the cached advice.
+   * Read-only - a handshake never restores memory, registers the share or
+   * writes anything; the next apply does. */
+  async handshakeGov() {
+    const now = Date.now()
+    const meta = (await this.state.storage.get("meta")) ?? {}
+    const state = restoreGovern(meta, Math.floor(now / DAY_MS), now)
+    if (!this.advice || now - this.advice.at > PACE_ADVICE_TTL_MS) {
+      let n = 1
+      try {
+        const a = await this.env.SHARE_INDEX.get("pace-advice", { type: "json", cacheTtl: 120 })
+        if (a && Number(a.n) >= 1) n = Number(a.n)
+      } catch {}
+      this.advice = { n, at: now }
+    }
     const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
-    return { rows: Math.round(this.govCtxRows ?? 0), fair: Math.round(fair), n: this.advice?.n ?? 1, budget, factor: this.factor }
+    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget }
+    return { factor: state.factor, gov }
   }
 
 
@@ -1339,10 +1355,11 @@ export class ShareDO {
       this.saveState(ws, st)
       // auth mirrors what we just stored (the DO builds a gate only from
       // a full non-empty pair)
-      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), ...(root ? { gov: this.govInfo((await this.governCtx({})).fair) } : {}) })
+      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), ...(root ? { gov: (await this.handshakeGov()).gov } : {}) })
     }
     if (frame.attach) {
       const ident = await this.socketIdentity(st.token)
+      const hs = await this.handshakeGov()
       // explicit per-session TTL override changing mid-life: clamp it
       // exactly like create (server cap + the token's max). ident already
       // resolved the token's limits - no create-check (it burns a
@@ -1385,8 +1402,8 @@ export class ShareDO {
         paused: r.paused === true,
         viewers: this.viewerCount(),
         joins: this.viewerJoins ?? 0,
-        pace: paceAdvice(this.factor),
-        ...(ident.root ? { gov: this.govInfo((await this.governCtx({})).fair) } : {}),
+        pace: paceAdvice(hs.factor),
+        ...(ident.root ? { gov: hs.gov } : {}),
       })
     }
     send({ op: "init", ok: false, error: "init needs create|attach" })
@@ -2556,7 +2573,7 @@ export class ShareDO {
     // `paused` rides every ack: a steady-state socket never re-inits, so
     // an out-of-band unpause (the osh console, a PATCH) would otherwise
     // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace, ...(body.root ? { gov: this.govInfo(gov.fair) } : {}) }]
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace, ...(body.root ? { gov: { rows: Math.round(meta.govRows ?? 0), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY) } } : {}) }]
   }
 
   /** One-time session summaries for shares created before summaries were

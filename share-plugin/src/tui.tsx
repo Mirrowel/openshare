@@ -10,7 +10,7 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { ClientApi } from "./core.js"
 import { registerCommands, buildShareCommand } from "./commands.js"
-import { createSidebarSlot, dbgLog, dbg, toggleChip } from "./sidebar.js"
+import { createSidebarSlot, dbgLog, dbg, dotColor, toggleChip } from "./sidebar.js"
 import { createV2SidebarChip } from "./sidebar-v2.js"
 import { showAlertMenu, showConfirmMenu, showMenuOnce, showPromptOnce, showSizePickerOnce, toMenuOptions, tuiDebug, MenuDialog, InfoDialog, PromptDialog, SizePickerDialog } from "./dialogs.js"
 import { clampHeightPercent, kvHeightPercentOf, kvWidthOf } from "./ui-prefs.js"
@@ -321,4 +321,4 @@ export default { id: "openshare", tui, setup: createV2TuiSetup() }
 // Test hooks for the in-process reactivity rig (scripts/tui-reactivity-smoke.mjs):
 // the real compiled dialogs driven against the real @opentui renderer, the way
 // the family plugins verify theirs. Nothing here runs in production paths.
-export const __testInternals = { MenuDialog, InfoDialog, PromptDialog, SizePickerDialog, createV2SidebarChip, createSidebarSlot, toggleChip }
+export const __testInternals = { MenuDialog, InfoDialog, PromptDialog, SizePickerDialog, createV2SidebarChip, createSidebarSlot, toggleChip, dotColor }

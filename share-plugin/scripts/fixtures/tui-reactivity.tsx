@@ -338,12 +338,12 @@ export async function verifyV1SidebarChip(): Promise<void> {
   const SID = "ses_chip1"
   const file = join(dir, `${SID}.sync-state.json`)
   const base = {
-    url: "http://127.0.0.1:9", status: "live", mode: "live", watched: true, viewers: 1, intervalMs: 10000, baseMs: 10000,
-    lastFlushAt: Date.now() - 2000, queued: true, pending: 0, pace: 1, hintMs: 500, paused: false, quotaUntil: null,
-    socket: "ws", error: null, frozen: false, rev: 1, gov: null,
+    url: "http://127.0.0.1:9", status: "live", watched: true, viewers: 1, intervalMs: 10000,
+    lastFlushAt: Date.now() - 2000, queued: true, pending: 0, pace: 1, hintMs: 500, paused: false, parkUntil: null, park: null,
+    socket: "ws", error: null, frozen: false, gov: null,
   }
   const publish = (servers: unknown[]) => {
-    writeFileSync(file, JSON.stringify({ v: 1, sessionID: SID, status: "live", busy: true, at: Date.now(), servers }))
+    writeFileSync(file, JSON.stringify({ v: 1, sessionID: SID, at: Date.now(), servers }))
     const later = new Date(Date.now() + 5000)
     utimesSync(file, later, later)
   }
@@ -375,12 +375,20 @@ export async function verifyV1SidebarChip(): Promise<void> {
     if (!expanded.includes("▾")) throw new Error(`an expanded chip still shows the collapsed arrow: ${JSON.stringify(expanded)}`)
     app.renderer.destroy()
     // unwatched: the watched line is gone, the open flag survives a remount
-    publish([{ ...base, watched: false, viewers: 0, intervalMs: 240000, baseMs: 240000, hintMs: null }])
+    publish([{ ...base, watched: false, viewers: 0, intervalMs: 240000, hintMs: null }])
     const again = await mount(() => slot.slots.sidebar_title(ctx, { session_id: SID, title: "Chip" }))
     const unwatched = (again.captureCharFrame() as string).split("\n").map((line) => line.trimEnd()).join("\n")
     if (unwatched.includes("watched")) throw new Error(`an unwatched share still shows the watched line: ${JSON.stringify(unwatched)}`)
     if (!unwatched.includes("every 4m")) throw new Error(`the unwatched interval is not shown: ${JSON.stringify(unwatched)}`)
     again.renderer.destroy()
+    // the dot: a dead server is red even while another server is paused
+    // (red outranks the pause warning); a governor stretch is blue
+    const themeNow = { text: "#fff", textMuted: "#888", success: "#0f0", error: "#f00", warning: "#ff0", info: "#0ff" }
+    const dot = (servers: unknown[]) => __testInternals.dotColor({ v: 1, sessionID: SID, at: 0, servers } as never, false, themeNow)
+    if (dot([{ ...base }, { ...base, url: "http://127.0.0.1:8", paused: true }, { ...base, url: "http://127.0.0.1:7", socket: "down" }]) !== "#f00") throw new Error("a dead server is not red")
+    if (dot([{ ...base }, { ...base, url: "http://127.0.0.1:8", paused: true }]) !== "#ff0") throw new Error("a paused server is not warning")
+    if (dot([{ ...base, pace: 2.5 }]) !== "#0ff") throw new Error("a governor stretch is not blue")
+    if (dot([base]) !== "#0f0") throw new Error("a healthy share is not green")
     setSession(undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })

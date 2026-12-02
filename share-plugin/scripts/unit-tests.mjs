@@ -466,50 +466,57 @@ try {
 
 // sync-state: the TUI's readers over the engine's published file (pure)
 try {
-  const { toneOf, serverLines, syncLine, syncSummary, readSyncState, isSyncState } = await import(pathToFileURL(join(here(".."), "dist", "sync-state.js")).href)
+  const { toneOf, serverLines, syncLine, syncSummary, readSyncState, parseSyncState, chipLines } = await import(pathToFileURL(join(here(".."), "dist", "sync-state.js")).href)
   const dir = mkdtempSync(join(tmpdir(), "osh-syncstate-"))
-  const base = { url: "http://s", status: "live", mode: "live", watched: false, viewers: 0, intervalMs: 240000, baseMs: 240000, lastFlushAt: 1000, queued: false, pending: 0, pace: 1, hintMs: null, paused: false, quotaUntil: null, socket: "ws", error: null, frozen: false, rev: 1, gov: null }
-  const state = (servers) => ({ v: 1, sessionID: "s1", status: "live", busy: true, at: 0, servers })
+  const base = { url: "http://s", status: "live", watched: false, viewers: 0, intervalMs: 240000, lastFlushAt: 1000, queued: false, pending: 0, pace: 1, hintMs: null, paused: false, parkUntil: null, park: null, socket: "ws", error: null, frozen: false, gov: null }
+  const state = (servers) => ({ v: 1, sessionID: "s1", at: 0, servers })
   const lines = (s, now = 5000) => serverLines(s, now).map((l) => l.text)
-
-  let ok = true
-  const check = (name, cond, detail) => { console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || detail === undefined ? "" : ` :: ${detail}`}`); if (!cond) { ok = false; failures.push(`sync-state: ${name}`) } }
+  const T0 = Date.parse("2026-12-02T18:00:00Z")
+  const check = (name, cond, detail) => {
+    console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || detail === undefined ? "" : ` :: ${detail}`}`)
+    if (!cond) failures.push(name)
+  }
 
   check("tone: a quiet share is green", toneOf(state([base])) === "green")
   check("tone: a stretched pace is blue", toneOf(state([{ ...base, pace: 2.5 }])) === "blue")
-  check("tone: the quota park is blue", toneOf(state([{ ...base, quotaUntil: 999999 }])) === "blue")
+  check("tone: a write hold-back is blue while it lasts, green once expired", toneOf(state([{ ...base, parkUntil: T0 + 60000, park: "fair" }]), T0) === "blue" && toneOf(state([{ ...base, parkUntil: T0 - 60000, park: "fair" }]), T0) === "green")
   check("tone: an error outranks the governor", toneOf(state([{ ...base, pace: 3, error: "init refused" }])) === "red")
   check("tone: an unreachable server is red", toneOf(state([{ ...base, socket: "down" }])) === "red")
+  check("tone: a turn that ended in an error is red", toneOf(state([{ ...base, status: "error" }])) === "red")
   check("tone: red on any server outranks blue on another", toneOf(state([{ ...base, pace: 4 }, { ...base, frozen: true }])) === "red")
   check("tone: no state reads green (nothing to alarm about)", toneOf(undefined) === "green")
 
   const quiet = lines(base)
   check("lines: an unwatched share shows no watched line and no hints", !quiet.some((l) => /watched|hints/.test(l)), JSON.stringify(quiet))
   check("lines: idle sync line names the interval and the last sync", quiet.some((l) => l === "last sync 4s ago - every 4m"), JSON.stringify(quiet))
-  const watched = lines({ ...base, watched: true, viewers: 2, intervalMs: 10000, baseMs: 10000, queued: true, lastFlushAt: 8000, hintMs: 500 }, 15000)
+  const watched = lines({ ...base, watched: true, viewers: 2, intervalMs: 10000, queued: true, lastFlushAt: 8000, hintMs: 500 }, 15000)
   check("lines: a watched share shows its viewers, a countdown and hints", watched.includes("watched - 2 viewers") && watched.includes("next sync in 3s - every 10s") && watched.includes("live hints on"), JSON.stringify(watched))
-  const turn = lines({ ...base, mode: "turn", intervalMs: null, queued: true })
+  const turn = lines({ ...base, intervalMs: null, queued: true })
   check("lines: turn mode says so instead of an interval", turn.includes("syncs at turn end"), JSON.stringify(turn))
   const paced = lines({ ...base, pace: 4.25 }, 5000)
-  check("lines: the governor's stretch is spelled out", paced.some((l) => l === "server load x4.3 - sync stretched") && paced.every((l) => !/AKIA/.test(l)), JSON.stringify(paced))
-  const parked = lines({ ...base, quotaUntil: Date.parse("2026-12-03T00:00:00Z") }, Date.parse("2026-12-02T18:00:00Z"))
-  check("lines: the quota park names its return time in UTC", parked.some((l) => l === "parked - server quota, back 00:00 UTC") && !parked.some((l) => /server load/.test(l)), JSON.stringify(parked))
+  check("lines: the governor's stretch is spelled out", paced.some((l) => l === "server load x4.3 - sync stretched"), JSON.stringify(paced))
+  const parked = lines({ ...base, parkUntil: Date.parse("2026-12-03T00:00:00Z"), park: "quota" }, T0)
+  check("lines: the quota park names its return time in UTC and hides the stretch line", parked.some((l) => l === "parked - server quota, back 00:00 UTC") && !parked.some((l) => /server load/.test(l)), JSON.stringify(parked))
+  const fair = lines({ ...base, parkUntil: Date.parse("2026-12-02T18:30:00Z"), park: "fair" }, T0)
+  check("lines: a fair-share hold-back is not called a quota park", fair.includes("over today's row share - persisting again at 18:30 UTC"), JSON.stringify(fair))
   const gov = { rows: 1240, fair: 8000, n: 7, budget: 70000 }
   check("lines: the operator line appears only with operator numbers", lines({ ...base, gov: null }).every((l) => !/^server \d/.test(l)) && lines({ ...base, gov }).includes("server 1,240 / 8,000 rows today - 7 active shares - budget 70k"), JSON.stringify(lines({ ...base, gov })))
-  const trouble = lines({ ...base, error: "init refused: frozen", socket: "down" })
-  check("lines: problems lead the block", trouble[0] === "! init refused: frozen" && trouble[1] === "! server unreachable - retrying", JSON.stringify(trouble))
+  const trouble = lines({ ...base, error: "init refused: frozen", socket: "down", status: "error" })
+  check("lines: problems lead the block", trouble[0] === "! the last turn ended in an error" && trouble[1] === "! init refused: frozen" && trouble[2] === "! server unreachable - retrying", JSON.stringify(trouble))
+  check("lines: a paused server's sync line carries the warning tone", serverLines({ ...base, paused: true }, 0).some((l) => l.text === "paused - nothing is sent" && l.tone === "warning"))
   check("sync line: paused says nothing is sent", syncLine({ ...base, paused: true }, 0) === "paused - nothing is sent")
+  check("chip: no state explains itself; several servers get a label each", chipLines(undefined, 0)[0].text.startsWith("no sync info yet") && chipLines(state([{ ...base, url: "http://a.example" }, { ...base, url: "http://b.example" }]), 5000).map((l) => l.text).join("|").includes("a.example|last sync 4s ago - every 4m|b.example|"), JSON.stringify(chipLines(state([{ ...base, url: "http://a.example" }, { ...base, url: "http://b.example" }]), 5000)))
 
   const summaryCfg = { syncMode: "live", debounceMs: 10000, unwatchedDebounceMs: 240000, hints: true }
   check("summary: watched with a stretched pace", syncSummary({ ...base, watched: true, viewers: 1, pace: 2 }, summaryCfg) === "watched · 1 viewer · every 4m · stretched ×2.0", syncSummary({ ...base, watched: true, viewers: 1, pace: 2 }, summaryCfg))
-  check("summary: unwatched turn mode", syncSummary({ ...base, mode: "turn", intervalMs: null }, summaryCfg) === "unwatched · syncs at turn end")
+  check("summary: a hold-back while it lasts, nothing once expired", syncSummary({ ...base, parkUntil: T0 + 1000, park: "fair" }, summaryCfg, T0).endsWith("· over its row share") && syncSummary({ ...base, parkUntil: T0 - 1000, park: "fair" }, summaryCfg, T0) === "unwatched · every 4m")
+  check("summary: turn mode", syncSummary({ ...base, intervalMs: null }, summaryCfg) === "unwatched · syncs at turn end")
   check("summary: no state", syncSummary(undefined, summaryCfg) === "no sync info yet")
 
   check("file: absent reads as no state", readSyncState(dir, "s1") === undefined)
   writeFileSync(join(dir, "s1.sync-state.json"), JSON.stringify(state([{ ...base, watched: true }])))
   check("file: a published state reads back", readSyncState(dir, "s1")?.servers[0]?.watched === true)
-  writeFileSync(join(dir, "s2.sync-state.json"), JSON.stringify({ v: 2, servers: [] }))
-  check("file: a foreign version is ignored", readSyncState(dir, "s2") === undefined && isSyncState({ v: 2, servers: [] }) === false)
+  check("file: a foreign version or a torn body is ignored", parseSyncState(JSON.stringify({ v: 2, servers: [] })) === undefined && parseSyncState("{ not json") === undefined)
   rmSync(dir, { recursive: true, force: true })
 } catch (e) {
   console.log("FAIL sync-state block:", String(e.message || e))
