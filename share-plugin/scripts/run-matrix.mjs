@@ -284,6 +284,12 @@ try {
 } finally {
   if (worker?.kill) worker.kill()
   await new Promise((resolve) => setTimeout(resolve, 300))
+  // the driver's own sandbox (wrangler state, the shared Bun db): a run
+  // leaked one per invocation. A file the killed backend still holds
+  // keeps the directory; the next run does not depend on it being gone
+  try {
+    rmSync(sandbox, { recursive: true, force: true })
+  } catch {}
 }
 // On Linux the killed workers leave orphaned esbuild/workerd grandchildren
 // holding the stdio pipes open; the event loop never drains and the CI step
