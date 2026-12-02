@@ -2440,9 +2440,8 @@ export class ShareDO {
     // into meta.private and reach only AUTHENTICATED viewers via the
     // envelope's private block. A pmeta tombstone drops that session's
     // entry. Storage stays capped (few hundred bytes per session).
-    let privateDirty = false
     const priv = meta.private && typeof meta.private === "object" ? { ...meta.private } : {}
-      const rest = []
+    const rest = []
     const summaries = meta.summaries && typeof meta.summaries === "object" ? { ...meta.summaries } : {}
     let summariesDirty = false
     for (const raw of body.data ?? []) {
@@ -2457,7 +2456,6 @@ export class ShareDO {
           }
           priv[sid] = clean
         }
-        privateDirty = true
         continue
       }
       rest.push(it)
@@ -2465,9 +2463,13 @@ export class ShareDO {
       // parent/model per session, stamped at write so /meta never scans
       if (it.type === "session" && it.data && typeof it.data === "object") {
         const sid = it.sessionID ?? it.data.id ?? ""
-        if (it.del && sid) { delete summaries[sid]; summariesDirty = true }
-        else if (sid) {
-          summaries[sid] = {
+        if (it.del && sid) {
+          if (summaries[sid]) {
+            delete summaries[sid]
+            summariesDirty = true
+          }
+        } else if (sid) {
+          const next = {
             // a sticky custom title overrides the root session's title in
             // listings (admin/CLI) the same way it does on the page
             title: sid === meta.sessionID && meta.title ? meta.title.slice(0, 200) : typeof it.data.title === "string" ? it.data.title.slice(0, 200) : "",
@@ -2477,11 +2479,16 @@ export class ShareDO {
             version: typeof it.data.version === "string" ? it.data.version : "",
             updated: Date.now(),
           }
-          summariesDirty = true
+          // a re-sent session item with the same facts is not a change
+          if (!sameSummary(summaries[sid], next)) {
+            summaries[sid] = next
+            summariesDirty = true
+          }
         }
       }
     }
-    if (privateDirty) meta.private = priv // rides the single meta write below
+    const privChanged = JSON.stringify(priv) !== JSON.stringify(meta.private && typeof meta.private === "object" ? meta.private : {})
+    if (privChanged) meta.private = priv // rides the single meta write below
     for (const it of rest) {
       const key = itemKey(it)
       if (!key) continue
@@ -2494,10 +2501,35 @@ export class ShareDO {
         ops.set(shard, { shard, it, del: !!it.del })
       }
     }
+    // An item the share already holds byte for byte is not a write. Every
+    // plugin activation backfills the whole session and a lost ack replays
+    // its chunk, so without this a re-attach cost one row per message and a
+    // full refold on every open viewer. Skipped ops still fold the index
+    // (a tuple can be missing while its row is not). A deleted message id
+    // is final on both hosts, so a stale replay of one stays dead.
+    const stored = new Map()
+    const opKeys = [...ops.keys()]
+    for (let i = 0; i < opKeys.length; i += 128) {
+      for (const [k, v] of await this.state.storage.get(opKeys.slice(i, i + 128))) stored.set(k, v)
+    }
+    for (const op of ops.values()) {
+      const s = stored.get(op.shard)
+      if (!s || typeof s !== "object") continue
+      if (s.d === 1) {
+        // a stale upsert of a deleted message, or the same tombstone again
+        if (op.del || op.it.type === "message") {
+          op.skip = true
+          if (!op.del) op.dead = true // never folded back into the index
+        }
+      } else if (!op.del && sameItem(s.i, op.it)) {
+        op.skip = true
+      }
+    }
     const puts = new Map()
     const hardDels = []
     const cascadePrefixes = []
     for (const op of ops.values()) {
+      if (op.skip) continue
       // both shapes carry the tombstone item: full renders skip d-rows,
       // delta readers re-emit the tombstone verbatim
       puts.set(op.shard, op.del ? { d: 1, r: rev, i: op.it } : { r: rev, i: op.it })
@@ -2522,7 +2554,8 @@ export class ShareDO {
     // fair share with slack, a frame carrying items is refused until a
     // retry (a status-only frame is one meta row and always lands)
     const gov = await this.governCtx(meta)
-    if (overFair(gov.rows, gov.fair, ops.size > 0)) {
+    const statusChanged = !!body.status && STATUSES.has(body.status) && body.status !== (meta.status ?? "live")
+    if (puts.size && overFair(gov.rows, gov.fair, true)) {
       return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]
     }
     let rowWrites = 1 // the meta write below
@@ -2536,8 +2569,7 @@ export class ShareDO {
     // row is written only when the fold changed something structural
     // (membership, role, tools, preview, a size drift past the
     // threshold): a streaming message's byte count otherwise rewrites a
-    // whole session's index every flush. A frame carrying a status is a
-    // turn boundary and lands the exact sizes.
+    // whole session's index every flush.
     const touched = new Set()
     for (const op of ops.values()) {
       if (op.it?.type !== "message") continue
@@ -2548,7 +2580,7 @@ export class ShareDO {
     // or the plugin's own mark on the last chunk of a boundary that
     // spanned several chunks (the status changed on the first). A status
     // repeated on every chunk of one flush is not a boundary per chunk.
-    const settle = body.settle === true || (!!body.status && STATUSES.has(body.status) && body.status !== (meta.status ?? "live"))
+    const settle = body.settle === true || statusChanged
     let indexWrites = 0
     for (const sid of touched) {
       const k = indexKey(sid)
@@ -2560,7 +2592,7 @@ export class ShareDO {
       }
       let persist = settle
       for (const op of ops.values()) {
-        if (op.it?.type !== "message") continue
+        if (op.it?.type !== "message" || op.dead) continue
         if ((op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? "") !== sid) continue
         const r = indexApply(list, op.it, op.del, JSON.stringify(op.it).length)
         if (r.changed && !r.sizeOnly) persist = true
@@ -2571,10 +2603,16 @@ export class ShareDO {
         indexWrites++
       }
     }
+    // nothing to land: no row, no rev, no broadcast. The ack still carries
+    // what the plugin reads from every ack (pause state, viewers, pace).
+    if (!puts.size && !hardDels.length && !indexWrites && !statusChanged && !summariesDirty && !privChanged) {
+      this.setGate(meta)
+      return [200, { ok: true, rev: meta.rev ?? 0, noop: true, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), ...(body.root ? { gov: this.govInfo(gov, meta) } : {}) }]
+    }
     meta.rev = rev
     meta.lastActive = Date.now()
     meta.pluginSeen = Date.now()
-    if (body.status && STATUSES.has(body.status)) meta.status = body.status
+    if (statusChanged) meta.status = body.status
     this.setGate(meta)
     if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
     // the governor's counter rides this very write; its state (factor,
@@ -2583,12 +2621,17 @@ export class ShareDO {
     const pace = this.governUpdate(gov, rowWrites, meta)
     this.govCtxRows = meta.govRows
     await this.state.storage.put("meta", meta)
-    const batch = [...ops.values()].map((op) => op.it)
+    const batch = [...ops.values()].filter((op) => !op.skip).map((op) => op.it)
     await this.broadcast({ op: "frame", status: displayStatus(meta), rev, items: redactItems(batch, meta.private) })
     // `paused` rides every ack: a steady-state socket never re-inits, so
     // an out-of-band unpause (the osh console, a PATCH) would otherwise
     // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace, ...(body.root ? { gov: { rows: Math.round(meta.govRows ?? 0), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY) } } : {}) }]
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace, ...(body.root ? { gov: this.govInfo(gov, meta) } : {}) }]
+  }
+
+  /** The governor's numbers for a root-token ack. */
+  govInfo(gov, meta) {
+    return { rows: Math.round(meta.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY) }
   }
 
   /** One-time session summaries for shares created before summaries were
@@ -2684,6 +2727,20 @@ function itemKey(item) {
   // request capture items, versioned per session by content hash
   if (t === "system_prompt" || t === "tools") return t + "/" + (item.sessionID ?? d?.sessionID ?? "") + "/" + (d?.id ?? "")
   return
+}
+
+/** Whether a stored item and an incoming one are the same write. A
+ * session item's time.updated moves on every host metadata write (the
+ * plugin's own dedupe ignores it too), so it is not part of the test. */
+function sameItem(a, b) {
+  const strip = (it) => (it?.type === "session" && it.data?.time ? { ...it, data: { ...it.data, time: { ...it.data.time, updated: undefined } } } : it)
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b))
+}
+
+/** Whether a session summary carries the same facts (its timestamp is
+ * bookkeeping, not content). */
+function sameSummary(a, b) {
+  return !!a && !!b && a.title === b.title && a.agent === b.agent && a.parentID === b.parentID && a.model === b.model && a.version === b.version
 }
 
 // Machine paths never leave absolute. Every tool path and patch header is

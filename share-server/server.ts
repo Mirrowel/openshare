@@ -133,6 +133,15 @@ function summaryFromSession(it: Record<string, any>): Record<string, unknown> {
   }
 }
 
+/** Whether a stored item and an incoming one are the same write. A
+ * session item's time.updated moves on every host metadata write, so it
+ * is not part of the test (worker parity). */
+function sameItemJson(a: string, b: string): boolean {
+  if (a === b) return true
+  const strip = (it: any) => (it?.type === "session" && it.data?.time ? { ...it, data: { ...it.data, time: { ...it.data.time, updated: undefined } } } : it)
+  return JSON.stringify(strip(JSON.parse(a))) === JSON.stringify(strip(JSON.parse(b)))
+}
+
 function itemKey(item: unknown): string | undefined {
   if (!item || typeof item !== "object") return
   const t = (item as Record<string, unknown>).type
@@ -660,6 +669,10 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   }
   const rev = share.rev + 1
   const batch: unknown[] = []
+  let wrote = 0
+  let statusChanged = false
+  let privChanged = false
+  let summariesDirty = false
   const tx = db.transaction(() => {
     // Wave 3 data-inventory split: pmeta items (machine-local facts)
     // never become public item shards - they merge into shares.private
@@ -684,30 +697,43 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       rest.push(raw)
     }
     if (priv) {
-      db.query("UPDATE shares SET private = ? WHERE id = ?").run(JSON.stringify(priv), shareId)
-      // pmeta merges don't change share CONTENT, so rev stays - but the
-      // cached /data envelope embeds the private block for authed reads
-      // and must not survive the merge (a rev-keyed hit would serve the
-      // pre-pmeta public body to a logged-in viewer)
-      dataCacheInvalidate(shareId)
+      privChanged = JSON.stringify(priv) !== JSON.stringify(JSON.parse(share.private || "{}"))
+      if (privChanged) {
+        db.query("UPDATE shares SET private = ? WHERE id = ?").run(JSON.stringify(priv), shareId)
+        // pmeta merges don't change share CONTENT, so rev stays - but the
+        // cached /data envelope embeds the private block for authed reads
+        // and must not survive the merge (a rev-keyed hit would serve the
+        // pre-pmeta public body to a logged-in viewer)
+        dataCacheInvalidate(shareId)
+      }
     }
     // session summaries for the private meta surface: stamped at write so
-    // /meta never scans (worker parity)
+    // /meta never scans (worker parity). A re-sent session item with the
+    // same facts is not a change (the timestamp is bookkeeping).
     const summaries: Record<string, Record<string, unknown>> = JSON.parse(share.summaries || "{}")
-    let summariesDirty = false
     for (const raw of rest) {
       const it = raw as { type?: string; del?: boolean }
       if (it?.type !== "session") continue
       const s = summaryFromSession(it)
       const sid = (it as { sessionID?: string }).sessionID ?? (it as { data?: { id?: string } }).data?.id ?? ""
       if (!sid) continue
-      if (it.del) { delete summaries[sid]; summariesDirty = true }
-      else {
+      if (it.del) {
+        if (summaries[sid]) {
+          delete summaries[sid]
+          summariesDirty = true
+        }
+      } else {
         // a sticky custom title overrides the root session's title in
         // listings, same as on the page (worker parity)
         if (sid === share.sessionID && share.title) s.title = String(share.title).slice(0, 200)
-        summaries[sid] = s
-        summariesDirty = true
+        const bare = (x: Record<string, unknown>) => {
+          const { updated: _updated, ...rest } = x
+          return JSON.stringify(rest)
+        }
+        if (!summaries[sid] || bare(summaries[sid]) !== bare(s)) {
+          summaries[sid] = s
+          summariesDirty = true
+        }
       }
     }
     if (summariesDirty) db.query("UPDATE shares SET summaries = ? WHERE id = ?").run(JSON.stringify(summaries), shareId)
@@ -727,6 +753,12 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       // filter del rows, delta readers re-emit the tombstone verbatim
       const del = (it as { del?: boolean }).del ? 1 : 0
       const itemJson = JSON.stringify(it)
+      // an item the share already holds byte for byte is not a write
+      // (worker parity): every plugin activation backfills the whole
+      // session, and a stale replay of a deleted message stays dead
+      const prev = db.query("SELECT item, del FROM items WHERE shareId = ? AND key = ?").get(shareId, key) as { item: string; del: number } | null
+      if (prev && (prev.del === 1 ? del === 1 || (it as { type?: string }).type === "message" : del === 0 && sameItemJson(prev.item, itemJson))) continue
+      wrote++
       db.query("INSERT INTO items (shareId, key, item, rev, del) VALUES (?, ?, ?, ?, ?) ON CONFLICT(shareId, key) DO UPDATE SET item = excluded.item, rev = excluded.rev, del = excluded.del").run(shareId, key, itemJson, rev, del)
       // message index row: upsert carries the size so a page is sized
       // from the index alone; a delete removes the row (delta readers
@@ -755,9 +787,17 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     }
     if (firstMessages && indexed > 0) db.query("INSERT OR IGNORE INTO msg_index_meta (shareId, builtAt, schema) VALUES (?, ?, ?)").run(shareId, Date.now(), INDEX_SCHEMA)
     const status = body.status && STATUSES.has(body.status) ? body.status : share.status
-    db.query("UPDATE shares SET rev = ?, lastActive = ?, pluginSeen = ?, status = ?, finalizeAt = NULL WHERE id = ?").run(rev, Date.now(), Date.now(), status, shareId)
+    statusChanged = status !== share.status
+    if (wrote || statusChanged || privChanged || summariesDirty) {
+      db.query("UPDATE shares SET rev = ?, lastActive = ?, pluginSeen = ?, status = ?, finalizeAt = NULL WHERE id = ?").run(rev, Date.now(), Date.now(), status, shareId)
+    }
   })
   tx()
+  // nothing to land (worker parity): no rev, no broadcast; the ack still
+  // carries what the plugin reads from every ack
+  if (!wrote && !privChanged && !summariesDirty && !statusChanged) {
+    return { status: 200, body: { ok: true, rev: share.rev, noop: true, status: displayStatus(share), paused: !!share.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
+  }
   const updated = q.share(shareId)!
   broadcast(shareId, { op: "frame", status: displayStatus(updated), rev, items: redactItems(batch, privateFacts(share)) })
   // `paused` rides every ack (worker parity): a steady-state socket never

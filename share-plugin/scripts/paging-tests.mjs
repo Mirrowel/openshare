@@ -361,6 +361,45 @@ try {
     await req(W, "DELETE", `/api/share/${ID6}`, { body: { secret: S6 } })
   }
 
+  // ---- P17 an identical re-sync writes nothing --------------------------
+  // Every plugin activation backfills the whole session and a lost ack
+  // replays its chunk: an item the share already holds byte for byte
+  // must cost no row, no rev and no broadcast. A deleted message id is
+  // final, so a stale replay stays dead. Rows are the worker's bill.
+  {
+    const R7 = "ses_pg_noop"
+    const created7 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R7 } })
+    const ID7 = created7.json?.id ?? ""
+    const S7 = created7.json?.secret ?? ""
+    const msg7 = (i, text) => ({ type: "message", sessionID: R7, data: { id: `msg_pg_noop_${i}`, type: "assistant", time: { created: i }, content: [{ type: "text", text }] } })
+    const sync7 = (data, extra = {}) => req(W, "POST", `/api/share/${ID7}/sync`, { token: CREATE_TOKEN, body: { data, ...extra } })
+    const rows7 = (r) => r.json?.gov?.rows
+    const wrangler = BACKEND === "wrangler"
+    const a = await sync7([msg7(1, "x"), msg7(2, "y")], { status: "live" })
+    ok("P17 a first write is two items + index + meta", !wrangler || rows7(a) === 4, `${rows7(a)}`)
+    const b = await sync7([msg7(1, "x"), msg7(2, "y")])
+    ok("P17 an identical re-sync is a no-op (no rev, no row)", b.json?.noop === true && b.json?.rev === a.json?.rev && (!wrangler || rows7(b) === rows7(a)), `${JSON.stringify(b.json)}`)
+    const c = await sync7([msg7(1, "x"), msg7(2, "z")])
+    ok("P17 one changed item among identical ones costs item + meta", c.json?.rev === a.json?.rev + 1 && (!wrangler || rows7(c) === rows7(a) + 2), `${JSON.stringify(c.json?.gov)} rev ${c.json?.rev}`)
+    const sess = (updated) => ({ type: "session", sessionID: R7, data: { id: R7, title: "t", time: { created: 1, updated } } })
+    const d = await sync7([sess(1)])
+    ok("P17 a session item lands once (item + meta)", d.json?.rev === c.json?.rev + 1 && (!wrangler || rows7(d) === rows7(c) + 2), `${JSON.stringify(d.json?.gov)}`)
+    const e = await sync7([sess(2)])
+    ok("P17 a session item whose time.updated alone moved is a no-op", e.json?.noop === true && e.json?.rev === d.json?.rev, `${JSON.stringify(e.json)}`)
+    const f = await sync7([], { status: "live" })
+    ok("P17 an unchanged status frame is a no-op", f.json?.noop === true && f.json?.rev === d.json?.rev, `${JSON.stringify(f.json)}`)
+    const g = await sync7([{ ...msg7(2, "z"), del: true }])
+    ok("P17 a delete lands (marker + index + meta)", g.json?.rev === d.json?.rev + 1 && (!wrangler || rows7(g) === rows7(d) + 3), `${JSON.stringify(g.json?.gov)}`)
+    const h = await sync7([msg7(2, "z")])
+    ok("P17 a stale replay of a deleted message stays dead", h.json?.noop === true && h.json?.rev === g.json?.rev, `${JSON.stringify(h.json)}`)
+    const i2 = await sync7([{ ...msg7(2, "z"), del: true }])
+    ok("P17 the same tombstone again is a no-op", i2.json?.noop === true && i2.json?.rev === g.json?.rev, `${JSON.stringify(i2.json)}`)
+    const page = await req(W, "GET", `/api/share/${ID7}/data?paged=1&budget=first`)
+    const ids = (page.json?.index?.messages?.[R7] ?? []).map((t) => t[0])
+    ok("P17 the index keeps the live message and drops the deleted one", ids.includes("msg_pg_noop_1") && !ids.includes("msg_pg_noop_2"), `${ids}`)
+    await req(W, "DELETE", `/api/share/${ID7}`, { body: { secret: S7 } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)
