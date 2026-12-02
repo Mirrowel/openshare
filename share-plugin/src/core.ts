@@ -171,7 +171,7 @@ type RemoteState = {
   /** identity dead-end for THIS server (frozen owner, unenrollable
    * private server): stop reconnecting it; other servers unaffected. */
   authBlocked: boolean
-  pending: Array<{ items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }> // chunk-frames awaiting ack (spool; wire = prebuilt frame string)
+  pending: Array<{ items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; settle?: boolean }> // chunk-frames awaiting ack (spool; wire = prebuilt frame string; settle = last chunk of a multi-chunk frame)
   frozenRemote?: boolean // server froze the owner mid-session: stop writing
   /** The server answered a write with "share paused". A standing state,
    * not a fault: nothing is logged or reconnected, and the local pause
@@ -1206,7 +1206,7 @@ export function createEngine(deps: EngineDeps): Engine {
   }
   // hot path: appending one pending frame must not re-serialize the whole
   // queue (O(n^2) during backfill bursts) — append the line instead
-  const spoolAppend = (st: SessionState, r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }) => {
+  const spoolAppend = (st: SessionState, r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; settle?: boolean }) => {
     try {
       appendFileSync(queuePath(st, r.url), (f.wire ?? JSON.stringify(f)) + "\n")
     } catch (e) {
@@ -1368,9 +1368,12 @@ export function createEngine(deps: EngineDeps): Engine {
   const chunkItems = (items: unknown[], maxItems: number, maxBytes: number): unknown[][] =>
     chunkedFrames(items, maxItems, maxBytes).map((c) => c.items)
   /** the wire sync frame, built by concatenation over the prebuilt items
-   * JSON — byte-identical to JSON.stringify({op,items,status,seq}) */
-  const syncFrameStr = (itemsJson: string, status: string, seq: number | undefined) =>
-    `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}}`
+   * JSON - byte-identical to JSON.stringify({op,items,status,seq,settle}).
+   * `settle` marks the last chunk of a multi-chunk frame: the server lands
+   * exact index sizes at a turn boundary, and a boundary that spanned
+   * several chunks would otherwise settle only its first one. */
+  const syncFrameStr = (itemsJson: string, status: string, seq: number | undefined, settle?: boolean) =>
+    `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${settle ? ',"settle":true' : ""}}`
   const wsSendRaw = (r: RemoteState, s: string) => {
     if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`)
     try {
@@ -1380,19 +1383,21 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     return true
   }
-  const sendSync = (r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }) => {
+  const sendSync = (r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; settle?: boolean }) => {
     if (!f.items.length) return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq })
     // prebuilt wire (the hot flush path): one serialization total
     if (f.wire) return wsSendRaw(r, f.wire)
-    // replayed/legacy frames: chunk-shaped by construction — only an
+    // replayed/legacy frames: chunk-shaped by construction - only an
     // oversize one (a pre-chunking spool line) needs re-splitting
     const itemsJson = JSON.stringify(f.items)
     if (f.items.length <= 200 && itemsJson.length <= 512 * 1024) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq))
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.settle))
     }
-    for (const c of chunkedFrames(f.items, 200, 512 * 1024)) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq))
+    const parts = chunkedFrames(f.items, 200, 512 * 1024)
+    parts.forEach((c, i) => wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.settle && i === parts.length - 1)))
     return true
   }
+
 
   const announceUrl = (st: SessionState, r: RemoteState) => {
     if (r.announced) return
@@ -2575,12 +2580,13 @@ export function createEngine(deps: EngineDeps): Engine {
     for (const r of st.remotes.values()) {
       if (r.frozenRemote || r.quotaRemote) continue // refused server-side; stop spooling
       if (chunks.length) {
-        for (const c of chunks) {
+        chunks.forEach((c, i) => {
           const seq = ++nextSeq
-          const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) }
+          const last = i === chunks.length - 1
+          const cf = { items: c.items, status: f.status, seq, settle: chunks.length > 1 && last ? true : undefined, wire: syncFrameStr(c.json, f.status, seq, chunks.length > 1 && last) }
           r.pending.push(cf)
           spoolAppend(st, r, cf)
-        }
+        })
       } else {
         // status-only frame (empty items): one chunk-less frame
         const seq = ++nextSeq
@@ -2681,11 +2687,11 @@ export function createEngine(deps: EngineDeps): Engine {
     // flush in HTTP-only mode) still need ONE request or the status
     // never lands (the share stays "live" forever)
     const chunks = items.length ? chunkItems(items, 500, 4 * 1024 * 1024) : [[]]
-    for (const chunk of chunks) {
+    for (const [ci, chunk] of chunks.entries()) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...(cred.credential ? { authorization: `Bearer ${cred.credential}` } : {}) },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...(chunks.length > 1 && ci === chunks.length - 1 ? { settle: true } : {}) }),
         signal: AbortSignal.timeout(15000),
       }).catch(() => null)
       if (!res || !res.ok) {

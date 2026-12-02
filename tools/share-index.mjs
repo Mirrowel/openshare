@@ -176,7 +176,9 @@ export function indexFromRows(indexes, rows) {
   for (const v of rows) {
     if (v && v.d === 1) continue
     const it = v && typeof v === "object" && v.i !== undefined && v.r !== undefined ? v.i : v
-    const t = tupleOf(it, JSON.stringify(v).length)
+    // the item's own bytes: an envelope's rev would ride into every
+    // lazily built tuple and skew its page budget
+    const t = tupleOf(it, JSON.stringify(it).length)
     if (!t) continue
     const sid = sessionOf(it)
     ;(indexes[sid] ??= []).push(t)

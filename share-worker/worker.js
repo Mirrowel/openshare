@@ -496,7 +496,7 @@ export default {
         const ident = await resolveIdentity(env, req, body)
         const r = await shareStub(env, id).fetch("https://do/sync", {
           method: "POST",
-          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status }),
+          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status, ...(body.settle === true ? { settle: true } : {}) }),
         })
         return json(r.status, await r.json())
       }
@@ -1271,7 +1271,7 @@ export class ShareDO {
       return
     }
     if (frame.op === "sync") {
-      const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
+      const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status, settle: frame.settle === true })
       // echo the client frame seq: the plugin tracks pending per-chunk
       // and clears exactly what was acked
       return send({ op: out.ok ? "ack" : "nack", ...out, seq: frame.seq })
@@ -1580,7 +1580,10 @@ export class ShareDO {
    * bodies: each 128-key page is reduced to summary tuples and released
    * before the next is read, so peak memory is one page whatever the
    * session size. The result is persisted under its index key. */
-  async buildIndexChunked(sid) {
+  /** Build every session's index from the message rows, in bounded
+   * storage pages, and write them. `onRows` hears how many rows the
+   * build wrote, for the governor's count. */
+  async buildIndexChunked(sid, onRows) {
     const indexes = {}
     let cursor
     do {
@@ -1591,6 +1594,7 @@ export class ShareDO {
     } while (cursor)
     indexFinish(indexes)
     for (const [s, list] of Object.entries(indexes)) await this.state.storage.put(indexKey(s), list)
+    if (onRows) onRows(Object.keys(indexes).length)
     return indexes[sid] ?? []
   }
 
@@ -2540,10 +2544,20 @@ export class ShareDO {
       const sid = op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? ""
       if (sid) touched.add(sid)
     }
-    const settle = !!body.status
+    // A settle lands the exact sizes at a turn boundary: a status CHANGE,
+    // or the plugin's own mark on the last chunk of a boundary that
+    // spanned several chunks (the status changed on the first). A status
+    // repeated on every chunk of one flush is not a boundary per chunk.
+    const settle = body.settle === true || (!!body.status && STATUSES.has(body.status) && body.status !== (meta.status ?? "live"))
+    let indexWrites = 0
     for (const sid of touched) {
       const k = indexKey(sid)
-      const list = (await this.state.storage.get(k)) ?? (await this.buildIndexChunked(sid))
+      let list = await this.state.storage.get(k)
+      if (list === undefined) {
+        // the build's own puts are rows too: a governor that ignored them
+        // would undercount every share's first write
+        list = await this.buildIndexChunked(sid, (n) => { rowWrites += n })
+      }
       let persist = settle
       for (const op of ops.values()) {
         if (op.it?.type !== "message") continue
@@ -2554,6 +2568,7 @@ export class ShareDO {
       if (persist) {
         await this.state.storage.put(k, list)
         rowWrites++
+        indexWrites++
       }
     }
     meta.rev = rev

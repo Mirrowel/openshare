@@ -2007,7 +2007,7 @@ function createEngine(deps) {
     return chunks;
   };
   const chunkItems = (items, maxItems, maxBytes) => chunkedFrames(items, maxItems, maxBytes).map((c) => c.items);
-  const syncFrameStr = (itemsJson, status, seq) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}}`;
+  const syncFrameStr = (itemsJson, status, seq, settle) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${settle ? ',"settle":true' : ""}}`;
   const wsSendRaw = (r, s) => {
     if (debugEvents)
       log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`);
@@ -2025,10 +2025,10 @@ function createEngine(deps) {
       return wsSendRaw(r, f.wire);
     const itemsJson = JSON.stringify(f.items);
     if (f.items.length <= 200 && itemsJson.length <= 512 * 1024) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq));
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.settle));
     }
-    for (const c of chunkedFrames(f.items, 200, 512 * 1024))
-      wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq));
+    const parts = chunkedFrames(f.items, 200, 512 * 1024);
+    parts.forEach((c, i) => wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.settle && i === parts.length - 1)));
     return true;
   };
   const announceUrl = (st, r) => {
@@ -2944,12 +2944,13 @@ function createEngine(deps) {
       if (r.frozenRemote || r.quotaRemote)
         continue;
       if (chunks.length) {
-        for (const c of chunks) {
+        chunks.forEach((c, i) => {
           const seq = ++nextSeq;
-          const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) };
+          const last = i === chunks.length - 1;
+          const cf = { items: c.items, status: f.status, seq, settle: chunks.length > 1 && last ? true : undefined, wire: syncFrameStr(c.json, f.status, seq, chunks.length > 1 && last) };
           r.pending.push(cf);
           spoolAppend(st, r, cf);
-        }
+        });
       } else {
         const seq = ++nextSeq;
         const cf = { items: [], status: f.status, seq };
@@ -3032,11 +3033,11 @@ function createEngine(deps) {
     const items = [...byKey.values(), ...unkeyed];
     const cred = credOf(r.url);
     const chunks = items.length ? chunkItems(items, 500, 4 * 1024 * 1024) : [[]];
-    for (const chunk of chunks) {
+    for (const [ci, chunk] of chunks.entries()) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...cred.credential ? { authorization: `Bearer ${cred.credential}` } : {} },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...chunks.length > 1 && ci === chunks.length - 1 ? { settle: true } : {} }),
         signal: AbortSignal.timeout(15000)
       }).catch(() => null);
       if (!res || !res.ok) {

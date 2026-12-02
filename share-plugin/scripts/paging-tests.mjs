@@ -328,6 +328,39 @@ try {
     await req(W, "DELETE", `/api/share/${ID5}`, { body: { secret: S5 } })
   }
 
+  // ---- P16 a turn boundary settles once, at its last chunk ---------------
+  // A status rides every chunk of a flush, but only a CHANGE is a
+  // boundary: an unchanged status rewrites no index row, and the plugin's
+  // `settle` mark on a multi-chunk boundary lands the sizes its last
+  // chunk carries. Rows are the worker's bill (a root token reads the
+  // day's count off every ack); Bun keeps exact rows and saves nothing.
+  {
+    const R6 = "ses_pg_settle"
+    const created6 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R6 } })
+    const ID6 = created6.json?.id ?? ""
+    const S6 = created6.json?.secret ?? ""
+    const msg6 = (text) => ({ type: "message", sessionID: R6, data: { id: "msg_pg_settle_1", type: "assistant", time: { created: 1 }, content: [{ type: "text", text }] } })
+    const size6 = async () => ((await req(W, "GET", `/api/share/${ID6}/data?paged=1&budget=first`)).json?.index?.messages?.[R6] ?? []).find((t) => t[0] === "msg_pg_settle_1")?.[2]
+    const sync6 = (text, extra = {}) => req(W, "POST", `/api/share/${ID6}/sync`, { token: CREATE_TOKEN, body: { data: [msg6(text)], ...extra } })
+    const rowsOf = (r) => r.json?.gov?.rows
+    const wrangler = BACKEND === "wrangler"
+    const a = await sync6("a".repeat(1000), { status: "live" })
+    const s0 = await size6()
+    ok("P16 a new message lands its exact size", s0 === JSON.stringify(msg6("a".repeat(1000))).length, `${s0}`)
+    ok("P16 a first write is item + index + meta (3 rows)", !wrangler || rowsOf(a) === 3, `${rowsOf(a)}`)
+    const b = await sync6("a".repeat(3000))
+    ok("P16 growth inside the drift bound writes no index row", !wrangler || rowsOf(b) === 5, `${rowsOf(b)}`)
+    const c = await sync6("a".repeat(5000), { status: "live", settle: true })
+    const s1 = await size6()
+    ok("P16 the settle mark lands the exact size", s1 === JSON.stringify(msg6("a".repeat(5000))).length, `${s1} vs ${JSON.stringify(msg6("a".repeat(5000))).length} ack=${JSON.stringify(c.json?.gov)}`)
+    ok("P16 the settle mark costs item + index + meta", !wrangler || rowsOf(c) === 8, `${rowsOf(c)}`)
+    const d = await sync6("a".repeat(7000), { status: "live" })
+    ok("P16 an unchanged status settles nothing", (!wrangler || rowsOf(d) === 10) && (wrangler ? (await size6()) === s1 : true), `${rowsOf(d)}`)
+    const e = await sync6("a".repeat(9000), { status: "completed" })
+    ok("P16 a status change settles", (!wrangler || rowsOf(e) === 13) && (await size6()) === JSON.stringify(msg6("a".repeat(9000))).length, `${rowsOf(e)}`)
+    await req(W, "DELETE", `/api/share/${ID6}`, { body: { secret: S6 } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)
