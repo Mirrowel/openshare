@@ -5,10 +5,10 @@
 // overridden), spawned processes are killed as trees synchronously, stale
 // port owners are swept before binds, and callers own a global watchdog.
 
-import { spawn, execSync } from "node:child_process"
+import { spawn, execSync, execFileSync, spawnSync } from "node:child_process"
 import { createServer } from "node:http"
 import net from "node:net"
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs"
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, symlinkSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -30,6 +30,25 @@ function dirname(p) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** Copy a directory's CONTENTS into dst (dst is created). Node's cpSync is
+ * single-threaded and a fresh opencode config home is a 3,668-file tree:
+ * 5-8s per serve on Windows, where file creation dominates. robocopy's
+ * threaded copy does it in ~1.2s; POSIX cp is fast enough as it is. */
+function copyTree(src, dst) {
+  const copy = process.platform === "win32"
+    ? spawnSync("robocopy", [src, dst, "/E", "/MT:16", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NP", "/NC"], { encoding: "utf8", timeout: 120000 })
+    : spawnSync("cp", ["-a", src, dst], { encoding: "utf8", timeout: 120000 })
+  // robocopy exits 1 when it copied files; anything below 8 is a success
+  if (copy.status !== null && (process.platform === "win32" ? copy.status < 8 : copy.status === 0)) return
+  throw new Error(`copy failed (exit ${copy.status}): ${String(copy.stderr || copy.stdout).slice(-400)}`)
+}
+
+/** Boot-phase timings on stderr (OPENSHARE_SUITE_TIMING=1): where a
+ * suite's wall clock goes. */
+const mark = (label, t0) => {
+  if (process.env.OPENSHARE_SUITE_TIMING) console.error(`[timing] ${label} ${Math.round(performance.now() - t0)}ms`)
+}
 
 const httpGet = async (url, init = {}) => {
   // 30s default: a fresh sandbox's first request spins the instance,
@@ -69,21 +88,30 @@ const isPortOpen = (port) =>
     })
   })
 
-function killPortOwners(port) {
-  if (process.platform !== "win32") return
+/** PIDs listening on the port: one `netstat` read (~100ms). The
+ * Get-NetTCPConnection cmdlet costs ~2s per call and every Bun boot and
+ * every sweep paid it. */
+function listeningPids(port) {
+  if (process.platform !== "win32") return []
   try {
-    const out = execSync(
-      `(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique) -join ','`,
-      { shell: "powershell", timeout: 10000 },
-    )
-      .toString()
-      .trim()
-    for (const pid of out.split(",").filter(Boolean)) {
-      try {
-        execSync(`taskkill /PID ${pid} /T /F`, { shell: true, timeout: 10000, stdio: "ignore" })
-      } catch {}
+    const out = execFileSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] })
+    const pids = new Set()
+    for (const line of out.split(/\r?\n/)) {
+      const m = /^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/.exec(line)
+      if (m && Number(m[1]) === port && m[2] !== "0") pids.add(m[2])
     }
-  } catch {}
+    return [...pids]
+  } catch {
+    return []
+  }
+}
+
+function killPortOwners(port) {
+  for (const pid of listeningPids(port)) {
+    try {
+      execSync(`taskkill /PID ${pid} /T /F`, { shell: true, timeout: 10000, stdio: "ignore" })
+    } catch {}
+  }
 }
 
 /** Sweep only when the port is actually occupied. */
@@ -97,9 +125,11 @@ async function sweepPortIfOccupied(port) {
  * respawns workerd children on the port forever; killing the listener
  * alone never ends it (empirically: probe run left PID behind, every
  * later suite dead-listened). Matches the wrangler cli process by
- * command line. */
+ * command line. The CIM query costs ~1.2s, so it runs only when
+ * something listens on the port. */
 function killWranglerSuites(port = WORKER_PORT) {
   if (process.platform !== "win32") return
+  if (!listeningPids(port).length) return
   try {
     const out = execSync(
       `(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like "*wrangler*dev*--port ${port}*" } | Select-Object -ExpandProperty ProcessId) -join ','`,
@@ -275,26 +305,46 @@ async function startWorker(suiteDir, opts = {}) {
       .replace(/directory = "\.\.\/share-viewer\/dist"/, `directory = ${JSON.stringify(assetsDir.replace(/\\/g, "/"))}`)
     writeFileSync(configPath, config)
 
+    // the installed wrangler, run directly: `npx wrangler` re-resolves the
+    // package on every boot (measured 7.5s for a --version, 2.6s run directly)
+    const wranglerJs = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js")
+    const direct = existsSync(wranglerJs)
+    const tBoot = performance.now()
     const { child, kill } = spawnTree(
-      "npx",
-      ["wrangler", "dev", "--config", configPath, "--port", String(port), "--ip", "127.0.0.1",
+      direct ? process.execPath : "npx",
+      [
+        ...(direct ? [wranglerJs] : ["wrangler"]),
+        "dev",
+        "--config",
+        configPath,
+        "--port",
+        String(port),
+        "--ip",
+        "127.0.0.1",
         // isolated local state: two suite workers (e.g. private + public
         // auth modes) sharing the default .wrangler/state are literally the
         // same store, so KV + DOs collide across ports (the "public" worker
         // answers with the private one's users)
-        "--persist-to", join(suiteDir, `wrangler-state-${opts.configSuffix ?? "main"}`),
-        "--var", `CREATE_TOKEN:${CREATE_TOKEN}`,
+        "--persist-to",
+        join(suiteDir, `wrangler-state-${opts.configSuffix ?? "main"}`),
+        "--var",
+        `CREATE_TOKEN:${CREATE_TOKEN}`,
         // suite-tuned server policy: TURN mode forced (wrangler dev runs
         // on workerd, so auto would resolve persistent — the suites
         // simulate the VPS deployment shape), fast turn lifecycle +
         // finalize for S11/S12, low debounce floor so the suites' 300ms
         // cadence survives the server clamp
-        "--var", "SOCKET_POLICY:turn",
-        "--var", "TURN_GRACE_MS:1200",
-        "--var", "FINALIZE_AFTER_MS:2400",
-        "--var", "DEBOUNCE_MIN_MS:100",
-        ...extraVars],
-      { cwd: join(dirname(ROOT), "share-worker") },
+        "--var",
+        "SOCKET_POLICY:turn",
+        "--var",
+        "TURN_GRACE_MS:1200",
+        "--var",
+        "FINALIZE_AFTER_MS:2400",
+        "--var",
+        "DEBOUNCE_MIN_MS:100",
+        ...extraVars,
+      ],
+      { cwd: join(dirname(ROOT), "share-worker"), ...(direct ? { shell: false } : {}) },
     )
     let output = ""
     child.stdout.on("data", (d) => (output += d))
@@ -323,6 +373,7 @@ async function startWorker(suiteDir, opts = {}) {
         if (Date.now() > deadline) throw new Error("timeout waiting for wrangler dev /health")
         await sleep(200)
       }
+      mark(`worker boot ${port}${direct ? "" : " (npx)"}`, tBoot)
     } catch (error) {
       // workerd children sometimes survive the tree-kill and re-bind the
       // port late; one full sweep + fresh retry resolves it
@@ -416,9 +467,7 @@ async function waitForPortFree(port, timeoutMs = 30000) {
  * spawned `opencode serve --port N` then silently bumps to N+1 instead of
  * failing — which orphans every subsequent probe on N. A real bind probe
  * is the only reliable signal. */
-import { cpSync } from "node:fs"
 let startServeSeq = 0
-// opencode installs the config's provider npm packages into
 // XDG_CONFIG_HOME/opencode/node_modules on first instance init — a fresh
 // sandbox pays a full npm install (~70s live-measured after the 1.18.31
 // update). The first serve warms it once; every later serve copies the
@@ -498,24 +547,51 @@ async function startServe(variant, sandbox, projectDir, extraEnv = {}, servePort
   //    times out. Unique state dirs sidestep the stale-lock bump; the
   //    port is additionally bind-probed before each spawn.
   const serveSeq = ++startServeSeq
+  const tServe = performance.now()
   mkdirSync(join(sandbox, "xdg"), { recursive: true })
   mkdirSync(join(sandbox, "xdg-data"), { recursive: true })
   if (warmedConfigOpencode) {
+    // ONLY the install tree: the warm tree may belong to a DIFFERENT
+    // sandbox (concurrent chains in one process), and copying its whole
+    // config home would clobber this sandbox's persisted plugin settings.
+    // The tree itself is LINKED, not copied: it is one package every serve
+    // installs identically (3,668 files; fifteen copies per matrix run
+    // was ~800 MB of file creation). The manifest and lockfile ride along
+    // (when absent): without them opencode's first request re-resolves the
+    // whole tree (~7s) instead of seeing the install already satisfied.
+    const home = join(sandbox, "xdg", "opencode")
+    const tree = join(home, "node_modules")
+    mkdirSync(home, { recursive: true })
     try {
-      // ONLY node_modules: the warm tree may belong to a DIFFERENT sandbox
-      // (concurrent chains in one process), and copying its whole config
-      // home would clobber this sandbox's persisted plugin settings.
-      cpSync(join(warmedConfigOpencode, "node_modules"), join(sandbox, "xdg", "opencode", "node_modules"), { recursive: true })
-    } catch {}
+      symlinkSync(join(warmedConfigOpencode, "node_modules"), tree, process.platform === "win32" ? "junction" : "dir")
+      mark(`serve ${servePort}: tree linked`, tServe)
+    } catch {
+      // the link exists already (a later serve in this sandbox) or the
+      // platform refused it: a copy is always correct
+      try {
+        copyTree(join(warmedConfigOpencode, "node_modules"), tree)
+      } catch {
+        cpSync(join(warmedConfigOpencode, "node_modules"), tree, { recursive: true })
+      }
+      mark(`serve ${servePort}: provider tree copy`, tServe)
+    }
+    for (const file of ["package.json", "package-lock.json"]) {
+      const from = join(warmedConfigOpencode, file)
+      if (existsSync(from) && !existsSync(join(home, file))) cpSync(from, join(home, file))
+    }
   }
   const stateDir = join(sandbox, `xdg-state-${serveSeq}`)
   mkdirSync(stateDir, { recursive: true })
   if (!(await waitForPortBindable(servePort, 30000))) {
     throw new Error(`[${variant.name}] port ${servePort} not bindable before spawn`)
   }
+  mark(`serve ${servePort}: bindable`, tServe)
 
   const { child, kill } = spawnTree("opencode", ["serve", "--port", String(servePort), "--hostname", "127.0.0.1"], {
     cwd: projectDir,
+    // opencode is a real binary (c:\tools\opencode.exe, /usr/bin on CI):
+    // a direct spawn skips the cmd.exe hop of a shell spawn
+    shell: false,
     env: {
       ...process.env,
       XDG_CONFIG_HOME: join(sandbox, "xdg"),
@@ -546,11 +622,13 @@ async function startServe(variant, sandbox, projectDir, extraEnv = {}, servePort
     await waitForPortFree(servePort)
     throw new Error(`[${variant.name}] serve failed: ${error.message}\n--- serve output ---\n${output.slice(-4000)}`)
   })
+  mark(`serve ${servePort}: health`, tServe)
   // warm-up: the FIRST request spins the instance (provider npm install
   // into the fresh config home, ~70s on 1.18.31) — pay it here with a
   // long budget so the tests' normal timeouts stay tight. GET (list):
   // triggers init WITHOUT creating a session the plugin would share
   await httpGet(`${base}/session`, { timeoutMs: 150000 }).catch(() => {})
+  mark(`serve ${servePort}: warm`, tServe)
   if (!warmedConfigOpencode) {
     const warmed = join(sandbox, "xdg", "opencode")
     if (existsSync(join(warmed, "node_modules"))) warmedConfigOpencode = warmed
@@ -697,6 +775,7 @@ export {
   sleep,
   waitFor,
   spawnTree,
+  copyTree,
   httpGet,
   killPortOwners,
   killWranglerSuites,
