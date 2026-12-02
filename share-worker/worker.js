@@ -1981,7 +1981,9 @@ export class ShareDO {
 
     if (path === "/sync" && req.method === "POST") {
       const body = await req.json()
-      const r = await this.apply(body)
+      // through the frame chain like a socket sync: concurrent applies
+      // otherwise read the same meta and overwrite each other's rev
+      const r = await this.enqueue(() => this.apply(body))
       return json(r[0], r[1])
     }
 

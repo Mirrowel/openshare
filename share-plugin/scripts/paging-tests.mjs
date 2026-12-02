@@ -400,6 +400,26 @@ try {
     await req(W, "DELETE", `/api/share/${ID7}`, { body: { secret: S7 } })
   }
 
+  // ---- P18 HTTP syncs through the frame chain ---------------------------
+  // Socket frames already run through the object's chain; an HTTP sync
+  // called apply beside it. The interleaving itself is timing-dependent
+  // (it needs a non-storage await inside apply), so this case does not
+  // force it: it pins that the serialized path lands parallel syncs
+  // without deadlocking and without losing a rev or an index entry.
+  {
+    const R8 = "ses_pg_race"
+    const created8 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R8 } })
+    const ID8 = created8.json?.id ?? ""
+    const S8 = created8.json?.secret ?? ""
+    const msg8 = (i) => ({ type: "message", sessionID: R8, data: { id: `msg_pg_race_${i}`, type: "assistant", time: { created: i }, content: [{ type: "text", text: "r".repeat(3000) + i }] } })
+    const acks = await Promise.all(Array.from({ length: 6 }, (_, i) => req(W, "POST", `/api/share/${ID8}/sync`, { token: CREATE_TOKEN, body: { data: [msg8(i)] } })))
+    const page = await req(W, "GET", `/api/share/${ID8}/data?paged=1&budget=first`)
+    const ids = (page.json?.index?.messages?.[R8] ?? []).map((t) => t[0])
+    ok("P18 six parallel HTTP syncs each land their rev", acks.every((a) => a.json?.ok) && new Set(acks.map((a) => a.json.rev)).size === 6 && page.json?.rev === 6, `${acks.map((a) => a.json?.rev).join(",")} page rev ${page.json?.rev}`)
+    ok("P18 every message is indexed exactly once", ids.length === 6 && new Set(ids).size === 6, `${ids}`)
+    await req(W, "DELETE", `/api/share/${ID8}`, { body: { secret: S8 } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)
