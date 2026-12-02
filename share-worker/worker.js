@@ -1379,12 +1379,12 @@ export class ShareDO {
     return { items: redactItems(items, meta.private), cursor: page.cursor, total: list.length }
   }
 
-  /** Every non-message item (session, model, prefs, diff): a handful of
-   * rows that every reader needs whole, read by their own prefixes so no
-   * message body is touched. */
+  /** Every non-message item (session, model, prefs, diff, system_prompt,
+   * tools): a handful of rows that every reader needs whole, read by their
+   * own prefixes so no message body is touched. */
   async skeletonItems(meta) {
     const out = []
-    for (const prefix of ["i:session/", "i:model/", "i:session_diff/", "i:prefs"]) {
+    for (const prefix of ["i:session/", "i:model/", "i:session_diff/", "i:prefs", "i:system_prompt/", "i:tools/"]) {
       let cursor
       do {
         const page = await this.state.storage.list({ prefix, cursor })
@@ -2418,6 +2418,8 @@ function itemKey(item) {
   if (t === "part") return "part/" + (d?.messageID ?? "") + "/" + (d?.id ?? "")
   if (t === "model") return "model/" + (item.sessionID ?? d?.sessionID ?? "")
   if (t === "prefs") return "prefs"
+  // request capture items, versioned per session by content hash
+  if (t === "system_prompt" || t === "tools") return t + "/" + (item.sessionID ?? d?.sessionID ?? "") + "/" + (d?.id ?? "")
   return
 }
 
@@ -2455,26 +2457,67 @@ function wirePatch(patch, dir, home) {
     })
     .join("\n")
 }
+// Free text (the system prompt, tool descriptions): every occurrence of
+// the working folder or the home directory is rewritten in place, in
+// either slash form - "…/folder/file" -> "file", a bare folder -> ".".
+function wireText(text, dir, home) {
+  let out = text
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  // a path matches only at a name boundary (/a/b/project must leave
+  // /a/b/projects alone); a following separator goes with the folder
+  const rewrite = (path, bare, withSep) => {
+    const pattern = esc(path.replace(/[/\\]+$/, ""))
+    out = out.replace(new RegExp(pattern + "[/\\\\]", "g"), withSep)
+    out = out.replace(new RegExp(pattern + "(?![\\p{L}\\p{N}._~-])", "gu"), bare)
+  }
+  if (dir) {
+    rewrite(dir, ".", "")
+    rewrite(dir.replace(/\//g, "\\"), ".", "")
+  }
+  if (home) {
+    rewrite(home, "~", "~/")
+    rewrite(home.replace(/\//g, "\\"), "~", "~\\")
+  }
+  return out
+}
 function wireItems(items, facts) {
   const dirs = new Map()
   for (const it of items) {
     if (it?.type === "session" && it.data?.id && typeof it.data.directory === "string") dirs.set(it.data.id, normPath(it.data.directory))
   }
-  const fallbackDir = facts?.directory ? normPath(facts.directory) : undefined
+  // private facts arrive per session (meta.private = { sid: {directory, home} });
+  // a flat object (older callers) still works, and a session without its
+  // own entry (a child) shares the first one's folder
+  const entries = facts && typeof facts === "object" ? Object.values(facts).filter((f) => f && typeof f === "object") : []
+  const flat = facts?.directory || facts?.home ? facts : undefined
+  const factsFor = (sid) => {
+    const own = sid ? facts?.[sid] : undefined
+    return own && typeof own === "object" ? own : flat ?? entries[0]
+  }
   // home: the plugin's private stamp when present; otherwise DERIVE it from
   // the working folder, so a share made before the stamp still masks the
   // sharer's user directory instead of printing it
-  const home = facts?.home
-    ? normPath(facts.home)
-    : (() => {
-        const probe = fallbackDir ?? [...dirs.values()][0]
-        if (!probe) return undefined
-        const m = /^([A-Za-z]:\/Users\/[^/]+|\/home\/[^/]+|\/Users\/[^/]+)/.exec(probe)
-        return m ? m[1] : undefined
-      })()
+  const homeOf = (dir, fact) => {
+    if (fact?.home) return normPath(fact.home)
+    const probe = dir ?? [...dirs.values()][0]
+    if (!probe) return undefined
+    const m = /^([A-Za-z]:\/Users\/[^/]+|\/home\/[^/]+|\/Users\/[^/]+)/.exec(probe)
+    return m ? m[1] : undefined
+  }
   return items.map((it) => {
+    const sid = it?.sessionID ?? it?.data?.sessionID
+    const fact = factsFor(sid)
+    const dir = dirs.get(sid) ?? (typeof fact?.directory === "string" ? normPath(fact.directory) : undefined)
+    const home = homeOf(dir, fact)
+    if (it?.type === "system_prompt" && it.data && typeof it.data.text === "string") {
+      const text = wireText(it.data.text, dir, home)
+      return text === it.data.text ? it : { ...it, data: { ...it.data, text } }
+    }
+    if (it?.type === "tools" && Array.isArray(it.data?.tools)) {
+      const tools = it.data.tools.map((t) => (typeof t?.description === "string" ? { ...t, description: wireText(t.description, dir, home) } : t))
+      return tools.every((t, i) => t === it.data.tools[i]) ? it : { ...it, data: { ...it.data, tools } }
+    }
     if (it?.type !== "message" || !it.data) return it
-    const dir = dirs.get(it.sessionID) ?? dirs.get(it.data.sessionID) ?? fallbackDir
     const content = it.data.content
     if (!Array.isArray(content)) return it
     let changed = false

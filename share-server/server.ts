@@ -143,6 +143,8 @@ function itemKey(item: unknown): string | undefined {
   if (t === "part") return "part/" + (d?.messageID ?? "") + "/" + (d?.id ?? "")
   if (t === "model") return "model/" + ((item as Record<string, unknown>).sessionID ?? d?.sessionID ?? "")
   if (t === "prefs") return "prefs"
+  // request capture items, versioned per session by content hash
+  if (t === "system_prompt" || t === "tools") return t + "/" + ((item as Record<string, unknown>).sessionID ?? d?.sessionID ?? "") + "/" + (d?.id ?? "")
   return
 }
 
@@ -177,6 +179,29 @@ function wirePatch(patch: string, dir?: string, home?: string): string {
     })
     .join("\n")
 }
+// Free text (the system prompt): every occurrence of the working folder or
+// the home directory is rewritten in place, in either slash form -
+// "…/folder/file" -> "file", a bare folder -> ".".
+function wireText(text: string, dir?: string, home?: string): string {
+  let out = text
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  // a path matches only at a name boundary (/a/b/project must leave
+  // /a/b/projects alone); a following separator goes with the folder
+  const rewrite = (path: string, bare: string, withSep: string) => {
+    const pattern = esc(path.replace(/[/\\]+$/, ""))
+    out = out.replace(new RegExp(pattern + "[/\\\\]", "g"), withSep)
+    out = out.replace(new RegExp(pattern + "(?![\\p{L}\\p{N}._~-])", "gu"), bare)
+  }
+  if (dir) {
+    rewrite(dir, ".", "")
+    rewrite(dir.replace(/\//g, "\\"), ".", "")
+  }
+  if (home) {
+    rewrite(home, "~", "~/")
+    rewrite(home.replace(/\//g, "\\"), "~", "~\\")
+  }
+  return out
+}
 function wireItems(items: unknown[], facts?: Record<string, unknown>): unknown[] {
   const dirs = new Map<string, string>()
   for (const it of items) {
@@ -185,20 +210,41 @@ function wireItems(items: unknown[], facts?: Record<string, unknown>): unknown[]
       dirs.set(item.data.id, normPath(item.data.directory))
     }
   }
-  const fallbackDir = typeof facts?.directory === "string" ? normPath(facts.directory) : undefined
+  // private facts arrive per session (meta.private = { sid: {directory, home} });
+  // a flat object (older callers) still works, and a session without its
+  // own entry (a child) shares the first one's folder
+  const entries = facts && typeof facts === "object" ? Object.values(facts).filter((f) => f && typeof f === "object") : []
+  const flat = facts?.directory || facts?.home ? facts : undefined
+  const factsFor = (sid?: string): Record<string, unknown> | undefined => {
+    const own = sid ? (facts as Record<string, Record<string, unknown>> | undefined)?.[sid] : undefined
+    return own && typeof own === "object" ? own : (flat ?? entries[0]) as Record<string, unknown> | undefined
+  }
   // home: the plugin's private stamp when present, else DERIVE it from the
   // working folder so pre-stamp shares still mask the user directory
-  const home = (() => {
-    if (typeof facts?.home === "string") return normPath(facts.home)
-    const probe = fallbackDir ?? [...dirs.values()][0]
+  const homeOf = (dir: string | undefined, fact?: Record<string, unknown>) => {
+    if (typeof fact?.home === "string") return normPath(fact.home)
+    const probe = dir ?? [...dirs.values()][0]
     if (!probe) return undefined
     const m = /^([A-Za-z]:\/Users\/[^/]+|\/home\/[^/]+|\/Users\/[^/]+)/.exec(probe)
     return m ? m[1] : undefined
-  })()
+  }
   return items.map((it) => {
+    const sid = (it as { sessionID?: string })?.sessionID ?? (it as { data?: { sessionID?: string } })?.data?.sessionID
+    const fact = factsFor(sid)
+    const dir = dirs.get(sid ?? "") ?? (typeof fact?.directory === "string" ? normPath(fact.directory) : undefined)
+    const home = homeOf(dir, fact)
+    const prompt = it as { type?: string; sessionID?: string; data?: { text?: string } }
+    if (prompt?.type === "system_prompt" && prompt.data && typeof prompt.data.text === "string") {
+      const text = wireText(prompt.data.text, dir, home)
+      return text === prompt.data.text ? it : { ...prompt, data: { ...prompt.data, text } }
+    }
+    if (prompt?.type === "tools" && Array.isArray(prompt.data?.tools)) {
+      const source = prompt.data.tools as Array<{ description?: unknown }>
+      const tools = source.map((t) => (typeof t?.description === "string" ? { ...t, description: wireText(t.description, dir, home) } : t))
+      return tools.every((t, i) => t === source[i]) ? it : { ...prompt, data: { ...prompt.data, tools } }
+    }
     const item = it as { type?: string; sessionID?: string; data?: any }
     if (item?.type !== "message" || !item.data) return it
-    const dir = dirs.get(item.sessionID ?? "") ?? dirs.get(item.data.sessionID ?? "") ?? fallbackDir
     const content = item.data.content
     if (!Array.isArray(content)) return it
     let changed = false
@@ -243,11 +289,11 @@ function wireItems(items: unknown[], facts?: Record<string, unknown>): unknown[]
   })
 }
 
+/** a share's private facts per session: { sid: {directory, home} } */
 function privateFacts(share: { private?: string }): Record<string, unknown> {
   try {
     const parsed = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const first = Object.values(parsed)[0] as Record<string, unknown> | undefined
-    return first && typeof first === "object" ? first : {}
+    return parsed && typeof parsed === "object" ? parsed : {}
   } catch {
     return {}
   }
@@ -820,7 +866,7 @@ function messagePage(share: ShareRow, sessionID: string, cursor: number | null, 
 
 /** Every non-message item, whole: session, model, diff, prefs rows. */
 function skeletonItems(share: ShareRow) {
-  const rows = db.query("SELECT item FROM items WHERE shareId = ? AND del = 0 AND (key LIKE 'session/%' OR key LIKE 'model/%' OR key LIKE 'session_diff/%' OR key = 'prefs')").all(share.id) as Array<{ item: string }>
+  const rows = db.query("SELECT item FROM items WHERE shareId = ? AND del = 0 AND (key LIKE 'session/%' OR key LIKE 'model/%' OR key LIKE 'session_diff/%' OR key = 'prefs' OR key LIKE 'system_prompt/%' OR key LIKE 'tools/%')").all(share.id) as Array<{ item: string }>
   return redactItems(rows.map((r) => JSON.parse(r.item)), privateFacts(share))
 }
 
