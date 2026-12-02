@@ -80,6 +80,9 @@ const requested = tier ? TIERS[tier] : args.length ? args : ALL.map((s) => s.nam
 // full matrix is all wrangler - the production runtime - so workerd/KV/DO
 // parity is checked before every push.
 const BUN_EVERYWHERE = tier === "fast" || process.env.OPENSHARE_MATRIX_BACKEND === "bun"
+// suites inherit the marker: a check that depends on the runtime (the
+// worker's write governor has no Bun counterpart) branches on it
+if (BUN_EVERYWHERE) process.env.OPENSHARE_MATRIX_BACKEND = "bun"
 const QUICK_ENV = {
   "auth-tests": { OPENSHARE_BACKEND: "bun" },
   "paging-tests": { OPENSHARE_BACKEND: "bun" },

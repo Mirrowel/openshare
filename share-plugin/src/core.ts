@@ -48,6 +48,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { isAbsolute, join } from "node:path"
 import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOverrides, loadConfig, resolveShareMode, spoolDirFor, URL_FILE_NONE, resolveServer, saveServerToken, saveShareOverrides, type ShareConfig, type ShareMode, type ServerEntry } from "./config.js"
 import { resolveFor } from "./share-settings.js"
+import { syncStateOf, type SyncGov, type SyncServerState, type SyncState } from "./sync-state.js"
 import { pairPromptID, promptChanged, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, itemTombstone, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
 import { isV2Page, walkMessagePages } from "./backfill-pages.js"
@@ -184,8 +185,12 @@ type RemoteState = {
   settleTimer: ReturnType<typeof setTimeout> | null
   idleDropTimer: ReturnType<typeof setTimeout> | null
   /** attach refused on credential grounds: do NOT auto-recreate; the TUI
-   * offers copy-debug / share-new / don't-share (headless: share-new). */
+    * offers copy-debug / share-new / don't-share (headless: share-new). */
   collided: string | null
+  /** operator numbers the server attaches to acks for an admin token */
+  gov?: SyncGov
+  /** epoch ms the quota park ends at, while parked */
+  quotaUntil?: number
 }
 
 type SessionState = {
@@ -231,6 +236,10 @@ type SessionState = {
   /** the hint timer's current interval (follows the governor's advice) */
   hintMs: number
   hintTimer: ReturnType<typeof setInterval> | null
+  /** the TUI's sync-state file: last body written (content-compared) */
+  lastSyncState?: string
+  syncStateTimer: ReturnType<typeof setTimeout> | null
+  syncStateWarned?: boolean
   hintItems: Map<string, unknown>
   hintDirty: Set<string>
   hintByMsg: Map<string, string>
@@ -811,6 +820,7 @@ export function createEngine(deps: EngineDeps): Engine {
       cancelHold(x)
       armHold(st, x)
     }
+    schedulePublish(st)
   }
 
   /** A base interval under advice: never below the base, never past the
@@ -892,6 +902,7 @@ export function createEngine(deps: EngineDeps): Engine {
     hintOn: false,
     hintMs: 0,
     hintTimer: null,
+    syncStateTimer: null,
     hintItems: new Map(),
     hintDirty: new Set(),
     hintByMsg: new Map(),
@@ -1758,6 +1769,7 @@ export function createEngine(deps: EngineDeps): Engine {
         if (seq !== r.socketSeq) return
         r.wsReady = false
         r.connecting = false
+        schedulePublish(st)
         // a deliberate turn-mode drop must not trigger the reconnect
         // backoff loop — the next event reconnects on demand
         if (r.intentionalClose) {
@@ -1998,6 +2010,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // no flush, no timer)
     if (count === r.viewers && !joined) return
     r.viewers = count
+    schedulePublish(st)
     if (count > 0) {
       if (r.unwatchTimer) {
         clearTimeout(r.unwatchTimer)
@@ -2051,11 +2064,15 @@ export function createEngine(deps: EngineDeps): Engine {
     if (r.fairRemote) return
     r.fairRemote = true
     cancelHold(r)
+    r.quotaUntil = Date.now() + Math.max(1000, retryMs)
+    schedulePublish(st)
     logStatus(`over today's row share on ${r.url.slice(0, 24)} - persisting again in ${Math.round(retryMs / 60000)} min (live view unaffected)`)
     r.fairTimer = setTimeout(() => {
       r.fairTimer = null
       if (st.closed) return
       r.fairRemote = false
+      r.quotaUntil = undefined
+      schedulePublish(st)
       // the frames built during the park are spooled and unsent: they
       // leave now, on the remote's own cadence from here
       if (r.wsReady) sendUnsent(r)
@@ -2072,10 +2089,14 @@ export function createEngine(deps: EngineDeps): Engine {
     cancelHold(r)
     const reset = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)
     const wait = Math.max(1000, reset - Date.now() + 60000)
+    r.quotaUntil = Date.now() + wait
+    schedulePublish(st)
     logError(`${r.url}: daily write quota exhausted on the server - parked until it resets (${Math.round(wait / 60000)} min)`)
     r.quotaTimer = setTimeout(() => {
       r.quotaTimer = null
       r.quotaRemote = false
+      r.quotaUntil = undefined
+      schedulePublish(st)
       if (st.closed) return
       // the socket is likely dead too: reconnect, the handshake replays
       r.wsReady = false
@@ -2198,6 +2219,7 @@ export function createEngine(deps: EngineDeps): Engine {
       r.ackedRev = (frame.rev as number) ?? 0
       r.wsReady = true
       r.connecting = false
+      schedulePublish(st)
       // initWasAttach stays for the socket's life: it says whether THIS
       // socket was opened for an attach, which is what separates an
       // opts re-sync from a server joining a live session (fan-out)
@@ -2226,6 +2248,8 @@ export function createEngine(deps: EngineDeps): Engine {
       if (frame.policy) {
         applyPolicy(frame.policy, r.url)
         applyPace(st, r, frame.pace)
+        noteGov(r, frame.gov)
+        schedulePublish(st)
       }
       r.intentionalClose = false
       touch(st)
@@ -2329,6 +2353,8 @@ export function createEngine(deps: EngineDeps): Engine {
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
       if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
       applyPace(st, r, frame.pace)
+      noteGov(r, frame.gov)
+      schedulePublish(st)
       // a write landed: the share is writable again
       r.pausedRemote = false
       // a second acked sync also proves the socket stable — release the
@@ -2587,6 +2613,7 @@ export function createEngine(deps: EngineDeps): Engine {
       if (viaHttp) httpWork = (httpWork ?? Promise.resolve()).then(() => viaHttp)
     }
     if (st.remotes.size) st.lastFlushAt = Date.now()
+    schedulePublish(st)
     // the HTTP work runs detached from the flush chain (one dead server
     // must not stall the fan-out); dispose awaits its own final flush
     if (httpWork) void httpWork.catch((e) => logError("http flush error", (e as Error)?.message || e))
@@ -2656,9 +2683,11 @@ export function createEngine(deps: EngineDeps): Engine {
         }
         return
       }
-      const body = (await res.json().catch(() => ({}))) as { rev?: number; pace?: unknown }
+      const body = (await res.json().catch(() => ({}))) as { rev?: number; pace?: unknown; gov?: unknown }
       r.ackedRev = body.rev ?? r.ackedRev
       applyPace(st, r, body.pace)
+      noteGov(r, body.gov)
+      schedulePublish(st)
     }
     // retire EXACTLY what this run sent: a concurrent flush may have
     // queued new frames while our fetches were in flight (the HTTP work
@@ -3154,6 +3183,88 @@ export function createEngine(deps: EngineDeps): Engine {
         st.hintBase.set(key, JSON.stringify(it))
       }
     }
+  }
+
+  // ---- sync state for the TUI ---------------------------------------------
+  /** The chip's live channel (sync-state.ts): one JSON file per session
+   * under the spool root, rewritten only when its content changes.
+   * Nothing here talks to the server: the numbers come from frames the
+   * server already answers (acks, init-ok) and from local state, so
+   * showing them costs a share server nothing. */
+  const SYNC_STATE_MS = 200
+  const syncStatePath = (st: SessionState) => join(spoolRoot, `${st.sid}.sync-state.json`)
+  const syncStateBody = (st: SessionState): string => {
+    const servers: SyncServerState[] = [...st.remotes.values()].map((r) => {
+      const watched = r.watched && r.viewers > 0
+      const raw = watched ? cfg.debounceMs : cfg.syncMode === "turn" ? null : cfg.unwatchedDebounceMs
+      const intervalMs = raw === null ? null : paced(st.busy ? raw : cfg.debounceMs, r, watched || !st.busy ? "liveMaxMs" : "unwatchedMaxMs")
+      return {
+        url: r.url,
+        status: st.status,
+        mode: cfg.syncMode,
+        watched,
+        viewers: r.viewers,
+        intervalMs,
+        baseMs: raw ?? cfg.unwatchedDebounceMs,
+        lastFlushAt: r.lastFlushAt || null,
+        queued: st.queue.size > 0,
+        pending: r.pending.filter((f) => !f.sent).length,
+        pace: policyOf(r.url).pace.factor,
+        hintMs: st.hintOn && cfg.hints ? st.hintMs : null,
+        paused: !!st.paused,
+        quotaUntil: r.quotaUntil ?? null,
+        socket: r.wsReady ? "ws" : r.connecting || r.ws ? "connecting" : "http",
+        error: r.collided ?? st.lastError ?? null,
+        frozen: !!r.frozenRemote,
+        rev: r.ackedRev,
+        gov: r.gov ?? null,
+      }
+    })
+    return JSON.stringify(syncStateOf({ sessionID: st.sid, status: st.status, busy: st.busy, servers }, 0))
+  }
+  const publishSyncState = (st: SessionState) => {
+    if (st.closed) return
+    let body: string
+    try {
+      body = syncStateBody(st)
+    } catch {
+      return
+    }
+    if (body === st.lastSyncState) return
+    st.lastSyncState = body
+    try {
+      mkdirSync(spoolRoot, { recursive: true })
+      writeFileSync(syncStatePath(st), JSON.stringify({ ...JSON.parse(body), at: Date.now() }))
+    } catch (e) {
+      if (!st.syncStateWarned) {
+        st.syncStateWarned = true
+        logError("sync state file not written (the TUI shows stale sync info):", (e as Error)?.message || e)
+      }
+    }
+  }
+  const schedulePublish = (st: SessionState) => {
+    if (st.closed || st.syncStateTimer) return
+    st.syncStateTimer = setTimeout(() => {
+      st.syncStateTimer = null
+      publishSyncState(st)
+    }, SYNC_STATE_MS)
+  }
+  const clearSyncState = (st: SessionState) => {
+    if (st.syncStateTimer) {
+      clearTimeout(st.syncStateTimer)
+      st.syncStateTimer = null
+    }
+    try {
+      rmSync(syncStatePath(st), { force: true })
+    } catch {}
+  }
+  /** The operator numbers ride an ack/init-ok the server already sends;
+   * present only when the socket authenticated with the admin token. */
+  const noteGov = (r: RemoteState, raw: unknown) => {
+    if (!raw || typeof raw !== "object") return
+    const g = raw as Record<string, unknown>
+    const gov: SyncGov = { rows: Number(g.rows) || 0, fair: Number(g.fair) || 0, n: Number(g.n) || 1, budget: Number(g.budget) || 0 }
+    r.gov = gov.rows || gov.fair || gov.budget ? gov : undefined
   }
   // Wave 3 preflight counts: the module-level accessor delegates here
   statsProvider = (sid: string) => {
@@ -3852,6 +3963,7 @@ export function createEngine(deps: EngineDeps): Engine {
   // captured requests so sharing again re-delivers them
   const remove = (st: SessionState, deleted = false) => {
     st.closed = true
+  clearSyncState(st)
     st.activated = false
     if (st.timer) clearTimeout(st.timer)
     disarmParkedProbe(st)
@@ -4293,6 +4405,7 @@ export function createEngine(deps: EngineDeps): Engine {
             // the share stays on live forever.
             st.statusEpoch++
             st.busy = true
+            schedulePublish(st)
             if (st.completedTimer) {
               clearTimeout(st.completedTimer)
               st.completedTimer = null
@@ -4310,7 +4423,10 @@ export function createEngine(deps: EngineDeps): Engine {
             // by the busy epoch: work resuming voids it, repeated idle
             // publications do not. Dispose flushes a pending flip, so CI
             // runs still land their final status.
-            if (sid === st.sid) st.busy = false
+            if (sid === st.sid) {
+              st.busy = false
+              schedulePublish(st)
+            }
             // A CHILD's idle is not the turn's end while nobody watches:
             // ten subagents finishing at different times would each force
             // a write. Its content rides the interval; the root's idle
@@ -4332,6 +4448,7 @@ export function createEngine(deps: EngineDeps): Engine {
             const epoch = st.statusEpoch
             const settle = () => {
               st.status = st.badSignal ? "error" : "completed"
+              schedulePublish(st)
               st.badSignal = false
               if (st.timer) clearTimeout(st.timer)
               st.timer = null

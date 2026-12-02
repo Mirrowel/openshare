@@ -9,7 +9,7 @@
 //   V3 delete: session.deleted removes the share
 //   V4 status seeding: activation of an idle session -> completed
 
-import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -863,6 +863,47 @@ try {
     const text7 = landed.find((i) => i.type === "message" && i.data?.id === MSG_STREAM).data.content[0].text
     check("M7: the turn end walks the transcript once and lands the redacted text", mock6.store.listCalls.slice(callsBefore).some((c) => c.order !== "desc") && text7.includes("redacted") && !text7.includes("AKIA"), JSON.stringify(text7))
     viewer7.close()
+    await sleepAsync(300)
+  }
+
+  // M8: the engine publishes the TUI's sync state next to its spool (the
+  // chip's live channel): a viewer attaching flips the share to watched
+  // with the live interval, the operator numbers ride the admin token's
+  // acks into the file, and an idle share's file is not rewritten.
+  {
+    const file8 = join(process.env.OPENSHARE_SPOOL_DIR, `${mock6.SID}.sync-state.json`)
+    const read8 = () => {
+      try {
+        return JSON.parse(readFileSync(file8, "utf8"))
+      } catch {
+        return undefined
+      }
+    }
+    const st8 = await waitFor(() => { const s = read8(); return s?.servers?.length ? s : false }, "M8: the sync state file exists", 30000)
+    check("M8: the state names the session, its server and a live socket", st8.sessionID === mock6.SID && st8.servers[0].url === WORKER_URL && st8.servers[0].socket === "ws", JSON.stringify(st8).slice(0, 200))
+    // operator numbers come from the worker's governor; Bun has none
+    check(
+      "M8: operator numbers reach the file through the admin token (worker) or stay absent (Bun)",
+      process.env.OPENSHARE_MATRIX_BACKEND === "bun"
+        ? st8.servers[0].gov === null
+        : st8.servers[0].gov?.budget > 0 && typeof st8.servers[0].gov.rows === "number" && typeof st8.servers[0].gov.fair === "number",
+      JSON.stringify(st8.servers[0].gov),
+    )
+    check("M8: with no viewer the share is unwatched and unstretched", st8.servers[0].watched === false && st8.servers[0].pace === 1 && st8.servers[0].intervalMs === 200, JSON.stringify(st8.servers[0]))
+    const share8 = (await adminShares(WORKER_URL)).find((s) => s.sessionID === mock6.SID)
+    const viewer8 = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${share8.id}/ws?paged=1`)
+    await new Promise((resolve, reject) => {
+      viewer8.onopen = resolve
+      viewer8.onerror = () => reject(new Error("M8 viewer ws failed"))
+      setTimeout(() => reject(new Error("M8 viewer open timeout")), 8000)
+    })
+    const watched8 = await waitFor(() => { const s = read8(); return s?.servers[0]?.watched === true ? s : false }, "M8: a viewer makes the share watched", 15000)
+    check("M8: a viewer attaching flips the state to watched with hints on", watched8.servers[0].viewers >= 1 && watched8.servers[0].hintMs > 0 && watched8.servers[0].mode === "live", JSON.stringify(watched8.servers[0]))
+    await sleepAsync(2500) // the join flush lands and is acked; then nothing moves
+    const idle8 = statSync(file8).mtimeMs
+    await sleepAsync(2500)
+    check("M8: an idle share's file is not rewritten", statSync(file8).mtimeMs === idle8, `${idle8} -> ${statSync(file8).mtimeMs}`)
+    viewer8.close()
     await sleepAsync(300)
   }
   await dispose6?.()

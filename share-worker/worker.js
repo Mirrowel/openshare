@@ -1054,6 +1054,16 @@ export class ShareDO {
     return paceAdvice(this.factor)
   }
 
+  /** The governor's numbers for the TUI's server line, sent only to an
+   * admin-authenticated plugin socket (the root token): the day's active
+   * share count and the account's budget are operator data, so a plain
+   * user token never receives them. Rides the ack the apply answers
+   * anyway - no request of its own. */
+  govInfo(fair) {
+    const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
+    return { rows: Math.round(this.govCtxRows ?? 0), fair: Math.round(fair), n: this.advice?.n ?? 1, budget, factor: this.factor }
+  }
+
 
   /** A plugin socket that completed its handshake. `except` skips the
    * socket a close event is about (a reconnect racing its predecessor). */
@@ -1329,7 +1339,7 @@ export class ShareDO {
       this.saveState(ws, st)
       // auth mirrors what we just stored (the DO builds a gate only from
       // a full non-empty pair)
-      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 })
+      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), ...(root ? { gov: this.govInfo((await this.governCtx({})).fair) } : {}) })
     }
     if (frame.attach) {
       const ident = await this.socketIdentity(st.token)
@@ -1376,6 +1386,7 @@ export class ShareDO {
         viewers: this.viewerCount(),
         joins: this.viewerJoins ?? 0,
         pace: paceAdvice(this.factor),
+        ...(ident.root ? { gov: this.govInfo((await this.governCtx({})).fair) } : {}),
       })
     }
     send({ op: "init", ok: false, error: "init needs create|attach" })
@@ -2538,13 +2549,14 @@ export class ShareDO {
     // demand sample) leaves on it for whichever instance wakes next
     meta.govRows = gov.rows + rowWrites
     const pace = this.governUpdate(gov, rowWrites, meta)
+    this.govCtxRows = meta.govRows
     await this.state.storage.put("meta", meta)
     const batch = [...ops.values()].map((op) => op.it)
     await this.broadcast({ op: "frame", status: displayStatus(meta), rev, items: redactItems(batch, meta.private) })
     // `paused` rides every ack: a steady-state socket never re-inits, so
     // an out-of-band unpause (the osh console, a PATCH) would otherwise
     // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace }]
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace, ...(body.root ? { gov: this.govInfo(gov.fair) } : {}) }]
   }
 
   /** One-time session summaries for shares created before summaries were

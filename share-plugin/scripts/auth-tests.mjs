@@ -645,6 +645,33 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     await req(W1, "DELETE", `/api/share/${init43.id}`, { token: CREATE_TOKEN })
   }
 
+  // T45 - the operator numbers (gov) ride init-ok and acks for the ADMIN
+  // token only: a user token's socket never sees the account's budget or
+  // its active-share count (worker only: Bun has no governor)
+  if (BACKEND !== "bun") {
+    const item45 = (mid, sid) => ({ type: "message", sessionID: sid, data: { id: mid, type: "user", time: { created: 1 }, text: "t45" } })
+    const root = wsSession(W1, CREATE_TOKEN)
+    await root.open()
+    root.send({ op: "init", create: { sessionID: "ses_t45r" } })
+    const ri = await root.wait("init")
+    ok("T45a an admin socket's init-ok carries the governor numbers", ri.ok === true && typeof ri.gov?.budget === "number" && ri.gov.budget > 0 && typeof ri.gov.fair === "number" && typeof ri.gov.n === "number", JSON.stringify(ri.gov))
+    root.send({ op: "sync", seq: 1, items: [item45("msg_t45r", "ses_t45r")] })
+    const ra = await root.wait("ack")
+    ok("T45b an admin socket's ack carries the day's rows", typeof ra.gov?.rows === "number" && ra.gov.rows > 0, JSON.stringify(ra.gov))
+    root.close()
+    const user = wsSession(W1, E)
+    await user.open()
+    user.send({ op: "init", create: { sessionID: "ses_t45u" } })
+    const ui = await user.wait("init")
+    ok("T45c a user token's init-ok carries no governor numbers", ui.ok === true && ui.gov === undefined, JSON.stringify(ui).slice(0, 200))
+    user.send({ op: "sync", seq: 1, items: [item45("msg_t45u", "ses_t45u")] })
+    const ua = await user.wait("ack")
+    ok("T45d a user token's ack carries none either", ua.gov === undefined, JSON.stringify(ua).slice(0, 200))
+    user.close()
+    await req(W1, "DELETE", `/api/share/${ri.id}`, { token: CREATE_TOKEN })
+    await req(W1, "DELETE", `/api/share/${ui.id}`, { token: CREATE_TOKEN })
+  }
+
   // T44 - the write governor's hard stop (worker only: Bun has no row
   // quota). Past its fair share with slack (3000 rows budgeted, one share
   // active, x1.2 slack), a frame carrying items is refused with a retry
