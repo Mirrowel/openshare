@@ -2282,22 +2282,30 @@ export class ShareDO {
     if (hardDels.length) await deleteBatched(this.state.storage, hardDels)
     // message index (ordered id list per session, the paging authority):
     // fold this frame's message ops in. A session indexed for the first
-    // time is built from storage in bounded pages before the fold.
+    // time is built from storage in bounded pages before the fold. The
+    // row is written only when the fold changed something structural
+    // (membership, role, tools, preview, a size drift past the
+    // threshold): a streaming message's byte count otherwise rewrites a
+    // whole session's index every flush. A frame carrying a status is a
+    // turn boundary and lands the exact sizes.
     const touched = new Set()
     for (const op of ops.values()) {
       if (op.it?.type !== "message") continue
       const sid = op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? ""
       if (sid) touched.add(sid)
     }
+    const settle = !!body.status
     for (const sid of touched) {
       const k = indexKey(sid)
       const list = (await this.state.storage.get(k)) ?? (await this.buildIndexChunked(sid))
+      let persist = settle
       for (const op of ops.values()) {
         if (op.it?.type !== "message") continue
         if ((op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? "") !== sid) continue
-        indexApply(list, op.it, op.del, JSON.stringify(op.it).length)
+        const r = indexApply(list, op.it, op.del, JSON.stringify(op.it).length)
+        if (r.changed && !r.sizeOnly) persist = true
       }
-      await this.state.storage.put(k, list)
+      if (persist) await this.state.storage.put(k, list)
     }
     meta.rev = rev
     meta.lastActive = Date.now()

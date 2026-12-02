@@ -125,35 +125,46 @@ export function tasksOf(tuple) {
 
 const byCreated = (a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
 
+/** A message's stored size is folded into the index only once it drifts
+ * this far (both bounds): a streaming message rewrites its row every
+ * flush otherwise, and the page budget tolerates the lag. */
+export const SIZE_DRIFT_BYTES = 4096
+export const SIZE_DRIFT_RATIO = 1.5
+
 /**
  * Fold one upserted or deleted message item into a session's index.
  * Mutates and returns `list`; membership-only, so a content update that
  * keeps the message in place costs a sort-free in-place replace.
+ * `changed` says the stored index differs from `list`; `sizeOnly` says the
+ * difference is a small byte-count drift, which a row-priced store may
+ * skip persisting until a later flush (the turn-end status frame).
  */
 export function indexApply(list, it, deleted, bytes) {
   const sid = sessionOf(it)
   const t = tupleOf(it, bytes)
-  if (!t) return { list, sid, changed: false }
+  if (!t) return { list, sid, changed: false, sizeOnly: false }
   const i = list.findIndex((e) => e[0] === t[0])
   if (deleted) {
-    if (i < 0) return { list, sid, changed: false }
+    if (i < 0) return { list, sid, changed: false, sizeOnly: false }
     list.splice(i, 1)
-    return { list, sid, changed: true }
+    return { list, sid, changed: true, sizeOnly: false }
   }
   if (i < 0) {
     list.push(t)
     list.sort(byCreated)
-    return { list, sid, changed: true }
+    return { list, sid, changed: true, sizeOnly: false }
   }
   const prev = list[i]
-  const sizeChanged = t[2] !== prev[2] || t[3] !== prev[3] || t[4] !== prev[4]
+  const sizeOnly = t[2] !== prev[2] && t[1] === prev[1] && t[3] === prev[3] && t[4] === prev[4] && t[5] === prev[5] && t[6] === prev[6]
+    && !(t[2] > prev[2] + SIZE_DRIFT_BYTES && t[2] > prev[2] * SIZE_DRIFT_RATIO)
+  const changed = sizeOnly || t[1] !== prev[1] || t[2] !== prev[2] || t[3] !== prev[3] || t[4] !== prev[4] || t[5] !== prev[5] || t[6] !== prev[6]
   if (prev[1] === t[1]) {
     list[i] = t
-    return { list, sid, changed: sizeChanged }
+    return { list, sid, changed, sizeOnly }
   }
   list[i] = t
   list.sort(byCreated)
-  return { list, sid, changed: true }
+  return { list, sid, changed: true, sizeOnly: false }
 }
 
 /**

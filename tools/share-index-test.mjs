@@ -47,6 +47,22 @@ assert.equal(r.changed, true)
 assert.deepEqual(list.map((t) => t[0]), ["a", "b", "c"])
 ok("indexApply refreshes size and tool count in place")
 
+// size drift: an update that only grows the bytes is `sizeOnly` until it
+// passes BOTH drift bounds (4 KB and half again), which a row-priced store
+// may skip persisting until a later flush lands the exact sizes
+const drift = []
+indexApply(drift, msg("d", 40, 10000), false, 10000)
+let dr = indexApply(drift, msg("d", 40, 12000), false, 12000)
+assert.equal(dr.changed, true)
+assert.equal(dr.sizeOnly, true)
+dr = indexApply(drift, msg("d", 40, 17000), false, 17000)
+assert.equal(dr.sizeOnly, true) // past the byte bound, under the ratio bound
+dr = indexApply(drift, msg("d", 40, 26000), false, 26000)
+assert.equal(dr.sizeOnly, false) // past both bounds against the stored 17000
+dr = indexApply(drift, msg("d", 40, 26000, "user"), false, 26000)
+assert.equal(dr.sizeOnly, false) // a role change is never size-only
+ok("indexApply flags a byte-only drift as sizeOnly until it passes the drift bounds")
+
 // a user message edited later keeps its preview slot, refreshed in place
 const userList = []
 indexApply(userList, { type: "message", sessionID: "s1", data: { id: "u1", type: "user", text: "first", time: { created: 1 } } }, false, 30)

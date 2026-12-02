@@ -298,6 +298,36 @@ try {
     await req(W, "DELETE", `/api/share/${IDR}`, { body: { secret: SECRETR } })
   }
 
+  // ---- P15 the index row follows structure, not every byte ---------------
+  // The worker pays one stored row per index rewrite, so a flush that only
+  // grew a message leaves its index size at the last landed value (inside
+  // the drift bound); the turn-boundary status frame lands the exact size.
+  // Bun keeps exact per-message rows and has no quota to save, so the
+  // lagging assertion is the worker's alone.
+  {
+    const R5 = "ses_pg_idx"
+    const created5 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R5 } })
+    const ID5 = created5.json?.id ?? ""
+    const S5 = created5.json?.secret ?? ""
+    const msg5 = (text, extra = []) => ({ type: "message", sessionID: R5, data: { id: "msg_pg_idx_1", type: "assistant", time: { created: 1 }, content: [{ type: "text", text }, ...extra] } })
+    const size5 = async () => ((await req(W, "GET", `/api/share/${ID5}/data?paged=1&budget=first`)).json?.index?.messages?.[R5] ?? []).find((t) => t[0] === "msg_pg_idx_1")?.[2]
+    const sync5 = (data, status) => req(W, "POST", `/api/share/${ID5}/sync`, { body: { secret: S5, data, ...(status ? { status } : {}) } })
+    await sync5([msg5("a".repeat(1000))], "live")
+    const b0 = await size5()
+    const grown = msg5("a".repeat(3000))
+    await sync5([grown])
+    const b1 = await size5()
+    ok("P15 a mid-turn growth inside the drift bound leaves the index size as landed", BACKEND !== "wrangler" || b1 === b0, `${b0} -> ${b1}`)
+    await sync5([grown], "completed")
+    const b2 = await size5()
+    ok("P15 a status frame lands the exact size", b2 === JSON.stringify(grown).length && b2 > (BACKEND === "wrangler" ? b1 : b0), `${b2} vs ${JSON.stringify(grown).length}`)
+    const tooled = msg5("a".repeat(3000), [{ type: "tool", id: "prt_pg_idx", name: "read", state: { status: "completed", input: {}, content: [] } }])
+    await sync5([tooled])
+    const b3 = await size5()
+    ok("P15 a structural change lands at once", b3 === JSON.stringify(tooled).length, `${b3} vs ${JSON.stringify(tooled).length}`)
+    await req(W, "DELETE", `/api/share/${ID5}`, { body: { secret: S5 } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)
