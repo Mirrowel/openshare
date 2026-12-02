@@ -48,8 +48,8 @@ import { createHash } from "node:crypto"
 import { isAbsolute, join } from "node:path"
 import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOverrides, loadConfig, resolveShareMode, spoolDirFor, URL_FILE_NONE, resolveServer, saveServerToken, saveShareOverrides, type ShareConfig, type ShareMode, type ServerEntry } from "./config.js"
 import { resolveFor } from "./share-settings.js"
-import { pairPromptID, type PairMsg } from "./task-pairing.js"
-import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
+import { pairPromptID, promptChanged, type PairMsg } from "./task-pairing.js"
+import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, itemTombstone, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
 import { isV2Page, walkMessagePages } from "./backfill-pages.js"
 import { queueBindingWrite } from "./binding-queue.js"
 import { activeRules, redactItem, type RedactionHit } from "./redact.js"
@@ -239,6 +239,8 @@ export type ClientApi = {
     diff?(input: { path: { id: string }; query?: Record<string, unknown> }): Promise<unknown>
     status?(input?: { query?: Record<string, unknown> }): Promise<unknown>
   }
+  /** v1 only: the tool registry for one model ({id, description, parameters}[]) */
+  tool?: { list?(input: { query: { provider: string; model: string } }): Promise<unknown> }
 }
 
 export type EngineDeps = {
@@ -249,11 +251,37 @@ export type EngineDeps = {
   options?: Record<string, unknown>
 }
 
+/** One model request seen by a hook, before it is matched to messages. */
+export type RequestInput = {
+  /** request time (ms); default now */
+  at?: number
+  /** the resolved system prompt */
+  system?: string
+  /** the request's generation parameters */
+  params?: Record<string, unknown>
+  /** the tool set the request carried (v2); omitted on v1, where the
+   *  registry list for the model is fetched instead */
+  tools?: Array<{ name: string; description: string; input: unknown }>
+  /** v2 requests carry their tools exactly; the v1 registry is a stand-in */
+  toolsSource?: "request" | "registry"
+  model?: { providerID: string; id: string }
+  agent?: string
+}
+
 export type Engine = {
   hooks: {
     event: (evt: { event?: { type?: string; properties?: Record<string, unknown> } }) => Promise<void>
     dispose: () => Promise<void>
+    /** v1 host hooks: the resolved system prompt and the final parameters
+     *  of a session's model request (the primary flow only) */
+    "experimental.chat.system.transform"?: (input: { sessionID?: string }, output: { system: string[] }) => Promise<void>
+    "chat.params"?: (
+      input: { sessionID?: string; agent?: string; model?: { providerID?: string; id?: string } },
+      output: { temperature?: number; topP?: number; topK?: number; maxOutputTokens?: number; options?: Record<string, unknown> },
+    ) => Promise<void>
   }
+  /** v2 host: the session "context" hook's draft of a model request */
+  noteRequest: (sessionID: string, input: RequestInput) => void
   mode: ShareMode
   config: () => ShareConfig
 }
@@ -305,6 +333,10 @@ function itemFor(type: string, data: unknown, sessionID: string): ItemEntry | un
   // group without guessing
   if (type === "message") return { key: `message/${(data as MessageInfo)?.id ?? ""}`, item: { type, sessionID, data } }
   if (type === "session_diff") return { key: `session_diff/${sessionID}`, item: { type, sessionID, data } }
+  // request capture items are versioned per session by content hash
+  if (type === "system_prompt" || type === "tools") {
+    return { key: `${type}/${sessionID}/${(data as { id?: string })?.id ?? ""}`, item: { type, sessionID, data } }
+  }
   return undefined
 }
 
@@ -424,6 +456,7 @@ export function createEngine(deps: EngineDeps): Engine {
         event: async () => {},
         dispose: async () => {},
       },
+      noteRequest: () => {},
     }
   }
   logStatus(`share mode: ${mode} (directory: ${deps.directory ?? "?"} worktree: ${deps.worktree ?? "?"})`)
@@ -780,6 +813,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // re-activation re-backfills the whole session (unshare -> share
     // again): the enqueue dedupe must not skip the returning content
     st.sentHash.clear()
+    deliverSavedRequests(sid)
     const gated = mode === "manual" || opts2?.gated === true
     if (gated) {
       // seed the share status from the session's CURRENT state before
@@ -2333,6 +2367,10 @@ export function createEngine(deps: EngineDeps): Engine {
       if (typeof child !== "string" || !child) continue
       if (childToParent.get(child) === st.sid) continue
       childToParent.set(child, st.sid)
+      // the child's requests were captured under its own id while it had no
+      // state to deliver through: now that it routes to the parent's share,
+      // its saved prompt and tool set can go out
+      deliverSavedRequests(child)
       // the child's content is not on the share yet: load it from the host
       // (detached - enqueue is synchronous and on the hot path). Recorded
       // so the activation backfill's own child pass skips it: both used
@@ -2756,6 +2794,250 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
+  // ---- request capture: system prompt, tools, parameters ----------------
+  // The hosts hand a plugin the RESOLVED request only at request time and
+  // persist none of it (v1: the two chat hooks; v2: the session "context"
+  // hook, primary flow only). A share therefore carries the requests made
+  // while the plugin was loaded: older assistant messages stay unstamped
+  // and the viewer says so.
+  // The records live outside SessionState on purpose: manual mode keeps no
+  // state for a dormant session, yet its requests still happen, and a share
+  // created mid-turn must still stamp that turn's messages.
+
+  type RequestRecord = { at: number; prompt?: string; tools?: string; toolsPending?: string; params?: Record<string, unknown> }
+  /** saved system_prompt / tools items of one session: every key ever saved
+   *  (the cap's tombstones need them) and its data */
+  type Versioned = { keys: string[]; data: Map<string, Record<string, unknown>> }
+  type ToolCache = { at: number; entries?: RequestInput["tools"]; inflight?: Promise<void> }
+  /** records per session, ascending `at`: the steps of the running turn */
+  const reqLog = new Map<string, RequestRecord[]>()
+  const versioned = new Map<string, Map<string, Versioned>>()
+  /** v1 parks each request's prompt here until its parameters hook joins
+   *  it; a queue per session, so interleaved preps join in order */
+  const v1PendingSystem = new Map<string, Array<{ at: number; system: string[] }>>()
+  const v1ToolCache = new Map<string, ToolCache>()
+
+  const REQ_RECORDS = 8
+  /** a record stamps assistant messages created at most this long after it */
+  const REQ_TTL_MS = 10 * 60_000
+  /** ingestion lags the bus: a message created this soon BEFORE its
+   *  request's record still answers that record */
+  const REQ_PAIR_SLACK_MS = 2_000
+  /** a shorter prompt is the host's small-model request (a summary, a
+   *  title), not the agent's prompt */
+  const PROMPT_MIN_CHARS = 600
+  const PROMPT_CAP = 12
+  /** never below REQ_RECORDS: a live record must not name a tombstoned set */
+  const TOOLS_CAP = 8
+  /** v1 registry lists are refetched after this long (a refetch that fails
+   *  still serves the previous list) */
+  const TOOL_CACHE_MS = 10 * 60_000
+  const CAPTURED_SESSIONS = 64
+  /** parked prompts kept per v1 session: one per request in flight */
+  const V1_PENDING_MAX = 8
+  /** a parked v1 prompt no parameters hook claimed: its request was
+   *  abandoned, and the next request must not be joined with it */
+  const V1_PENDING_MAX_MS = 30_000
+
+  const hashId = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 12)
+
+  /** bounded per-session maps, least-recently-USED evicted: a long-lived
+   *  session must not be pushed out by its many short-lived children */
+  const touchLru = <T>(map: Map<string, T>, sid: string) => {
+    const value = map.get(sid)
+    if (value !== undefined) {
+      map.delete(sid)
+      map.set(sid, value)
+    }
+    while (map.size > CAPTURED_SESSIONS) map.delete(map.keys().next().value as string)
+  }
+
+  /** queue an item for a session's share when the engine has state for it */
+  const deliver = (sid: string, entry: ItemEntry | undefined) => {
+    const st = sessionStateOf(sid)
+    if (st && !st.closed) enqueue(st, entry)
+  }
+
+  /** Save one version of a session's system_prompt / tools item (keyed by
+   *  content hash, so an unchanged version is neither re-stored nor
+   *  re-sent) and tombstone the oldest versions past the cap. */
+  const saveVersioned = (sid: string, type: "system_prompt" | "tools", cap: number, data: Record<string, unknown> & { id: string }): string => {
+    let byType = versioned.get(sid)
+    if (!byType) versioned.set(sid, (byType = new Map()))
+    let state = byType.get(type)
+    if (!state) byType.set(type, (state = { keys: [], data: new Map() }))
+    const key = data.id
+    if (state.data.has(key)) return key
+    state.keys.push(key)
+    state.data.set(key, data)
+    for (const id of state.keys.splice(0, Math.max(0, state.keys.length - cap))) {
+      state.data.delete(id)
+      deliver(sid, { key: `${type}/${sid}/${id}`, item: itemTombstone(type, sid, id) })
+    }
+    deliver(sid, itemFor(type, data, sid))
+    return key
+  }
+
+  const savePrompt = (sid: string, text: string, meta: Record<string, unknown>): string | undefined => {
+    if (text.length < PROMPT_MIN_CHARS) return undefined
+    const state = versioned.get(sid)?.get("system_prompt")
+    const curKey = state?.keys.at(-1)
+    const cur = curKey === undefined ? undefined : state?.data.get(curKey)
+    if (cur && typeof cur.text === "string" && !promptChanged(text, cur.text)) return curKey
+    return saveVersioned(sid, "system_prompt", PROMPT_CAP, { id: hashId(text), text, created: Date.now(), ...meta })
+  }
+
+  const saveTools = (sid: string, tools: NonNullable<RequestInput["tools"]>, source: string, meta: Record<string, unknown>): string =>
+    saveVersioned(sid, "tools", TOOLS_CAP, { id: hashId(JSON.stringify(tools)), tools, count: tools.length, created: Date.now(), source, ...meta })
+
+  const noteRequest = (sid: string, input: RequestInput): void => {
+    // a known-short prompt is the host's small-model request: not captured
+    if (input.system !== undefined && input.system.length < PROMPT_MIN_CHARS) return
+    touchLru(reqLog, sid)
+    touchLru(versioned, sid)
+    const at = input.at ?? Date.now()
+    const meta = { ...(input.model ? { model: input.model } : {}), ...(input.agent ? { agent: input.agent } : {}) }
+    const prompt = input.system === undefined ? undefined : savePrompt(sid, input.system, meta)
+    const tools = input.tools?.length ? saveTools(sid, input.tools, input.toolsSource ?? "request", meta) : undefined
+    const rec: RequestRecord = {
+      at,
+      ...(prompt ? { prompt } : {}),
+      ...(tools ? { tools } : {}),
+      ...(input.params ? { params: input.params } : {}),
+    }
+    if (input.tools === undefined && input.model && input.toolsSource === undefined) rec.toolsPending = `${input.model.providerID}/${input.model.id}`
+    const log = reqLog.get(sid)
+    if (!log) reqLog.set(sid, [rec])
+    else {
+      // a parked v1 prompt can join its parameters late: keep the log sorted
+      let i = log.length
+      while (i > 0 && log[i - 1].at > at) i--
+      log.splice(i, 0, rec)
+    }
+    const records = reqLog.get(sid) as RequestRecord[]
+    while (records.length > REQ_RECORDS || at - records[0].at > REQ_TTL_MS) records.shift()
+  }
+
+  /** v1 has no hook that sees a request's tool list: the registry list for
+   *  the model stands in, as-is. The first use per model fetches it and the
+   *  records waiting on THAT model's list are completed when it lands. */
+  const v1Tools = (sid: string) => {
+    const complete = (cacheKey: string, cache: ToolCache) => {
+      if (!cache.entries) return
+      const slash = cacheKey.indexOf("/")
+      const model = { providerID: cacheKey.slice(0, slash), id: cacheKey.slice(slash + 1) }
+      let key: string | undefined
+      for (const rec of reqLog.get(sid) ?? []) {
+        if (rec.toolsPending !== cacheKey) continue
+        key ??= saveTools(sid, cache.entries, "registry", { model })
+        rec.tools = key
+        delete rec.toolsPending
+      }
+      if (key) restampSession(sid)
+    }
+    for (const rec of reqLog.get(sid) ?? []) {
+      if (!rec.toolsPending) continue
+      const cacheKey = rec.toolsPending
+      const slash = cacheKey.indexOf("/")
+      const model = { providerID: cacheKey.slice(0, slash), id: cacheKey.slice(slash + 1) }
+      const tool = (sessionStateOf(sid)?.client ?? deps.client)?.tool
+      if (!tool || typeof tool.list !== "function") {
+        delete rec.toolsPending
+        continue
+      }
+      const cache = v1ToolCache.get(cacheKey) ?? { at: 0 }
+      v1ToolCache.set(cacheKey, cache)
+      touchLru(v1ToolCache, cacheKey)
+      if (cache.entries && Date.now() - cache.at < TOOL_CACHE_MS) {
+        complete(cacheKey, cache)
+        continue
+      }
+      if (!cache.inflight) {
+        cache.inflight = (async () => {
+          try {
+            const raw = unwrap(await tool.list!({ query: { provider: model.providerID, model: model.id } }))
+            const list = (Array.isArray(raw) ? raw : [])
+              .map((t) => ({ name: String(t?.id ?? ""), description: String(t?.description ?? ""), input: t?.parameters ?? {} }))
+              .filter((t) => t.name)
+              .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+            // an unexpected (non-array, empty) payload is a failed read,
+            // not an empty tool set: the records stay pending and retry
+            if (list.length) {
+              cache.entries = list
+              cache.at = Date.now()
+            }
+          } catch {
+            // registry unavailable: those turns show their tools as not captured
+          } finally {
+            cache.inflight = undefined
+          }
+        })()
+      }
+      void cache.inflight.then(() => complete(cacheKey, cache))
+    }
+  }
+
+  /** Every assistant message answers the newest request recorded at or
+   *  before its creation; only when there is none (ingestion lag) does the
+   *  OLDEST request inside the pair slack answer it. It gets
+   *  metadata.openshare.req naming the saved prompt / tools items and the
+   *  parameters. Re-applied on every pass: v2 hosts hand the engine fresh
+   *  message objects on each refresh, and a v1 record's tools can land
+   *  after its first stamp. */
+  const stampRequests = (bySession: Map<string, IndexedMessage[]>) => {
+    for (const [sid, list] of bySession) {
+      const log = reqLog.get(sid)
+      if (!log?.length) continue
+      for (const m of list) {
+        if (m.role !== "assistant") continue
+        let rec: RequestRecord | undefined
+        for (let j = log.length - 1; j >= 0; j--) {
+          if (log[j].at <= m.created) {
+            rec = log[j]
+            break
+          }
+        }
+        rec ??= log.find((r) => r.at - m.created <= REQ_PAIR_SLACK_MS)
+        if (!rec || m.created - rec.at > REQ_TTL_MS) continue
+        const want: Record<string, unknown> = {}
+        if (rec.prompt) want.prompt = rec.prompt
+        if (rec.tools) want.tools = rec.tools
+        if (rec.params) want.params = rec.params
+        if (!Object.keys(want).length) continue
+        const d = m.data as Record<string, any>
+        const have = (d.metadata?.openshare as { req?: Record<string, unknown> } | undefined)?.req
+        if (have && JSON.stringify(have) === JSON.stringify(want)) continue
+        d.metadata = { ...(d.metadata ?? {}), openshare: { ...((d.metadata?.openshare as Record<string, unknown> | undefined) ?? {}), req: want } }
+        reEnqueueMessage(m)
+      }
+    }
+  }
+
+  /** re-run the request stamps over a session's known messages: a v1 tool
+   *  set that lands late must reach replies already stamped without it (a
+   *  flush carrying only the tools item skips the stamps pass) */
+  const restampSession = (sid: string) => {
+    const list: IndexedMessage[] = []
+    for (const m of msgIndex.values()) if (m.sid === sid) list.push(m)
+    if (list.length) stampRequests(new Map([[sid, list]]))
+  }
+
+  /** a share created (or re-created) after requests were captured: the
+   *  running request happened while the session had no state, and a
+   *  re-share re-backfills replies that keep their stamps, so every saved
+   *  version a live record still names goes out */
+  const deliverSavedRequests = (sid: string) => {
+    const named = new Set<string>()
+    for (const rec of reqLog.get(sid) ?? []) for (const key of [rec.prompt, rec.tools]) if (key) named.add(key)
+    for (const [type, state] of versioned.get(sid) ?? []) {
+      for (const key of state.keys) {
+        if (!named.has(key)) continue
+        const data = state.data.get(key)
+        if (data) deliver(sid, itemFor(type, data, sid))
+      }
+    }
+  }
+
   const stampsPass = (st: SessionState) => {
     // skip entirely when this flush carries no message items: every
     // index mutation rides a message item through the queue (inserts via
@@ -2783,6 +3065,7 @@ export function createEngine(deps: EngineDeps): Engine {
     stampTaskAgents(bySession)
     stampTaskPromptLinks(bySession)
     stampFileLanguages()
+    stampRequests(bySession)
   }
 
   // ---- contract v2 message assembly --------------------------------------
@@ -2862,7 +3145,9 @@ export function createEngine(deps: EngineDeps): Engine {
     if (e.info) emitMerged(st, sid, messageID)
   }
 
-  const remove = (st: SessionState) => {
+  // `deleted` marks a real session deletion; an unshare keeps the session's
+  // captured requests so sharing again re-delivers them
+  const remove = (st: SessionState, deleted = false) => {
     st.closed = true
     st.activated = false
     if (st.timer) clearTimeout(st.timer)
@@ -2945,6 +3230,11 @@ export function createEngine(deps: EngineDeps): Engine {
       const pfx = `${sid}:`
       for (const k of msgIndex.keys()) if (k.startsWith(pfx)) msgIndex.delete(k)
       for (const k of tombstoned) if (k.startsWith(pfx)) tombstoned.delete(k)
+      if (deleted) {
+        reqLog.delete(sid)
+        versioned.delete(sid)
+        v1PendingSystem.delete(sid)
+      }
     }
     for (const [child, parent] of childToParent) if (parent === stSid || child === stSid) childToParent.delete(child)
     sessions.delete(st.sid)
@@ -3267,6 +3557,7 @@ export function createEngine(deps: EngineDeps): Engine {
 
     mode,
     config: () => cfg,
+    noteRequest,
     hooks: {
       event: async ({ event }) => {
         const t = event?.type
@@ -3480,8 +3771,50 @@ export function createEngine(deps: EngineDeps): Engine {
           // the session is gone: its per-share overrides (config shares
           // section) must not outlive it
           deleteShareOverrides(sid)
-          chain = chain.then(() => remove(st)).catch((e) => logError("remove error", (e as Error)?.message || e))
+          chain = chain.then(() => remove(st, true)).catch((e) => logError("remove error", (e as Error)?.message || e))
         }
+      },
+
+      // v1 request capture: the host runs both hooks inside one request
+      // preparation (system first, parameters after); the prompt is parked
+      // by the first and joined with the parameters by the second
+      "experimental.chat.system.transform": async (input, output) => {
+        const sid = input?.sessionID
+        if (!sid || !Array.isArray(output?.system)) return
+        const parked = { at: Date.now(), system: output.system.slice() }
+        const queue = v1PendingSystem.get(sid)
+        if (queue) queue.push(parked)
+        else v1PendingSystem.set(sid, [parked])
+        touchLru(v1PendingSystem, sid)
+        const pending = v1PendingSystem.get(sid) as { at: number; system: string[] }[]
+        while (pending.length > V1_PENDING_MAX) pending.shift()
+      },
+
+      "chat.params": async (input, output) => {
+        const sid = input?.sessionID
+        if (!sid) return
+        const queue = v1PendingSystem.get(sid)
+        touchLru(v1PendingSystem, sid)
+        // a prompt parked by a request that never reached its parameters
+        // hook must not be joined with this one
+        while (queue?.length && Date.now() - queue[0].at > V1_PENDING_MAX_MS) queue.shift()
+        const pending = queue?.shift()
+        const model = input.model
+        const ref = model?.providerID && model?.id ? { providerID: String(model.providerID), id: String(model.id) } : undefined
+        noteRequest(sid, {
+          at: pending?.at,
+          system: pending?.system.join("\n"),
+          params: {
+            temperature: output?.temperature,
+            topP: output?.topP,
+            topK: output?.topK,
+            maxOutputTokens: output?.maxOutputTokens,
+            options: { ...(output?.options ?? {}) },
+          },
+          model: ref,
+          agent: input.agent,
+        })
+        if (ref) v1Tools(sid)
       },
 
       dispose: async () => {

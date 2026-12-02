@@ -14,9 +14,17 @@
 // timing); arrival covers prompts the host transformed past recognition.
 // The same ladder ships in share-viewer/src/task-pairing.ts for old
 // unstamped shares - keep the two in step.
+//
+// Also home of the system-prompt similarity rule the request capture
+// uses to save a prompt once per CHANGE (promptChanged below).
 
 export type PairCall = { partID: string; created: number; prompt?: string }
 export type PairMsg = { id: string; created: number; text: string }
+
+/** a system prompt drifts at most this many tokens (or 1% of its length,
+ *  whichever is larger) to still count as the same prompt */
+export const PROMPT_DRIFT_TOKENS = 8
+export const PROMPT_DRIFT_FRACTION = 0.01
 
 /** v2 hosts prepend this preamble to a NEW child's first prompt. */
 export const V2_SUBAGENT_PREAMBLE = "You are a subagent spawned by another session."
@@ -101,6 +109,41 @@ export function promptCoverage(childText: string, prompt: string): number {
     return s + add
   }, 0)
   return Math.min(1, matched / total)
+}
+
+/** Whether a request's system prompt is "the same" as the session's saved
+ *  one. Hosts inject the date (and little else) into every request, so
+ *  trivial drift must reuse the saved item; a real change (another
+ *  agent's prompt, an edited instruction file) moves more than
+ *  max(PROMPT_DRIFT_TOKENS, PROMPT_DRIFT_FRACTION) of the prompt's tokens.
+ *
+ *  Lines align first: cheap, and it isolates the drifted region so the
+ *  token-level pass runs on that region only (a 20k-token prompt that
+ *  moved one line costs a line alignment, not a token diff). Both sides
+ *  count: text removed and text added. */
+export function promptChanged(next: string, saved: string): boolean {
+  if (next === saved) return false
+  const a = saved.replace(/\r\n/g, "\n").split("\n")
+  const b = next.replace(/\r\n/g, "\n").split("\n")
+  const blocks = matchingBlocks(a, b)
+  const missed = (lines: string[], side: 0 | 1) => {
+    const out: string[] = []
+    let cursor = 0
+    for (const [aStart, bStart, len] of blocks) {
+      const start = side === 0 ? aStart : bStart
+      for (let i = cursor; i < start; i++) out.push(lines[i])
+      cursor = start + len
+    }
+    for (let i = cursor; i < lines.length; i++) out.push(lines[i])
+    return out
+  }
+  const ta = normTokens(missed(a, 0).join("\n"))
+  const tb = normTokens(missed(b, 1).join("\n"))
+  const tokenBlocks = matchingBlocks(ta, tb)
+  const matchedTokens = (side: 0 | 1) => tokenBlocks.reduce((n, blk) => n + blk[2], 0)
+  const changed = ta.length - matchedTokens(0) + tb.length - matchedTokens(1)
+  const total = Math.max(normTokens(saved).length, normTokens(next).length)
+  return changed > Math.max(PROMPT_DRIFT_TOKENS, PROMPT_DRIFT_FRACTION * total)
 }
 
 /** The child prompt the call created, or undefined. `candidates` must be

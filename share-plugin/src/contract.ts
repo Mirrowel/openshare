@@ -15,17 +15,32 @@
 //   session_diff data = FileDiffInfo[] (v2 review shapes)
 //   model        data = [{id, providerID, name?}]
 //   prefs        data = viewer preferences
+//   system_prompt data = {id, text, created, model?, agent?} — the resolved
+//                system prompt of a model request, saved per CHANGE (a
+//                request whose prompt differs only trivially from the
+//                session's saved one reuses that id); id = hash(text)
+//   tools        data = {id, tools: [{name, description, input}], created,
+//                model?, source: "request" | "registry"} — the tool set a
+//                request carried; id = hash(tools)
+// Request stamps: each assistant message carries metadata.openshare.req =
+//   {prompt?: <system_prompt id>, tools?: <tools id>, params?: {...}} — the
+//   request it answered (v1 hosts: variant rides on message.model.variant).
 // Tombstones: {type, del: true, data: {id}} — a message tombstone removes
 // the whole message (parts are embedded; no cascade needed).
 
 export const CONTRACT_VERSION = 2
 
-/** Message tombstone item. sessionID MUST ride along: viewers key
- * messages as message/<sessionID>/<id>, so an unstamped del misses the key
- * and undone turns resurrect on the live page (a refresh hides them because
- * the worker keys items differently). */
+/** Tombstone for one keyed item of a session. sessionID MUST ride along:
+ * viewers key items as <type>/<sessionID>/<id>, so an unstamped del misses
+ * the key and the item resurrects on the live page (a refresh hides it
+ * because the worker keys items differently). */
+export function itemTombstone(type: string, sessionID: string, id: string) {
+  return { type, del: true, sessionID, data: { id } } as const
+}
+
+/** Message tombstone item (see itemTombstone). */
 export function messageTombstone(sessionID: string, messageID: string) {
-  return { type: "message", del: true, sessionID, data: { id: messageID } } as const
+  return itemTombstone("message", sessionID, messageID)
 }
 
 // --- v2 content shapes (loose on purpose: the viewer's vendored v2
@@ -208,7 +223,15 @@ export function normalizeV1Message(
       ...(agents.length ? { agents } : {}),
       metadata: {
         ...(info.agent !== undefined ? { agent: String(info.agent) } : {}),
-        ...(model ? { model: { id: String(model.modelID ?? ""), providerID: String(model.providerID ?? "") } } : {}),
+        ...(model
+          ? {
+              model: {
+                id: String(model.modelID ?? ""),
+                providerID: String(model.providerID ?? ""),
+                ...(typeof model.variant === "string" && model.variant ? { variant: model.variant } : {}),
+              },
+            }
+          : {}),
       },
     }
     return { message }
@@ -277,7 +300,11 @@ export function normalizeV1Message(
       id,
       type: "assistant",
       agent: String(info.agent ?? "build"),
-      model: { id: String(info.modelID ?? ""), providerID: String(info.providerID ?? "") },
+      model: {
+        id: String(info.modelID ?? ""),
+        providerID: String(info.providerID ?? ""),
+        ...(typeof info.variant === "string" && info.variant ? { variant: info.variant } : {}),
+      },
       time: { created, streamed: (time?.started as number) ?? undefined, completed: (time?.completed as number) ?? undefined },
       content,
       cost,

@@ -69,6 +69,11 @@ type V2Context = {
     session?: V2SessionClient
     message?: V2MessageClient
   }
+  /** session hooks; "context" hands a plugin each PRIMARY model request's
+   *  draft ({sessionID, model, system: SystemPart[], options, agent, tools}) */
+  session?: {
+    hook?: <Name extends string>(name: Name, callback: (draft: any) => void | Promise<void>) => Promise<{ dispose: () => Promise<void> }>
+  }
   options?: Record<string, unknown>
   app?: { name?: string; version?: string; channel?: string }
   signal?: AbortSignal
@@ -225,6 +230,34 @@ export function createV2ServerSetup() {
       return () => {}
     }
 
+    // request capture: each primary model request's prompt, parameters and
+    // tool set reach the engine from the session "context" hook
+    let disposed = false
+    let hookRegistration: { dispose: () => Promise<void> } | undefined
+    void (async () => {
+      const hook = context.session?.hook
+      if (typeof hook !== "function") return
+      try {
+        const registration = await hook("context", (draft: any) => {
+          if (typeof draft?.sessionID !== "string") return
+          const tools = draft.tools && typeof draft.tools === "object" ? draft.tools : {}
+          engine.noteRequest(draft.sessionID, {
+            system: Array.isArray(draft.system) ? draft.system.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n") : undefined,
+            params: draft.options && typeof draft.options === "object" ? { ...draft.options } : undefined,
+            tools: Object.keys(tools)
+              .map((name) => ({ name, description: String(tools[name]?.description ?? ""), input: tools[name]?.input ?? {} }))
+              .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+            model: draft.model ? { providerID: String(draft.model.providerID ?? ""), id: String(draft.model.modelID ?? draft.model.id ?? "") } : undefined,
+            agent: typeof draft.agent === "string" ? draft.agent : undefined,
+          })
+        })
+        if (disposed) await registration.dispose().catch(() => {})
+        else hookRegistration = registration
+      } catch {
+        // an older beta without session hooks: nothing is captured
+      }
+    })()
+
     // debounced content re-sync per session: fetch info + messages through
     // the client adapter and feed them into the engine as the v1 events it
     // understands (session.updated / message.updated / message.part.updated).
@@ -267,8 +300,9 @@ export function createV2ServerSetup() {
                 })
               }
             }
-          } catch {
-            /* refresh is best-effort; the next event retries */
+          } catch (error) {
+            // refresh is best-effort; the next event retries
+            if (process.env.OPENSHARE_DEBUG_EVENTS) console.error(`[openshare] refresh failed for ${sessionID}:`, (error as Error)?.message || error)
           }
         })()
       }, 400)
@@ -286,6 +320,7 @@ export function createV2ServerSetup() {
             const sid = eventSessionID(event)
             if (!sid) continue
             const type = event.type
+            if (process.env.OPENSHARE_DEBUG_EVENTS) console.error(`[openshare] v2 event: ${type}`)
 
             if (type === "session.deleted") {
               await engine.hooks.event({ event: { type, properties: { sessionID: sid } } })
@@ -375,7 +410,9 @@ export function createV2ServerSetup() {
     })()
 
     return () => {
+      disposed = true
       unsubscribe()
+      void hookRegistration?.dispose().catch(() => {})
       for (const timer of pendingRefresh.values()) clearTimeout(timer)
       pendingRefresh.clear()
       void engine.hooks.dispose()
