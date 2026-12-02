@@ -48,7 +48,11 @@ function longestRun(a: string[], b: string[], alo: number, ahi: number, blo: num
     const js = byLine.get(a[i])
     if (!js) continue
     for (const j of js) {
-      const len = 1 + (run[j + 1 - blo] ?? 0)
+      // a run ending at (i, j) continues the one ending at (i+1, j+1): read
+      // that row's cell, and only when those tokens match - the rows are
+      // sparse (only matching positions are written), so an untouched slot
+      // still holds some older row's value
+      const len = 1 + (a[i + 1] === b[j + 1] ? run[j + 1 - blo] : 0)
       run[j - blo] = len
       if (len > bestLen) {
         bestLen = len
