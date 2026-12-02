@@ -8,10 +8,12 @@
 //     (session.metadata.updated, session.text.started, session.tool.*,
 //     session.step.*) — not v1's coarse session/message/part updates.
 //     Mapping strategy: structural events (created/deleted/metadata/
-//     status) pass into the engine directly; content events trigger a
-//     debounced re-sync that pulls the fresh message list through the
-//     client. The engine's keyed queue makes re-syncs idempotent, and
-//     correctness never depends on decoding every fine-grained shape.
+//     status) pass into the engine directly; stream deltas grow the
+//     streaming message for the live hints without a host read; other
+//     content events trigger a debounced refresh of the newest page
+//     through the client, and the turn's end one walk of the whole
+//     transcript. The engine's keyed queue makes refreshes idempotent,
+//     and correctness never depends on decoding every fine-grained shape.
 //
 //  2. Client: the v2 client speaks /api/session with {sessionID} inputs,
 //     unwrapped outputs and cursor pagination. The adapter below presents
@@ -58,7 +60,7 @@ type V2SessionClient = {
 }
 
 type V2MessageClient = {
-  list(input: { sessionID: string; limit?: number; cursor?: string }): Promise<unknown>
+  list(input: { sessionID: string; limit?: number; cursor?: string; order?: "asc" | "desc" }): Promise<unknown>
 }
 
 type V2Context = {
@@ -83,6 +85,11 @@ type V2Context = {
 // Contract v2: messages pass through VERBATIM as v2 session messages (the
 // engine's ingestion detects v2-native shapes and enqueues them directly —
 // no v1 conversion, no dropped compaction, no dropped user text).
+
+/** Messages a mid-turn refresh pulls (newest first from the host). A turn
+ * touches the messages at the tail; everything older is reconciled at
+ * turn end, when the whole transcript is walked once. */
+const NEWEST_PAGE = 50
 
 function adaptSessionClient(session: V2SessionClient | undefined, message: V2MessageClient | undefined, directory: string | undefined): ClientApi | undefined {
   if (!session) return undefined
@@ -124,6 +131,20 @@ function adaptSessionClient(session: V2SessionClient | undefined, message: V2Mes
     return out
   }
 
+  /** The newest `limit` messages, oldest first: what a mid-turn refresh
+   * needs (the streaming message and what surrounds it). The whole
+   * transcript is walked only where correctness needs it: backfills and
+   * the turn-end reconciliation. */
+  const listNewest = async (sessionID: string, limit: number) => {
+    if (!message) return []
+    const res = (await message.list({ sessionID, limit, order: "desc" })) as { data?: V2Message[] } | undefined
+    const data = Array.isArray(res?.data) ? res.data : []
+    return [...data]
+      .reverse()
+      .filter((raw) => raw && typeof raw === "object" && typeof (raw as { id?: unknown }).id === "string")
+      .map((raw) => ({ info: raw, parts: [] }))
+  }
+
   return {
     session: {
       async get(input) {
@@ -139,6 +160,8 @@ function adaptSessionClient(session: V2SessionClient | undefined, message: V2Mes
         return { data: await listAll() }
       },
       async messages(input) {
+        const q = (input.query ?? {}) as { limit?: unknown; order?: unknown }
+        if (q.order === "desc") return { data: await listNewest(input.path.id, Math.min(200, Number(q.limit) || NEWEST_PAGE)) }
         return { data: await listMessages(input.path.id) }
       },
       async diff(input) {
@@ -161,6 +184,9 @@ const SESSION_ITEM_EVENTS = new Set([
   "session.permissions",
   "session.compaction.started",
   "session.compaction.ended",
+  "session.revert.committed",
+  "session.revert.staged",
+  "session.revert.cleared",
 ])
 
 const CONTENT_EVENTS_PREFIXES = [
@@ -268,6 +294,9 @@ export function createV2ServerSetup() {
     // messages, so the share's first assistant content would only arrive on
     // the next change. Dedupe belongs engine-side, where dormancy is known.
     const pendingRefresh = new Map<string, ReturnType<typeof setTimeout>>()
+    // sessions whose pending refresh must walk the whole transcript (a
+    // partial refresh asked for it in the meantime)
+    const pendingFull = new Set<string>()
     // queued inbox inputs per session: v2 persists the prompt in the inbox
     // (delivery "queue") while the current turn still runs — the message
     // row can exist before the model ever sees it, and a mid-turn refresh
@@ -275,18 +304,25 @@ export function createV2ServerSetup() {
     // fires (the turn actually starts); "steer" inputs inject into the
     // live run, so they pass straight through.
     const queuedInbox = new Map<string, Set<string>>()
-    const refresh = (sessionID: string) => {
+    // `full` walks the whole transcript (turn end, structural events: the
+    // one place older messages can have moved); otherwise the newest page
+    const refresh = (sessionID: string, full = false) => {
+      if (full) pendingFull.add(sessionID)
       let timer = pendingRefresh.get(sessionID)
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
         pendingRefresh.delete(sessionID)
+        const whole = pendingFull.delete(sessionID)
         void (async () => {
           try {
             const info = await (client as NonNullable<typeof client>).session.get({ path: { id: sessionID } })
             await engine.hooks.event({
               event: { type: "session.updated", properties: { sessionID, info: (info as { data?: unknown }).data ?? info } },
             })
-            const messages = await (client as NonNullable<typeof client>).session.messages?.({ path: { id: sessionID } })
+            const messages = await (client as NonNullable<typeof client>).session.messages?.({
+              path: { id: sessionID },
+              ...(whole ? {} : { query: { limit: NEWEST_PAGE, order: "desc" } as never }),
+            })
             const list = ((messages as { data?: unknown })?.data ?? []) as Array<{ info: MessageInfo; parts: PartInfo[] }>
             const held = queuedInbox.get(sessionID)
             for (const message of list) {
@@ -371,7 +407,7 @@ export function createV2ServerSetup() {
               continue
             }
             if (SESSION_ITEM_EVENTS.has(type)) {
-              refresh(sid)
+              refresh(sid, true)
               continue
             }
             if (BUSY_EVENTS.has(type)) {
@@ -381,7 +417,7 @@ export function createV2ServerSetup() {
             }
             if (IDLE_EVENTS.has(type)) {
               await engine.hooks.event({ event: { type: "session.status", properties: { sessionID: sid, status: { type: "idle" } } } })
-              refresh(sid)
+              refresh(sid, true)
               continue
             }
             if (type === "session.error" || type === "session.execution.failed") {
@@ -392,6 +428,15 @@ export function createV2ServerSetup() {
             }
             if (ERROR_EVENTS.has(type)) {
               await engine.hooks.event({ event: { type: "session.status", properties: { sessionID: sid, status: { type: "retry" } } } })
+              continue
+            }
+            if (type === "session.text.delta" || type === "session.reasoning.delta") {
+              // a stream fragment: the engine grows the streaming message's
+              // part for the live hints; no host read for it
+              const data = (event.data ?? {}) as { assistantMessageID?: string; ordinal?: number; delta?: string }
+              await engine.hooks.event({
+                event: { type: "v2.delta", properties: { sessionID: sid, messageID: data.assistantMessageID, kind: type === "session.reasoning.delta" ? "reasoning" : "text", ordinal: data.ordinal, delta: data.delta } },
+              })
               continue
             }
             if (CONTENT_EVENTS_PREFIXES.some((prefix) => type.startsWith(prefix))) {
@@ -415,6 +460,7 @@ export function createV2ServerSetup() {
       void hookRegistration?.dispose().catch(() => {})
       for (const timer of pendingRefresh.values()) clearTimeout(timer)
       pendingRefresh.clear()
+      pendingFull.clear()
       void engine.hooks.dispose()
     }
   }

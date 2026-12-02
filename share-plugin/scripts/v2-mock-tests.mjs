@@ -54,6 +54,7 @@ function makeMockV2Host() {
     sessions: new Map(),
     messages: new Map(), // sessionID -> V2Message[]
     updates: [], // recorded session.update calls
+    listCalls: [], // recorded message.list queries (the adapter's read pattern)
   }
 
   const sessionInfo = () => ({
@@ -169,8 +170,12 @@ function makeMockV2Host() {
         },
       },
       message: {
-        async list({ sessionID }) {
-          return { data: store.messages.get(sessionID) ?? [], cursor: { next: null } }
+        async list(input) {
+          store.listCalls.push(input)
+          const all = store.messages.get(input.sessionID) ?? []
+          // host parity: order desc answers the newest page first
+          if (input.order === "desc") return { data: [...all].reverse().slice(0, input.limit ?? 50), cursor: { next: null } }
+          return { data: all, cursor: { next: null } }
         },
       },
     },
@@ -800,6 +805,66 @@ try {
     reshard.share.id !== first6.id && promptsB.length === 2 && promptsB.some((p) => p.data.text === PROMPT_A) && promptsB.some((p) => p.data.text === PROMPT_B) && reshard.items.some((i) => i.type === "tools") &&
       stampedB.length === 4 && stampedB.every((m) => promptsB.some((p) => p.data.id === m.data.metadata.openshare.req.prompt)),
     JSON.stringify({ prompts: promptsB.length, stamped: stampedB.length }))
+
+  // M7: live turns read the host's newest page, not the transcript. A
+  // watched session's stream deltas reach the viewer as hints without any
+  // host read; the content events around them refresh the newest page
+  // only; the turn's end walks the transcript once and lands the whole text.
+  {
+    const share7 = (await adminShares(WORKER_URL)).find((s) => s.sessionID === mock6.SID)
+    const MSG_STREAM = "msg_stream_7"
+    const streamMsg = (text) => ({ id: MSG_STREAM, type: "assistant", agent: "build", model: { providerID: "mockv2", id: "v2model" }, time: { created: Date.now() }, content: [{ type: "text", text }] })
+    mock6.store.messages.get(mock6.SID).push(streamMsg(""))
+    mock6.emit(mock6.event("session.message.updated"))
+    await waitFor(async () => {
+      const items = await shareItems6()
+      return items.some((i) => i.type === "message" && i.data?.id === MSG_STREAM) ? items : false
+    }, "M7: the streaming message is on the share", 45000)
+    const viewer7 = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${share7.id}/ws?paged=1`)
+    const hints7 = []
+    viewer7.onmessage = (m) => {
+      const f = JSON.parse(m.data)
+      if (f.op === "hint") hints7.push(f)
+    }
+    await new Promise((resolve, reject) => {
+      viewer7.onopen = resolve
+      viewer7.onerror = () => reject(new Error("M7 viewer ws failed"))
+      setTimeout(() => reject(new Error("M7 viewer open timeout")), 8000)
+    })
+    await sleepAsync(600) // the join flush lands and is acked
+    const callsBefore = mock6.store.listCalls.length
+    const streamStart = mock6.store.listCalls.length
+    mock6.emit(mock6.event("session.step.started"))
+    await sleepAsync(700) // the busy refresh (newest page) lands before the deltas
+    // a secret split across two deltas must never show in part
+    const deltas = ["Hello ", "from ", "the ", "stream. ", "key AKIA", "ABCDEFGHIJKLMNOP ", "done"]
+    for (const delta of deltas) {
+      mock6.emit(mock6.event("session.text.delta", { assistantMessageID: MSG_STREAM, ordinal: 0, delta }))
+      if (delta === "the ") mock6.emit(mock6.event("session.message.updated")) // a content event mid-turn: newest page only
+      await sleepAsync(120)
+    }
+    const hintedText = () => hints7.flatMap((h) => h.e ?? []).map((e) => (e.a?.t ?? e.p?.p?.text ?? (e.i?.data?.content ?? []).map((c) => c?.text ?? "").join("") ?? "")).join("")
+    await waitFor(async () => (hintedText().includes("from the stream.") ? hints7 : false), "M7: the deltas reach the viewer as hints", 15000)
+    check("M7: stream deltas reach a watched viewer as hints without a host read", hintedText().includes("from the stream.") && !JSON.stringify(hints7).includes("AKIA"), JSON.stringify(hints7.map((h) => h.e.map((e) => Object.keys(e).join("")))))
+    check("M7: hints extend the persisted rev", hints7.length >= 2 && hints7.every((h) => typeof h.rev === "number"), `${hints7.length} hints, revs ${[...new Set(hints7.map((h) => h.rev))].join(",")}`)
+    // the content events during the turn refreshed the newest page only
+    await sleepAsync(700)
+    const turnCalls = mock6.store.listCalls.slice(streamStart)
+    check("M7: mid-turn refreshes read the newest page only", turnCalls.length >= 1 && turnCalls.every((c) => c.order === "desc" && c.limit === 50), JSON.stringify(turnCalls))
+    // turn end: one full walk lands the whole text, secret redacted
+    mock6.store.messages.get(mock6.SID).pop()
+    mock6.store.messages.get(mock6.SID).push(streamMsg("Hello from the stream. key AKIAABCDEFGHIJKLMNOP done"))
+    mock6.emit(mock6.event("session.step.ended"))
+    const landed = await waitFor(async () => {
+      const items = await shareItems6()
+      const msg = items.find((i) => i.type === "message" && i.data?.id === MSG_STREAM)
+      return msg?.data?.content?.[0]?.text?.includes("done") ? items : false
+    }, "M7: the turn-end refresh lands the whole text", 45000)
+    const text7 = landed.find((i) => i.type === "message" && i.data?.id === MSG_STREAM).data.content[0].text
+    check("M7: the turn end walks the transcript once and lands the redacted text", mock6.store.listCalls.slice(callsBefore).some((c) => c.order !== "desc") && text7.includes("redacted") && !text7.includes("AKIA"), JSON.stringify(text7))
+    viewer7.close()
+    await sleepAsync(300)
+  }
   await dispose6?.()
 } catch (error) {
   console.error("SUITE ERROR:", error.message)

@@ -226,8 +226,8 @@ function resolveServer(cfg) {
   if (cfg.workerUrl)
     servers[cfg.workerUrl] = { token: cfg.createToken || "", adminToken: cfg.createToken || "", active: true };
   if (cfg.servers)
-    for (const [url, entry] of Object.entries(cfg.servers))
-      servers[url] = entry;
+    for (const [url2, entry] of Object.entries(cfg.servers))
+      servers[url2] = entry;
   const urls = Object.keys(servers);
   if (!urls.length)
     return;
@@ -861,7 +861,7 @@ function normalizeV1Message(info, parts) {
   if (info.role === "user") {
     const compaction = parts.find((p) => p?.type === "compaction");
     if (compaction) {
-      const message = {
+      const message2 = {
         id,
         type: "compaction",
         status: "completed",
@@ -870,7 +870,7 @@ function normalizeV1Message(info, parts) {
         recent: "",
         time: { created }
       };
-      return { message };
+      return { message: message2 };
     }
     const text = parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text).join(`
 `);
@@ -1019,7 +1019,7 @@ function isV2Page(res) {
   return !!res && typeof res === "object" && !Array.isArray(res) && Array.isArray(res.data);
 }
 async function walkMessagePages(input) {
-  const { fetchPage, pageSize, maxPages, isV2, cursorFor, onPage } = input;
+  const { fetchPage, pageSize, maxPages, isV2, cursorFor: cursorFor2, onPage } = input;
   const out = [];
   const seen = new Set;
   let before;
@@ -1036,9 +1036,9 @@ async function walkMessagePages(input) {
       break;
     let fresh = 0;
     for (const raw of page.messages) {
-      const id = messageID(raw);
-      if (id && !seen.has(id)) {
-        seen.add(id);
+      const id2 = messageID(raw);
+      if (id2 && !seen.has(id2)) {
+        seen.add(id2);
         fresh++;
       }
     }
@@ -1055,7 +1055,7 @@ async function walkMessagePages(input) {
     const time = created(oldest);
     if (!id || time === undefined)
       break;
-    const next = cursorFor(id, time);
+    const next = cursorFor2(id, time);
     if (next === before)
       break;
     before = next;
@@ -1098,12 +1098,29 @@ function compile(patterns) {
   }
   return out;
 }
+var SECRET_STARTS = ["AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "AIza", "Bearer ", "-----BEGIN "];
+var TAIL_SPAN = 64;
+function holdSecretTail(text) {
+  if (text.length === 0)
+    return text;
+  const tail = text.slice(-TAIL_SPAN);
+  const lower = tail.toLowerCase();
+  let cut = -1;
+  for (const marker of SECRET_STARTS) {
+    const i = lower.lastIndexOf(marker.toLowerCase());
+    if (i > cut)
+      cut = i;
+  }
+  if (cut < 0)
+    return text;
+  return text.slice(0, Math.max(0, text.length - tail.length + cut));
+}
 function tildePath(p, home) {
   if (!p || !home || p.length <= home.length)
     return p;
-  const norm = (s) => s.replace(/[\\/]+/g, "/").replace(/\/$/, "");
-  const np = norm(p);
-  const nh = norm(home);
+  const norm2 = (s) => s.replace(/[\\/]+/g, "/").replace(/\/$/, "");
+  const np = norm2(p);
+  const nh = norm2(home);
   if (np === nh)
     return "~";
   if (np.startsWith(nh + "/"))
@@ -1518,7 +1535,7 @@ function createEngine(deps) {
     if (!raw || typeof raw !== "object")
       return;
     const p = raw;
-    const num = (v, d) => {
+    const num2 = (v, d) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 ? n : d;
     };
@@ -3149,6 +3166,8 @@ function createEngine(deps) {
     if (h && st.sentHash.get(entry.key) === h) {
       if (debugEvents)
         log(`enqueue dedupe ${entry.item.type} ${entry.key.slice(0, 40)}`);
+      if (st.hintOn && entry.item.type === "message" && !st.hintItems.has(entry.key))
+        trackHint(st, redactEntry(st, entry));
       return;
     }
     if (h)
@@ -3186,6 +3205,37 @@ function createEngine(deps) {
     if (st.hintOn)
       st.hintDelta.set(messageID2, sid);
   };
+  const ingestV2Delta = (st, sid, p) => {
+    if (!st.hintOn)
+      return;
+    const messageID2 = typeof p.messageID === "string" ? p.messageID : "";
+    const delta = typeof p.delta === "string" ? p.delta : "";
+    const kind = p.kind === "reasoning" ? "reasoning" : "text";
+    const ordinal = Number(p.ordinal);
+    const key = st.hintByMsg.get(messageID2);
+    const cur = key ? st.hintItems.get(key) : undefined;
+    const content = cur?.data?.content;
+    if (!key || !cur || !delta || !Number.isInteger(ordinal) || ordinal < 0 || !Array.isArray(content))
+      return;
+    let seen = -1;
+    let grown = false;
+    const next = content.map((part) => {
+      const cp = part;
+      if (!grown && cp?.type === kind) {
+        seen++;
+        if (seen === ordinal && typeof cp.text === "string") {
+          grown = true;
+          return { ...cp, text: holdSecretTail(cp.text + delta) };
+        }
+      }
+      return part;
+    });
+    if (!grown)
+      return;
+    const entry = redactEntry(st, { key, item: { ...cur, data: { ...cur.data, content: next } } });
+    st.hintItems.set(key, entry.item);
+    st.hintDirty.add(key);
+  };
   const rebuildHinted = (st) => {
     if (!st.hintDelta.size)
       return;
@@ -3198,6 +3248,13 @@ function createEngine(deps) {
       const res = normalizeV1Message(e.info, [...e.parts.values()]);
       if (!res || !("message" in res))
         continue;
+      const message = res.message;
+      if (Array.isArray(message.content)) {
+        message.content = message.content.map((part) => {
+          const cp = part;
+          return (cp?.type === "text" || cp?.type === "reasoning") && typeof cp.text === "string" ? { ...cp, text: holdSecretTail(cp.text) } : part;
+        });
+      }
       const entry = itemFor("message", res.message, sid);
       if (entry)
         trackHint(st, redactEntry(st, entry));
@@ -3751,14 +3808,14 @@ function createEngine(deps) {
     };
     if (input.tools === undefined && input.model && input.toolsSource === undefined)
       rec.toolsPending = `${input.model.providerID}/${input.model.id}`;
-    const log = reqLog.get(sid);
-    if (!log)
+    const log2 = reqLog.get(sid);
+    if (!log2)
       reqLog.set(sid, [rec]);
     else {
-      let i = log.length;
-      while (i > 0 && log[i - 1].at > at)
+      let i = log2.length;
+      while (i > 0 && log2[i - 1].at > at)
         i--;
-      log.splice(i, 0, rec);
+      log2.splice(i, 0, rec);
     }
     const records = reqLog.get(sid);
     while (records.length > REQ_RECORDS || at - records[0].at > REQ_TTL_MS)
@@ -3818,20 +3875,20 @@ function createEngine(deps) {
   };
   const stampRequests = (bySession) => {
     for (const [sid, list] of bySession) {
-      const log = reqLog.get(sid);
-      if (!log?.length)
+      const log2 = reqLog.get(sid);
+      if (!log2?.length)
         continue;
       for (const m of list) {
         if (m.role !== "assistant")
           continue;
         let rec;
-        for (let j = log.length - 1;j >= 0; j--) {
-          if (log[j].at <= m.created) {
-            rec = log[j];
+        for (let j = log2.length - 1;j >= 0; j--) {
+          if (log2[j].at <= m.created) {
+            rec = log2[j];
             break;
           }
         }
-        rec ??= log.find((r) => r.at - m.created <= REQ_PAIR_SLACK_MS);
+        rec ??= log2.find((r) => r.at - m.created <= REQ_PAIR_SLACK_MS);
         if (!rec || m.created - rec.at > REQ_TTL_MS)
           continue;
         const want = {};
@@ -3902,16 +3959,16 @@ function createEngine(deps) {
     stampFileLanguages();
     stampRequests(bySession);
   };
-  const mergeEntry = (st, messageID) => {
-    let e = st.merged.get(messageID);
+  const mergeEntry = (st, messageID2) => {
+    let e = st.merged.get(messageID2);
     if (!e) {
       e = { parts: new Map };
-      st.merged.set(messageID, e);
+      st.merged.set(messageID2, e);
     }
     return e;
   };
-  const emitMerged = (st, sid, messageID) => {
-    const e = st.merged.get(messageID);
+  const emitMerged = (st, sid, messageID2) => {
+    const e = st.merged.get(messageID2);
     if (!e?.info)
       return;
     const res = normalizeV1Message(e.info, [...e.parts.values()]);
@@ -3949,19 +4006,19 @@ function createEngine(deps) {
     e.parts.set(part.id, part);
     emitMerged(st, sid, part.messageID);
   };
-  const dropMergedMessage = (st, messageID, evSid) => {
+  const dropMergedMessage = (st, messageID2, evSid) => {
     const sid = evSid ?? st.sid;
-    st.merged.delete(messageID);
-    msgIndex.delete(`${sid}:${messageID}`);
-    tombstoned.add(`${sid}:${messageID}`);
+    st.merged.delete(messageID2);
+    msgIndex.delete(`${sid}:${messageID2}`);
+    tombstoned.add(`${sid}:${messageID2}`);
   };
-  const dropMergedPart = (st, sid, messageID, partID) => {
-    const e = st.merged.get(messageID);
+  const dropMergedPart = (st, sid, messageID2, partID) => {
+    const e = st.merged.get(messageID2);
     if (!e)
       return;
     e.parts.delete(partID);
     if (e.info)
-      emitMerged(st, sid, messageID);
+      emitMerged(st, sid, messageID2);
   };
   const remove = (st, deleted = false) => {
     st.closed = true;
@@ -4117,8 +4174,8 @@ function createEngine(deps) {
     if (sessionInfoValue)
       enqueue(st, itemFor("session", stripLocalFacts(redact(sessionInfoValue)), sid));
     let modelSeen = false;
-    const consume = (messages) => {
-      for (const message of messages) {
+    const consume = (messages2) => {
+      for (const message of messages2) {
         const m = message.info ?? message;
         if (!m || typeof m.id !== "string")
           continue;
@@ -4232,31 +4289,31 @@ function createEngine(deps) {
       return;
     if (mode === "manual") {
       if (parent) {
-        const st = sessions.get(parent);
-        if (st?.activated && !st.closed) {
+        const st3 = sessions.get(parent);
+        if (st3?.activated && !st3.closed) {
           if (info)
-            enqueue(st, itemFor("session", stripLocalFacts(redact(info)), sid));
+            enqueue(st3, itemFor("session", stripLocalFacts(redact(info)), sid));
         }
         return;
       }
       const flag = shareFlag(info);
-      const st = sessions.get(sid);
+      const st2 = sessions.get(sid);
       if (flag.enabled) {
-        if (st?.activated && !st.closed) {
+        if (st2?.activated && !st2.closed) {
           if (flag.opts)
-            applyOpts(st, flag.opts);
+            applyOpts(st2, flag.opts);
           if (info)
-            enqueue(st, itemFor("session", stripLocalFacts(redact(info)), sid));
+            enqueue(st2, itemFor("session", stripLocalFacts(redact(info)), sid));
           if (t === "session.updated")
-            chain = chain.then(() => refreshOptOuts(st)).catch(() => {});
+            chain = chain.then(() => refreshOptOuts(st2)).catch(() => {});
           return;
         }
         activate(sid, flag.opts, info);
         return;
       }
-      if (st?.activated && !st.closed && t === "session.updated") {
+      if (st2?.activated && !st2.closed && t === "session.updated") {
         log(`share disabled for ${sid} - removing`);
-        chain = chain.then(() => remove(st)).catch((e) => logError("remove error", e?.message || e));
+        chain = chain.then(() => remove(st2)).catch((e) => logError("remove error", e?.message || e));
         return;
       }
       return;
@@ -4264,10 +4321,10 @@ function createEngine(deps) {
     const main = parent ?? sid;
     if (parent && parent !== sid && sessions.has(sid)) {
       if (!sessions.has(main)) {
-        const created = newSt(main);
-        created.activated = true;
-        sessions.set(main, created);
-        queueConnectAll(created);
+        const created2 = newSt(main);
+        created2.activated = true;
+        sessions.set(main, created2);
+        queueConnectAll(created2);
       }
       adoptStrayChild(sid, main);
     }
@@ -4288,11 +4345,11 @@ function createEngine(deps) {
         activate(main, flag.opts, info, { gated: true });
         st = sessions.get(main);
       } else {
-        const created = newSt(main);
-        created.activated = true;
-        sessions.set(main, created);
-        st = created;
-        queueConnectAll(created);
+        const created2 = newSt(main);
+        created2.activated = true;
+        sessions.set(main, created2);
+        st = created2;
+        queueConnectAll(created2);
       }
     }
     if (!st)
@@ -4389,54 +4446,54 @@ function createEngine(deps) {
           const st = stFor(sid);
           if (!st || !st.activated || st.closed)
             return;
-          const messageID = p.messageID;
-          if (!messageID)
+          const messageID2 = p.messageID;
+          if (!messageID2)
             return;
           if (t === "message.removed") {
-            dropMergedMessage(st, messageID, sid);
-            enqueue(st, { key: `message/${messageID}`, item: messageTombstone(sid, messageID) });
+            dropMergedMessage(st, messageID2, sid);
+            enqueue(st, { key: `message/${messageID2}`, item: messageTombstone(sid, messageID2) });
           } else {
             const partID = p.partID;
             if (!partID)
               return;
-            dropMergedPart(st, sid, messageID, partID);
+            dropMergedPart(st, sid, messageID2, partID);
           }
         } else if (t === "message.updated") {
           const main = childToParent.get(sid) ?? sid;
           let st = sessions.get(main);
           if (!st && mode === "all" && !preExistingRetired.has(main)) {
-            const created = newSt(main);
-            created.activated = true;
-            sessions.set(main, created);
-            st = created;
+            const created2 = newSt(main);
+            created2.activated = true;
+            sessions.set(main, created2);
+            st = created2;
             if (!verifying.has(main)) {
               verifying.add(main);
               chain = chain.then(async () => {
-                if (created.closed)
+                if (created2.closed)
                   return;
-                const info = await sessionInfo(created.client, main);
+                const info2 = await sessionInfo(created2.client, main);
                 verifying.delete(main);
-                if (created.closed)
+                if (created2.closed)
                   return;
-                const flag = shareFlag(info);
-                const hasBinding = !!info?.metadata?.[METADATA_KEY];
-                const createdMs = info?.time?.created;
+                const flag = shareFlag(info2);
+                const hasBinding = !!info2?.metadata?.[METADATA_KEY];
+                const createdMs = info2?.time?.created;
                 const isPreExisting = typeof createdMs === "number" && createdMs < bootTime;
                 if (debugEvents) {
-                  log(`verify ${main}: created=${createdMs} boot=${bootTime} pre=${isPreExisting} flag=${flag.enabled} binding=${hasBinding} infoMissing=${!info}`);
+                  log(`verify ${main}: created=${createdMs} boot=${bootTime} pre=${isPreExisting} flag=${flag.enabled} binding=${hasBinding} infoMissing=${!info2}`);
                 }
                 if (isPreExisting && !flag.enabled && !hasBinding) {
                   preExistingRetired.add(main);
                   log(`session ${main} predates plugin start - not shared (set the share flag to share it)`);
-                  remove(created);
+                  remove(created2);
                   return;
                 }
-                if (info?.parentID) {
+                if (info2?.parentID) {
                   preExistingRetired.add(main);
-                  remove(created);
+                  remove(created2);
                   return;
                 }
-                queueConnectAll(created);
+                queueConnectAll(created2);
               }).catch((e) => {
                 verifying.delete(main);
                 logError("verify error", e?.message || e);
@@ -4467,6 +4524,11 @@ function createEngine(deps) {
           if (!st || !st.activated || st.closed)
             return;
           ingestDelta(st, sid, p);
+        } else if (t === "v2.delta") {
+          const st = stFor(sid);
+          if (!st || !st.activated || st.closed)
+            return;
+          ingestV2Delta(st, sid, p);
         } else if (t === "session.diff") {
           const st = stFor(sid);
           if (!st || !st.activated || st.closed)
@@ -4626,6 +4688,7 @@ function createEngine(deps) {
 // src/v2-server.ts
 import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
 import { join as join3 } from "node:path";
+var NEWEST_PAGE = 50;
 function adaptSessionClient(session, message, directory) {
   if (!session)
     return;
@@ -4667,6 +4730,13 @@ function adaptSessionClient(session, message, directory) {
     }
     return out;
   };
+  const listNewest = async (sessionID, limit) => {
+    if (!message)
+      return [];
+    const res = await message.list({ sessionID, limit, order: "desc" });
+    const data = Array.isArray(res?.data) ? res.data : [];
+    return [...data].reverse().filter((raw) => raw && typeof raw === "object" && typeof raw.id === "string").map((raw) => ({ info: raw, parts: [] }));
+  };
   return {
     session: {
       async get(input) {
@@ -4682,6 +4752,9 @@ function adaptSessionClient(session, message, directory) {
         return { data: await listAll() };
       },
       async messages(input) {
+        const q = input.query ?? {};
+        if (q.order === "desc")
+          return { data: await listNewest(input.path.id, Math.min(200, Number(q.limit) || NEWEST_PAGE)) };
         return { data: await listMessages(input.path.id) };
       },
       async diff(input) {
@@ -4700,7 +4773,10 @@ var SESSION_ITEM_EVENTS = new Set([
   "session.moved",
   "session.permissions",
   "session.compaction.started",
-  "session.compaction.ended"
+  "session.compaction.ended",
+  "session.revert.committed",
+  "session.revert.staged",
+  "session.revert.cleared"
 ]);
 var CONTENT_EVENTS_PREFIXES = [
   "session.text.",
@@ -4784,20 +4860,27 @@ function createV2ServerSetup() {
       } catch {}
     })();
     const pendingRefresh = new Map;
+    const pendingFull = new Set;
     const queuedInbox = new Map;
-    const refresh = (sessionID) => {
+    const refresh = (sessionID, full = false) => {
+      if (full)
+        pendingFull.add(sessionID);
       let timer = pendingRefresh.get(sessionID);
       if (timer)
         clearTimeout(timer);
       timer = setTimeout(() => {
         pendingRefresh.delete(sessionID);
+        const whole = pendingFull.delete(sessionID);
         (async () => {
           try {
             const info = await client.session.get({ path: { id: sessionID } });
             await engine.hooks.event({
               event: { type: "session.updated", properties: { sessionID, info: info.data ?? info } }
             });
-            const messages = await client.session.messages?.({ path: { id: sessionID } });
+            const messages = await client.session.messages?.({
+              path: { id: sessionID },
+              ...whole ? {} : { query: { limit: NEWEST_PAGE, order: "desc" } }
+            });
             const list = messages?.data ?? [];
             const held = queuedInbox.get(sessionID);
             for (const message of list) {
@@ -4875,7 +4958,7 @@ function createV2ServerSetup() {
               continue;
             }
             if (SESSION_ITEM_EVENTS.has(type)) {
-              refresh(sid);
+              refresh(sid, true);
               continue;
             }
             if (BUSY_EVENTS.has(type)) {
@@ -4885,7 +4968,7 @@ function createV2ServerSetup() {
             }
             if (IDLE_EVENTS.has(type)) {
               await engine.hooks.event({ event: { type: "session.status", properties: { sessionID: sid, status: { type: "idle" } } } });
-              refresh(sid);
+              refresh(sid, true);
               continue;
             }
             if (type === "session.error" || type === "session.execution.failed") {
@@ -4894,6 +4977,13 @@ function createV2ServerSetup() {
             }
             if (ERROR_EVENTS.has(type)) {
               await engine.hooks.event({ event: { type: "session.status", properties: { sessionID: sid, status: { type: "retry" } } } });
+              continue;
+            }
+            if (type === "session.text.delta" || type === "session.reasoning.delta") {
+              const data = event.data ?? {};
+              await engine.hooks.event({
+                event: { type: "v2.delta", properties: { sessionID: sid, messageID: data.assistantMessageID, kind: type === "session.reasoning.delta" ? "reasoning" : "text", ordinal: data.ordinal, delta: data.delta } }
+              });
               continue;
             }
             if (CONTENT_EVENTS_PREFIXES.some((prefix) => type.startsWith(prefix))) {
@@ -4915,6 +5005,7 @@ function createV2ServerSetup() {
       for (const timer of pendingRefresh.values())
         clearTimeout(timer);
       pendingRefresh.clear();
+      pendingFull.clear();
       engine.hooks.dispose();
     };
   };
@@ -4940,7 +5031,7 @@ var server_default = {
   setup: createV2ServerSetup()
 };
 export {
-  OpenSharePlugin,
+  server_default as default,
   PLUGIN_ID,
-  server_default as default
+  OpenSharePlugin
 };

@@ -52,7 +52,7 @@ import { pairPromptID, promptChanged, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, itemTombstone, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
 import { isV2Page, walkMessagePages } from "./backfill-pages.js"
 import { queueBindingWrite } from "./binding-queue.js"
-import { activeRules, redactItem, type RedactionHit } from "./redact.js"
+import { activeRules, holdSecretTail, redactItem, type RedactionHit } from "./redact.js"
 
 // --- minimal structural types (hand-written: the standalone bundle must
 // not depend on the plugin SDK at runtime; shapes verified against
@@ -2862,6 +2862,10 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     if (h && st.sentHash.get(entry.key) === h) {
       if (debugEvents) log(`enqueue dedupe ${entry.item.type} ${entry.key.slice(0, 40)}`)
+      // a message the hint stream holds no base for yet (hints were off
+      // when it last landed) joins it now, unchanged: a later stream delta
+      // grows it from there
+      if (st.hintOn && entry.item.type === "message" && !st.hintItems.has(entry.key)) trackHint(st, redactEntry(st, entry))
       return
     }
     if (h) st.sentHash.set(entry.key, h)
@@ -2922,6 +2926,40 @@ export function createEngine(deps: EngineDeps): Engine {
     if (st.hintOn) st.hintDelta.set(messageID, sid)
   }
 
+  /** v2 stream delta (`session.text.delta` / `session.reasoning.delta`,
+   * forwarded by the v2 adapter): the streaming message's n-th text or
+   * reasoning part grows in place on the hint side. The newest-page
+   * refresh lands the authoritative message in the queue; until then the
+   * grown copy is what viewers read and what a mid-turn flush persists. */
+  const ingestV2Delta = (st: SessionState, sid: string, p: Record<string, unknown>) => {
+    if (!st.hintOn) return
+    const messageID = typeof p.messageID === "string" ? p.messageID : ""
+    const delta = typeof p.delta === "string" ? p.delta : ""
+    const kind = p.kind === "reasoning" ? "reasoning" : "text"
+    const ordinal = Number(p.ordinal)
+    const key = st.hintByMsg.get(messageID)
+    const cur = key ? (st.hintItems.get(key) as { type?: string; data?: { content?: unknown } } | undefined) : undefined
+    const content = cur?.data?.content
+    if (!key || !cur || !delta || !Number.isInteger(ordinal) || ordinal < 0 || !Array.isArray(content)) return
+    let seen = -1
+    let grown = false
+    const next = content.map((part) => {
+      const cp = part as { type?: string; text?: unknown }
+      if (!grown && cp?.type === kind) {
+        seen++
+        if (seen === ordinal && typeof cp.text === "string") {
+          grown = true
+          return { ...cp, text: holdSecretTail(cp.text + delta) }
+        }
+      }
+      return part
+    })
+    if (!grown) return
+    const entry = redactEntry(st, { key, item: { ...cur, data: { ...cur.data, content: next } } } as ItemEntry)
+    st.hintItems.set(key, entry.item)
+    st.hintDirty.add(key)
+  }
+
   /** Bring the delta-grown messages up to date in the hint stream (one
    * normalization and trust pass per tick and message). */
   const rebuildHinted = (st: SessionState) => {
@@ -2933,6 +2971,14 @@ export function createEngine(deps: EngineDeps): Engine {
       if (!e?.info) continue
       const res = normalizeV1Message(e.info, [...e.parts.values()])
       if (!res || !("message" in res)) continue
+      const message = res.message as { content?: unknown }
+      // a tail that may be the start of a secret waits for the next tokens
+      if (Array.isArray(message.content)) {
+        message.content = message.content.map((part) => {
+          const cp = part as { type?: string; text?: unknown }
+          return (cp?.type === "text" || cp?.type === "reasoning") && typeof cp.text === "string" ? { ...cp, text: holdSecretTail(cp.text) } : part
+        })
+      }
       const entry = itemFor("message", res.message as Record<string, unknown>, sid)
       if (entry) trackHint(st, redactEntry(st, entry))
     }
@@ -4428,6 +4474,10 @@ export function createEngine(deps: EngineDeps): Engine {
           const st = stFor(sid)
           if (!st || !st.activated || st.closed) return
           ingestDelta(st, sid, p)
+        } else if (t === "v2.delta") {
+          const st = stFor(sid)
+          if (!st || !st.activated || st.closed) return
+          ingestV2Delta(st, sid, p)
         } else if (t === "session.diff") {
           const st = stFor(sid)
           if (!st || !st.activated || st.closed) return

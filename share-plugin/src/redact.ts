@@ -49,6 +49,32 @@ function compile(patterns: unknown): RedactRule[] {
 
 export type RedactionHit = { kind: string; sample: string }
 
+/** Markers a secret starts with: a streaming text that ends inside one
+ * may be mid-secret, with the rest arriving in the next tokens. */
+const SECRET_STARTS = ["AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "AIza", "Bearer ", "-----BEGIN "]
+const TAIL_SPAN = 64
+
+/**
+ * Hold back a streaming text's tail while it may be the start of a secret
+ * the detectors cannot match yet: the text is cut at the latest marker
+ * inside its last 64 characters. The cut text never shows a partial
+ * secret (the detectors only match whole ones); the tail returns once it
+ * resolves into something else. Live hints and mid-turn flushes use it;
+ * the finished part is redacted whole.
+ */
+export function holdSecretTail(text: string): string {
+  if (text.length === 0) return text
+  const tail = text.slice(-TAIL_SPAN)
+  const lower = tail.toLowerCase()
+  let cut = -1
+  for (const marker of SECRET_STARTS) {
+    const i = lower.lastIndexOf(marker.toLowerCase())
+    if (i > cut) cut = i
+  }
+  if (cut < 0) return text
+  return text.slice(0, Math.max(0, text.length - tail.length + cut))
+}
+
 /** Home-directory prefix -> `~`; applied consistently to session.directory
  * AND tool path fields so viewer-side relativization still works (both
  * ends share the ~-prefixed form). */
