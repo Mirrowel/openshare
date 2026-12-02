@@ -134,7 +134,8 @@ let worker3
 
 try {
   console.log(`[${SUITE}] starting private-mode worker…`)
-  worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars: { SNAPSHOT_ENDPOINT: "1" } })
+  // a small row budget so T44 can walk a share past its fair share
+worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars: { SNAPSHOT_ENDPOINT: "1", DAILY_ROW_BUDGET: "3000" } })
   const W1 = worker1.url
 
   // T01 — health advertises auth mode
@@ -596,6 +597,9 @@ try {
     w.send({ op: "sync", seq: 1, items: [{ type: "session", data: { id: "ses_t43", title: "t43" } }], status: "live" })
     const ack43 = await w.wait("ack")
     ok("T43 init-ok and ack carry the viewer count and join counter", init43.viewers === 0 && ack43.viewers === 0 && init43.joins === 0 && ack43.joins === 0, JSON.stringify([init43.viewers, ack43.viewers, init43.joins, ack43.joins]))
+    // the write governor rides every ack (worker only: Bun has no row quota)
+    const pace = ack43.pace ?? {}
+    ok("T43g the ack carries the governor's pace and ceilings", BACKEND === "bun" ? ack43.pace === undefined : pace.factor === 1 && pace.liveMaxMs === 120000 && pace.unwatchedMaxMs === 900000 && pace.hintMaxMs === 1000, JSON.stringify(ack43.pace))
     const first = w.waitNext("viewers")
     const v = new WebSocket(`${W1.replace("http", "ws")}/api/share/${init43.id}/ws?paged=1`)
     await new Promise((resolve, reject) => {
@@ -639,6 +643,37 @@ try {
     ok("T43e a hint while the viewer is gone is a no-op", still.json?.rev === bootRev && !JSON.stringify(still.json).includes("msg_t43h"), `rev ${still.json?.rev}`)
     w.close()
     await req(W1, "DELETE", `/api/share/${init43.id}`, { token: CREATE_TOKEN })
+  }
+
+  // T44 - the write governor's hard stop (worker only: Bun has no row
+  // quota). Past its fair share with slack (3000 rows budgeted, one share
+  // active, x1.2 slack), a frame carrying items is refused with a retry
+  // time and writes nothing; a status-only frame (one meta row) still lands.
+  if (BACKEND !== "bun") {
+    const c = await req(W1, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: "ses_t44" } })
+    const ID = c.json?.id ?? ""
+    const S = c.json?.secret ?? ""
+    const chunk = (n, off) => Array.from({ length: n }, (_, i) => ({ type: "message", sessionID: "ses_t44", data: { id: `msg_t44_${off + i}`, type: "user", time: { created: off + i }, text: "t".repeat(20) } }))
+    let refused = -1
+    let lastRev = 0
+    for (let i = 0; i < 25; i++) {
+      const r = await req(W1, "POST", `/api/share/${ID}/sync`, { body: { secret: S, data: chunk(200, i * 200) } })
+      if (r.status === 429) {
+        refused = i
+        ok("T44a the refusal names the fair-share stop with a retry time", r.json?.fair === true && r.json?.retryMs === 1800000, JSON.stringify(r.json))
+        break
+      }
+      lastRev = r.json?.rev ?? lastRev
+      if (i === 2) ok("T44 setup acks carry a factor inside the ceilings", typeof r.json?.pace?.factor === "number" && r.json.pace.factor >= 1 && r.json.pace.factor <= 12, JSON.stringify(r.json?.pace))
+    }
+    ok("T44b the stop lands between the fair share and its slack (3000..3600 rows at ~202 a chunk)", refused >= 15 && refused <= 19, `refused at chunk ${refused}`)
+    const after = await req(W1, "GET", `/api/share/${ID}/data?paged=1&budget=first`)
+    ok("T44c the refused frame wrote nothing", after.json?.rev === lastRev, `rev ${lastRev} -> ${after.json?.rev}`)
+    const st = await req(W1, "POST", `/api/share/${ID}/sync`, { body: { secret: S, data: [], status: "completed" } })
+    ok("T44d a status-only frame still lands past the slack", st.status === 200 && st.json?.rev === lastRev + 1, `${st.status} rev ${lastRev} -> ${st.json?.rev}`)
+    const more = await req(W1, "POST", `/api/share/${ID}/sync`, { body: { secret: S, data: chunk(5, 9000) } })
+    ok("T44e an item frame is still refused after it", more.status === 429 && more.json?.fair === true, String(more.status))
+    await req(W1, "DELETE", `/api/share/${ID}`, { token: CREATE_TOKEN })
   }
 
   // T25 — request-size cap: a >8MB sync body is refused BEFORE parsing

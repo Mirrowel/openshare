@@ -137,6 +137,10 @@ type RemoteState = {
   forceNext: boolean
   /** the server's daily write quota is exhausted: park until it resets */
   quotaRemote?: boolean
+  /** the share is past its fair share of the day's row budget: no
+   * persisted flush until the server's retry (hints keep flowing) */
+  fairRemote?: boolean
+  fairTimer: ReturnType<typeof setTimeout> | null
   quotaTimer: ReturnType<typeof setTimeout> | null
   /** live hints: running frame number per persisted rev, and a viewer
    * that joined while the share was live waits on a whole-item snapshot */
@@ -224,6 +228,8 @@ type SessionState = {
    * persist, their content as of the last hint, and the deltas not yet
    * sent. Active only while a remote is watched (hintOn). */
   hintOn: boolean
+  /** the hint timer's current interval (follows the governor's advice) */
+  hintMs: number
   hintTimer: ReturnType<typeof setInterval> | null
   hintItems: Map<string, unknown>
   hintDirty: Set<string>
@@ -263,6 +269,13 @@ type SessionState = {
 type Message = { info?: Record<string, unknown>; parts?: Record<string, unknown>[] }
 
 /** Server-authoritative socket policy (WS init ack + /health). */
+/** The server's write governor advice for one share (tools/pace.mjs): the
+ * plugin stretches its own base intervals by `factor`, inside the
+ * server's ceilings. Factor 1 = no advice. */
+type Pace = { factor: number; liveMaxMs: number; unwatchedMaxMs: number; hintMaxMs: number }
+
+const NO_PACE: Pace = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity }
+
 type ServerPolicy = {
   mode: "persistent" | "turn"
   turnGraceMs: number
@@ -271,6 +284,7 @@ type ServerPolicy = {
   debounceMinMs: number
   debounceMaxMs: number
   completedDelayMaxMs: number
+  pace: Pace
 }
 
 const DEFAULT_POLICY: ServerPolicy = {
@@ -281,11 +295,15 @@ const DEFAULT_POLICY: ServerPolicy = {
   debounceMinMs: 0,
   debounceMaxMs: Infinity,
   completedDelayMaxMs: Infinity,
+  pace: NO_PACE,
 }
 
 /** A viewer leaving only ends live mode after this long: a reload or a
  * reconnect blanks the count for a moment and must not swing the cadence. */
 const UNWATCH_GRACE_MS = 10000
+/** A fair-share refusal without a retry time parks this long (the server
+ * names it otherwise) */
+const FAIR_RETRY_MS = 30 * 60_000
 
 export type ClientApi = {
   session: {
@@ -709,6 +727,7 @@ export function createEngine(deps: EngineDeps): Engine {
         lastFlushAt: 0,
         forceNext: false,
         quotaTimer: null,
+        fairTimer: null,
     hseq: 0,
     snapshotNext: false,
     hintSeen: 0,
@@ -759,9 +778,46 @@ export function createEngine(deps: EngineDeps): Engine {
       debounceMinMs: num(p.debounceMinMs, 0),
       debounceMaxMs: Math.max(num(p.debounceMaxMs, Infinity), num(p.debounceMinMs, 0)),
       completedDelayMaxMs: num(p.completedDelayMaxMs, Infinity),
+      pace: prev.pace,
     })
     clampToPolicy()
     if (debugEvents) log(`policy ${url}: ${JSON.stringify(policyOf(url))}`)
+  }
+
+  /** The governor's advice rides every ack and init-ok. A changed factor
+   * re-arms the hint timer (its interval follows) and lets the flush
+   * timer re-evaluate; nothing moves while the factor is unchanged. */
+  const applyPace = (st: SessionState, r: RemoteState, raw: unknown) => {
+    if (!raw || typeof raw !== "object") return
+    const p = raw as Record<string, unknown>
+    const num = (v: unknown, d: number): number => {
+      const n = Number(v)
+      return Number.isFinite(n) && n >= 0 ? n : d
+    }
+    const prev = policyOf(r.url).pace
+    const next: Pace = {
+      factor: Math.max(1, num(p.factor, prev.factor)),
+      liveMaxMs: num(p.liveMaxMs, prev.liveMaxMs),
+      unwatchedMaxMs: num(p.unwatchedMaxMs, prev.unwatchedMaxMs),
+      hintMaxMs: num(p.hintMaxMs, prev.hintMaxMs),
+    }
+    if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs) return
+    policyMap.set(r.url, { ...policyOf(r.url), pace: next })
+    if (debugEvents) log(`pace ${r.url.slice(0, 24)}: x${prev.factor} -> x${next.factor}`)
+    syncHintTimer(st)
+    // a hold armed under the old factor fires on the new interval
+    for (const x of st.remotes.values()) {
+      if (x.url !== r.url || !x.holdTimer) continue
+      cancelHold(x)
+      armHold(st, x)
+    }
+  }
+
+  /** A base interval under advice: never below the base, never past the
+   * ceiling (the same arithmetic as tools/pace.mjs `paced`). */
+  const paced = (base: number, r: RemoteState, key: "liveMaxMs" | "unwatchedMaxMs" | "hintMaxMs"): number => {
+    const pace = policyOf(r.url).pace
+    return Math.max(base, Math.min(pace[key], Math.round(base * pace.factor)))
   }
 
   const askPolicy = (url: string) => {
@@ -834,6 +890,7 @@ export function createEngine(deps: EngineDeps): Engine {
     paused: false,
     pausedParkLogged: false,
     hintOn: false,
+    hintMs: 0,
     hintTimer: null,
     hintItems: new Map(),
     hintDirty: new Set(),
@@ -1986,6 +2043,26 @@ export function createEngine(deps: EngineDeps): Engine {
     }, UNWATCH_GRACE_MS)
   }
 
+  /** The share is past its fair share of the server's row budget for
+   * today: nothing is persisted for this remote until the retry (the
+   * server names when), while the spool keeps queueing and live hints
+   * keep flowing (they write no rows). */
+  const parkFair = (st: SessionState, r: RemoteState, retryMs: number) => {
+    if (r.fairRemote) return
+    r.fairRemote = true
+    cancelHold(r)
+    logStatus(`over today's row share on ${r.url.slice(0, 24)} - persisting again in ${Math.round(retryMs / 60000)} min (live view unaffected)`)
+    r.fairTimer = setTimeout(() => {
+      r.fairTimer = null
+      if (st.closed) return
+      r.fairRemote = false
+      // the frames built during the park are spooled and unsent: they
+      // leave now, on the remote's own cadence from here
+      if (r.wsReady) sendUnsent(r)
+      else if (r.pending.some((f) => !f.sent)) scheduleFlush(st)
+    }, Math.max(1000, retryMs))
+  }
+
   /** The server's daily write quota is gone until it resets (00:00 UTC,
    * with a margin for a late reset): park the remote, keep queueing, and
    * reconnect after the reset (the handshake replays the backlog). */
@@ -2146,7 +2223,10 @@ export function createEngine(deps: EngineDeps): Engine {
         if (r.wsReady && !r.reconnectTimer) r.backoff = 1000
       }, 30000)
       st.everConnected = true
-      if (frame.policy) applyPolicy(frame.policy, r.url)
+      if (frame.policy) {
+        applyPolicy(frame.policy, r.url)
+        applyPace(st, r, frame.pace)
+      }
       r.intentionalClose = false
       touch(st)
       // PAUSE RECONCILIATION runs at every handshake AND every ack (see
@@ -2248,6 +2328,7 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
       if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
+      applyPace(st, r, frame.pace)
       // a write landed: the share is writable again
       r.pausedRemote = false
       // a second acked sync also proves the socket stable — release the
@@ -2307,6 +2388,10 @@ export function createEngine(deps: EngineDeps): Engine {
           // when the server lifts the pause.
           r.pausedRemote = true
           if (!st.paused) armParkedProbe(st)
+          return
+        }
+        if (frame.fair === true) {
+          parkFair(st, r, Number(frame.retryMs) || FAIR_RETRY_MS)
           return
         }
         if (/quota/i.test(errText) || frame.quota === true) {
@@ -2389,17 +2474,18 @@ export function createEngine(deps: EngineDeps): Engine {
   // final status never lands, leaving the share stuck on "live")
   /** Persistence interval for one remote: a viewer has the share open ->
    * the live interval; otherwise the unwatched interval, or nothing at
-   * all mid-turn in turn mode (the turn-end flush is the only write). */
+   * all mid-turn in turn mode (the turn-end flush is the only write).
+   * Each stretches by the server's governor advice (see applyPace). */
   const intervalFor = (r: RemoteState): number => {
-    if (r.watched) return cfg.debounceMs
-    return cfg.syncMode === "turn" ? Infinity : cfg.unwatchedDebounceMs
+    if (r.watched) return paced(cfg.debounceMs, r, "liveMaxMs")
+    return cfg.syncMode === "turn" ? Infinity : paced(cfg.unwatchedDebounceMs, r, "unwatchedMaxMs")
   }
 
   /** The interval an event rides: a running turn's stream leaves on the
    * remote's own cadence; an event on a settled session (a revert, a
    * rename) rides the live interval for every remote, whatever the
    * cadence, so it lands within it. */
-  const eventInterval = (st: SessionState, r: RemoteState) => (st.busy ? intervalFor(r) : cfg.debounceMs)
+  const eventInterval = (st: SessionState, r: RemoteState) => (st.busy ? intervalFor(r) : paced(cfg.debounceMs, r, "liveMaxMs"))
 
   const remoteDue = (st: SessionState, r: RemoteState) => r.forceNext || Date.now() - r.lastFlushAt >= eventInterval(st, r)
 
@@ -2430,7 +2516,7 @@ export function createEngine(deps: EngineDeps): Engine {
       r.holdTimer = null
       chain = chain
         .then(() => {
-          if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote) sendUnsent(r)
+          if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote && !r.fairRemote) sendUnsent(r)
         })
         .catch((e) => logError("hold flush error", (e as Error)?.message || e))
     }, Math.max(0, wait))
@@ -2467,6 +2553,9 @@ export function createEngine(deps: EngineDeps): Engine {
       // nothing of this socket until OUR init completes, and a racing
       // sync dies as "not attached", losing whole turns on post-drop
       // reconnects. The init-ok handler flushes pending itself.
+      // A remote parked past its fair share holds its chunks spooled: they
+      // leave when the server's retry comes (parkFair).
+      if (r.fairRemote) continue
       // PAUSED sessions stop here: pending+spool keep accumulating, no
       // frame leaves the machine until the pause clears (then drainRemotes).
       if (st.paused) {
@@ -2559,9 +2648,17 @@ export function createEngine(deps: EngineDeps): Engine {
         body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
         signal: AbortSignal.timeout(15000),
       }).catch(() => null)
-      if (!res || !res.ok) return
-      const body = (await res.json().catch(() => ({}))) as { rev?: number }
+      if (!res || !res.ok) {
+        // the fair-share refusal rides HTTP too (worker parity with the nack)
+        if (res?.status === 429) {
+          const body = (await res.json().catch(() => ({}))) as { fair?: boolean; retryMs?: number }
+          if (body.fair === true) parkFair(st, r, Number(body.retryMs) || FAIR_RETRY_MS)
+        }
+        return
+      }
+      const body = (await res.json().catch(() => ({}))) as { rev?: number; pace?: unknown }
       r.ackedRev = body.rev ?? r.ackedRev
+      applyPace(st, r, body.pace)
     }
     // retire EXACTLY what this run sent: a concurrent flush may have
     // queued new frames while our fetches were in flight (the HTTP work
@@ -2578,7 +2675,7 @@ export function createEngine(deps: EngineDeps): Engine {
     if (st.closed) return
     let httpWork: Promise<unknown> | undefined
     for (const r of st.remotes.values()) {
-      if (!r.pending.length) continue
+      if (!r.pending.length || r.fairRemote) continue
       if (r.wsReady) {
         sendUnsent(r)
         continue
@@ -2598,7 +2695,7 @@ export function createEngine(deps: EngineDeps): Engine {
   const PARKED_PROBE_MS = Math.max(1000, Number(process.env.OPENSHARE_PARKED_PROBE_MS) || 30000)
   const syncPaused = (st: SessionState) => {
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote || r.quotaRemote) continue
+      if (r.frozenRemote || r.quotaRemote || r.fairRemote) continue
       if (!r.shareId || !r.secret) continue
       // turn-mode drops the socket after a turn settles: a probe into a
       // closed socket asks nobody. Reconnect (the init-ok ack carries the
@@ -2637,7 +2734,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // it rides the live interval for every remote, whatever the cadence.
     let wait = Infinity
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote || r.quotaRemote) continue
+      if (r.frozenRemote || r.quotaRemote || r.fairRemote) continue
       const w = r.forceNext ? 0 : eventInterval(st, r) - (Date.now() - r.lastFlushAt)
       if (w < wait) wait = w
     }
@@ -2970,9 +3067,16 @@ export function createEngine(deps: EngineDeps): Engine {
    * timer is the one per-session cost of live mode, and it stops with the
    * last viewer. */
   const syncHintTimer = (st: SessionState) => {
+    // the interval follows the slowest advice among the watched remotes
+    const wantMs = Math.max(...[...st.remotes.values()].filter((r) => r.watched).map((r) => paced(cfg.hintMs, r, "hintMaxMs")))
     const want = cfg.hints && st.hintOn && [...st.remotes.values()].some((r) => r.watched) && !st.closed
+    if (want && st.hintTimer && st.hintMs !== wantMs) {
+      clearInterval(st.hintTimer)
+      st.hintTimer = null
+    }
     if (want && !st.hintTimer) {
-      st.hintTimer = setInterval(() => emitHints(st), cfg.hintMs)
+      st.hintMs = wantMs
+      st.hintTimer = setInterval(() => emitHints(st), wantMs)
     } else if (!want && st.hintTimer) {
       clearInterval(st.hintTimer)
       st.hintTimer = null
@@ -4425,6 +4529,10 @@ export function createEngine(deps: EngineDeps): Engine {
             if (r.quotaTimer) {
               clearTimeout(r.quotaTimer)
               r.quotaTimer = null
+            }
+            if (r.fairTimer) {
+              clearTimeout(r.fairTimer)
+              r.fairTimer = null
             }
           }
           const flushed = flush(st, true)

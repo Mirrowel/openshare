@@ -331,6 +331,139 @@ try {
   console.log("FAIL redact block:", String(e.message || e))
   failures.push("redact: block crashed")
 }
+
+// --- pace: the write governor's math (tools/pace.mjs) ----------------------
+// A share writing inside its fair share is never paced; one writing past
+// it brakes at once and eases back at most a quarter per sample; a spent
+// day is a flat maximum. Rates are base-normalized (what the share would
+// have written unpaced), so pacing never feeds back into its own measure.
+try {
+  const { governPace, paced, windowRate, restoreGovern, overFair, PACE_FACTOR_MAX, ROW_BUDGET_PER_DAY } = await import(new URL("../../tools/pace.mjs", import.meta.url))
+  const DAY = 86_400_000
+  const MIN = 60_000
+  const at = (hours) => hours * 3600_000
+  const FAIR = 8000
+  const r = FAIR / DAY // a share pacing exactly at its fair share, rows per ms
+  const g = (o) => governPace({ fair: FAIR, now: at(12), dayEnd: DAY, ...o })
+  const inside = g({ rows: 4000, rate30: r, rate6: r })
+  const okA = inside === 1
+  console.log(`${okA ? "PASS" : "FAIL"} pace: a share inside its fair share is not paced (x${inside.toFixed(2)})`)
+  if (!okA) failures.push("pace: inside budget")
+  // same share at double the rate: brakes in one sample
+  const hot = g({ rows: 4000, rate30: 2 * r, rate6: 2 * r })
+  const okB = hot > 1.7 && hot < 2.1
+  console.log(`${okB ? "PASS" : "FAIL"} pace: a doubled rate brakes at once (x${hot.toFixed(2)})`)
+  if (!okB) failures.push("pace: brake")
+  // sharp rise: the 6-minute window leads within one sample
+  const spike = g({ rows: 4000, rate30: r, rate6: 9 * r })
+  const okC = spike > 4
+  console.log(`${okC ? "PASS" : "FAIL"} pace: a sharp rise leads the 30-minute trend (x${spike.toFixed(2)})`)
+  if (!okC) failures.push("pace: spike")
+  // easing: still over budget but less so, at most a quarter comes off,
+  // never below 1
+  const e1 = g({ rows: 4000, rate30: 2 * r, rate6: 2 * r, prev: 4 })
+  const e2 = g({ rows: 4000, rate30: r, rate6: r, prev: e1 })
+  const e3 = g({ rows: 4000, rate30: r, rate6: r, prev: 1.1 })
+  const okD = e1 === 3 && e2 === 2.25 && e3 === 1
+  console.log(`${okD ? "PASS" : "FAIL"} pace: easing sheds at most a quarter per sample (x4 -> x${e1} -> x${e2} -> x${e3})`)
+  if (!okD) failures.push("pace: easing")
+  // a spent day: the maximum, whatever the rate
+  const spent = g({ rows: FAIR + 1, rate30: r / 100, rate6: r / 100 })
+  const okF = spent === PACE_FACTOR_MAX
+  console.log(`${okF ? "PASS" : "FAIL"} pace: a spent day paces at the maximum`)
+  if (!okF) failures.push("pace: spent")
+  // windowRate: a share that started writing a minute ago shows its true
+  // rate at once (the window shrinks to its first sample); one lone flush
+  // after hours idle reads diluted, not as a spike; a day's first burst
+  // reads at the floor span
+  const busy = []
+  let tt = at(5)
+  for (let i = 0; i < 7; i++) {
+    tt += 10_000
+    busy.push([tt, (i + 1) * 4])
+  }
+  const fresh = windowRate(busy, 28, tt, 30 * MIN)
+  const lone = windowRate([[at(1), 0], [at(3), 4]], 4, at(3), 30 * MIN)
+  const burst = windowRate([[at(0.005), 1600]], 1600, at(0.005), 6 * MIN)
+  const okW = Math.abs(fresh - 4 / 10_000) < 1e-9 && lone < 4 / 10_000 / 10 && burst === 0
+  console.log(`${okW ? "PASS" : "FAIL"} pace: windowRate reads a fresh share at once, a lone flush diluted, a day's first burst as no trend`)
+  if (!okW) failures.push("pace: windowRate")
+  // convergence: a watched share (4 rows per flush on a 10s base) settles
+  // at the factor its fair share allows (~4.1x: the demand over the
+  // allowance, margin included) and stays there, writing at the allowance
+  let f = 1
+  let t = at(1)
+  let rows = 0
+  let norm = 0
+  const samples = []
+  const hist = []
+  const fs = []
+  for (let i = 0; i < 150; i++) {
+    t += 10_000 * f
+    rows += 4
+    norm += 4 * f
+    samples.push([t, norm])
+    hist.push([t, rows])
+    while (samples.length > 2 && samples[1][0] <= t - 30 * MIN) samples.shift()
+    f = governPace({ rows, rate30: windowRate(samples, norm, t, 30 * MIN), rate6: windowRate(samples, norm, t, 6 * MIN), fair: FAIR, prev: f, now: t, dayEnd: DAY })
+    fs.push(f)
+  }
+  const tail = fs.slice(-20)
+  const mean = tail.reduce((a, b) => a + b, 0) / tail.length
+  let rowsAt30 = 0
+  for (const [ht, hr] of hist) {
+    if (ht <= t - 30 * MIN) rowsAt30 = hr
+    else break
+  }
+  const last30 = rows - rowsAt30
+  const allowed30 = ((FAIR - rows) / (DAY - t)) * 30 * MIN
+  const okE = tail.every((x) => Math.abs(x - mean) <= 0.25 * mean) && mean > 3.4 && mean < 4.6 && last30 <= allowed30 * 1.1 && last30 >= allowed30 * 0.7
+  console.log(`${okE ? "PASS" : "FAIL"} pace: a pacing share settles (x${mean.toFixed(2)}, writing ${Math.round((last30 / allowed30) * 100)}% of its allowance)`)
+  if (!okE) failures.push("pace: convergence")
+  // the plan's worst case: 10 shares all watched nonstop at 3 agents each
+  // (4 rows per 10s flush = 34,560 rows/day against a fair 8000) -> live
+  // stretches ~4.5x and stays under the ceiling
+  const worst = governPace({ rows: 1000, rate30: 4 / 10_000, rate6: 4 / 10_000, fair: ROW_BUDGET_PER_DAY / 10, now: at(1), dayEnd: DAY })
+  const live = paced(10000, { factor: worst, liveMaxMs: 120000 }, "liveMaxMs")
+  const okG = worst > 4.8 && worst < 5.6 && live > 48000 && live <= 120000
+  console.log(`${okG ? "PASS" : "FAIL"} pace: 10 watched shares nonstop pace live to ${Math.round(live / 1000)}s (x${worst.toFixed(2)})`)
+  if (!okG) failures.push("pace: worst case")
+  // 100 shares writing at the same rate: the ceiling binds, hints carry
+  // the live look
+  const wide = governPace({ rows: 100, rate30: 4 / 10_000, rate6: 4 / 10_000, fair: ROW_BUDGET_PER_DAY / 100, now: at(1), dayEnd: DAY })
+  const liveWide = paced(10000, { factor: wide, liveMaxMs: 120000 }, "liveMaxMs")
+  const hintWide = paced(500, { factor: wide, hintMaxMs: 1000 }, "hintMaxMs")
+  const okH = liveWide === 120000 && hintWide === 1000
+  console.log(`${okH ? "PASS" : "FAIL"} pace: 100 shares hit the ceilings (live ${liveWide / 1000}s, hints ${hintWide}ms)`)
+  if (!okH) failures.push("pace: ceilings")
+  const okI = paced(240000, { factor: 1, unwatchedMaxMs: 900000 }, "unwatchedMaxMs") === 240000 && paced(240000, { factor: 3.75, unwatchedMaxMs: 900000 }, "unwatchedMaxMs") === 900000
+  // the margin: 4% over the allowance reads as inside it, 6% as over
+  const okJ = g({ rows: 4000, rate30: 1.04 * r, rate6: 1.04 * r }) === 1 && g({ rows: 4000, rate30: 1.06 * r, rate6: 1.06 * r }) > 1
+  console.log(`${okJ ? "PASS" : "FAIL"} pace: the margin absorbs a 4% overshoot, not a 6% one`)
+  if (!okJ) failures.push("pace: margin")
+  // a base past the ceiling is the user's own cadence: never sped up
+  const okK = paced(300000, { factor: 1, liveMaxMs: 120000 }, "liveMaxMs") === 300000 && paced(300000, { factor: 12, liveMaxMs: 120000 }, "liveMaxMs") === 300000
+  console.log(`${okK ? "PASS" : "FAIL"} pace: a base past the ceiling keeps its own cadence`)
+  if (!okK) failures.push("pace: base over cap")
+  // restore: the current day's state inside the window comes back on a
+  // woken object; stale state or yesterday's starts fresh
+  const restored = restoreGovern({ govDay: 10, govNorm: 500, govAt: 10 * DAY + 3600_000, govF: 3 }, 10, 10 * DAY + 3600_000 + 60_000)
+  const staleR = restoreGovern({ govDay: 10, govNorm: 500, govAt: 10 * DAY + 3600_000, govF: 3 }, 10, 10 * DAY + 3600_000 + 3600_000)
+  const yester = restoreGovern({ govDay: 9, govNorm: 500, govAt: 9 * DAY + 86_000_000, govF: 12 }, 10, 10 * DAY + 1000)
+  const okL = restored.factor === 3 && restored.samples.length === 1 && staleR.factor === 1 && yester.factor === 1 && yester.samples.length === 0
+  console.log(`${okL ? "PASS" : "FAIL"} pace: a woken object restores today's state, not stale or yesterday's`)
+  if (!okL) failures.push("pace: restore")
+  // the hard stop: items past the slack are refused, a status-only frame never
+  const okM = overFair(1200, 1000, true) && !overFair(1199, 1000, true) && !overFair(5000, 1000, false) && !overFair(5000, 0, true)
+  console.log(`${okM ? "PASS" : "FAIL"} pace: the hard stop is the slack, and never for a status-only frame`)
+  if (!okM) failures.push("pace: overFair")
+  console.log(`${okI ? "PASS" : "FAIL"} pace: unwatched stretches 240s to its 900s ceiling and no further`)
+  if (!okI) failures.push("pace: unwatched")
+} catch (e) {
+  console.log("FAIL pace block:", String(e.message || e))
+  failures.push("pace: block crashed")
+}
+
 if (checks === 0) failures.push("no checks ran")
 if (failures.length) {
   console.error(`\n${failures.length} failure(s) — suite FAILED`)

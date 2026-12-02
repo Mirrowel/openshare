@@ -193,6 +193,13 @@ async function serveOgIndex(req, env, url) {
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
+import { ROW_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair } from "../tools/pace.mjs"
+
+/** The governor's tick: how often the sweeper re-counts the day's active
+ * shares (one alarm row each) and how long a share trusts the count. */
+const PACE_TICK_MS = 5 * 60_000
+const PACE_ADVICE_TTL_MS = 2 * 60_000
+const DAY_MS = 86_400_000
 
 // OG card render cache: PNG bytes per share at its rev (bounded LRU-ish;
 // the ?v=<rev> URL makes crawler caches self-busting anyway)
@@ -922,6 +929,13 @@ export class ShareDO {
     this.gate = undefined
     this.viewerJoins = 0
     this.pollTimer = undefined
+    // write governor (tools/pace.mjs): the pace factor and the day's
+    // demand samples live in memory between events and ride the meta row
+    // across an eviction (restoreGovern)
+    this.factor = 1
+    this.samples = []
+    this.norm = 0
+    this.advice = undefined
   }
 
   /** Run a socket frame after the previous one settled. webSocketMessage
@@ -972,6 +986,74 @@ export class ShareDO {
     if (!this.gate) this.setGate(await this.state.storage.get("meta"))
     return !this.gate.paused && !this.gate.frozen
   }
+
+  /** The governor's read side, before an apply writes anything: the day,
+   * the share's row count for it, and the fair share the day's active
+   * shares leave. The day's active shares decide each one's fair share:
+   * the registry hears from a share when its last note is older than the
+   * activity TTL (the note time rides the meta write), the advice is
+   * re-read at most every two minutes (a KV read per flush would outspend
+   * the rows the pacing saves), and yesterday's count seeds the first
+   * minutes after midnight. An object woken from hibernation restores the
+   * governor's state the meta row carries (tools/pace.mjs). */
+  async governCtx(meta) {
+    const now = Date.now()
+    const day = Math.floor(now / DAY_MS)
+    const state = restoreGovern(meta, day, now)
+    this.factor = state.factor
+    this.norm = state.norm
+    this.samples = state.samples
+    if (meta.govDay !== day) {
+      meta.govDay = day
+      meta.govRows = 0
+    }
+    if (!(now - (meta.govRegAt ?? 0) < ACTIVITY_TTL_MS)) {
+      meta.govRegAt = now
+      try {
+        await this.env.SWEEPER.get(this.env.SWEEPER.idFromName("singleton")).fetch("https://sweeper/note-active", { method: "POST", body: this.state.id.name })
+        this.advice = undefined
+      } catch {}
+    }
+    if (!this.advice || now - this.advice.at > PACE_ADVICE_TTL_MS) {
+      let n = 1
+      try {
+        const a = await this.env.SHARE_INDEX.get("pace-advice", { type: "json", cacheTtl: 120 })
+        // yesterday's count is a better seed than 1 until today's lands
+        if (a && (a.day === day || a.day === day - 1) && Number(a.n) >= 1) n = Number(a.n)
+      } catch {}
+      this.advice = { n, at: now }
+    }
+    const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
+    return { day, now, rows: meta.govRows ?? 0, fair: budget / this.advice.n }
+  }
+
+  /** The governor's write side, after the apply's rows are known: the
+   * sample joins the day's demand windows and the factor moves (brake at
+   * once, ease a quarter per sample). The state rides out on the meta
+   * write the apply pays for anyway. Returns the advice for the ack. */
+  governUpdate(ctx, wrote, meta) {
+    // base-normalized rows: the demand behind this apply (its rows times
+    // the factor its ack was told), so the rate the windows measure does
+    // not depend on the pacing itself
+    this.norm += wrote * this.factor
+    this.samples.push([ctx.now, this.norm])
+    this.factor = governPace({
+      rows: meta.govRows,
+      rate30: windowRate(this.samples, this.norm, ctx.now, PACE_WINDOW_MS),
+      rate6: windowRate(this.samples, this.norm, ctx.now, PACE_RECENT_MS),
+      fair: ctx.fair,
+      prev: this.factor,
+      now: ctx.now,
+      dayEnd: (ctx.day + 1) * DAY_MS,
+    })
+    // samples older than the long window are never read again
+    while (this.samples.length > 2 && this.samples[1][0] <= ctx.now - PACE_WINDOW_MS) this.samples.shift()
+    meta.govF = this.factor
+    meta.govNorm = this.norm
+    meta.govAt = ctx.now
+    return paceAdvice(this.factor)
+  }
+
 
   /** A plugin socket that completed its handshake. `except` skips the
    * socket a close event is about (a reconnect racing its predecessor). */
@@ -1293,6 +1375,7 @@ export class ShareDO {
         paused: r.paused === true,
         viewers: this.viewerCount(),
         joins: this.viewerJoins ?? 0,
+        pace: paceAdvice(this.factor),
       })
     }
     send({ op: "init", ok: false, error: "init needs create|attach" })
@@ -2403,8 +2486,18 @@ export class ShareDO {
         cursor = page.list_complete ? undefined : page.cursor
       } while (cursor)
     }
+    // the governor reads its context before anything is written: past its
+    // fair share with slack, a frame carrying items is refused until a
+    // retry (a status-only frame is one meta row and always lands)
+    const gov = await this.governCtx(meta)
+    if (overFair(gov.rows, gov.fair, ops.size > 0)) {
+      return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]
+    }
+    let rowWrites = 1 // the meta write below
     if (puts.size) await putBatched(this.state.storage, puts)
+    rowWrites += puts.size
     if (hardDels.length) await deleteBatched(this.state.storage, hardDels)
+    rowWrites += hardDels.length
     // message index (ordered id list per session, the paging authority):
     // fold this frame's message ops in. A session indexed for the first
     // time is built from storage in bounded pages before the fold. The
@@ -2430,7 +2523,10 @@ export class ShareDO {
         const r = indexApply(list, op.it, op.del, JSON.stringify(op.it).length)
         if (r.changed && !r.sizeOnly) persist = true
       }
-      if (persist) await this.state.storage.put(k, list)
+      if (persist) {
+        await this.state.storage.put(k, list)
+        rowWrites++
+      }
     }
     meta.rev = rev
     meta.lastActive = Date.now()
@@ -2438,13 +2534,17 @@ export class ShareDO {
     if (body.status && STATUSES.has(body.status)) meta.status = body.status
     this.setGate(meta)
     if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
+    // the governor's counter rides this very write; its state (factor,
+    // demand sample) leaves on it for whichever instance wakes next
+    meta.govRows = gov.rows + rowWrites
+    const pace = this.governUpdate(gov, rowWrites, meta)
     await this.state.storage.put("meta", meta)
     const batch = [...ops.values()].map((op) => op.it)
     await this.broadcast({ op: "frame", status: displayStatus(meta), rev, items: redactItems(batch, meta.private) })
     // `paused` rides every ack: a steady-state socket never re-inits, so
     // an out-of-band unpause (the osh console, a PATCH) would otherwise
     // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace }]
   }
 
   /** One-time session summaries for shares created before summaries were
@@ -3698,25 +3798,74 @@ export class SweeperDO {
       await this.state.storage.setAlarm(Date.now() + 1000)
       return new Response(JSON.stringify({ ok: true, started: true }), { headers: { "content-type": "application/json" } })
     }
+    if (url.pathname === "/note-active" && req.method === "POST") {
+      // a share whose last note is older than the activity TTL (see
+      // ShareDO.governCtx): the whole registry in one value, each entry
+      // the share's last note time
+      const id = await req.text()
+      const act = (await this.state.storage.get("active")) ?? {}
+      if (id) {
+        act[id] = Date.now()
+        await this.state.storage.put("active", act)
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } })
+    }
     return new Response("nf", { status: 404 })
   }
 
+  /** The governor's tick: count the shares active inside the TTL and
+   * publish the advice when the count moved (one KV write per change,
+   * nothing per tick). Shares read it at most every two minutes. */
+  async governTick() {
+    const now = Date.now()
+    const day = Math.floor(now / DAY_MS)
+    const act = (await this.state.storage.get("active")) ?? {}
+    let n = 0
+    let stale = false
+    for (const [id, at] of Object.entries(act)) {
+      if (typeof at === "number" && now - at < ACTIVITY_TTL_MS) n++
+      else {
+        delete act[id]
+        stale = true
+      }
+    }
+    // an idle account paces as one share
+    n = Math.max(1, n)
+    if (stale) await this.state.storage.put("active", act)
+    // the last publication lives in storage: this object sleeps between
+    // ticks, so memory cannot tell "unchanged" from "never published"
+    const adv = (await this.state.storage.get("advice")) ?? {}
+    if (adv.day === day && adv.n === n) return
+    try {
+      await this.env.SHARE_INDEX.put("pace-advice", JSON.stringify({ day, n }))
+      await this.state.storage.put("advice", { day, n })
+    } catch {}
+  }
+
   async alarm() {
-    // daily tick STARTS a fresh pass; an in-progress pass continues in
-    // 60s chunks. NOTE: completion re-arms +24h explicitly — the +24h set
-    // here at start survives a same-invocation completion, but a pass
-    // that finishes during a "busy" continuation would otherwise be
-    // followed by an extra full pass 60s later.
+    // the alarm is the governor's 5-minute tick; the daily sweep rides it
+    // when its time comes, and an in-progress pass continues in 60s chunks.
+    // NOTE: completion re-arms explicitly (see below) - a pass that finishes
+    // during a "busy" continuation would otherwise be followed by an extra
+    // full pass on the next tick.
     const st = (await this.state.storage.get("sweepState")) ?? { done: true }
+    const now = Date.now()
     const busy = !st.done
-    if (!busy) {
+    if (!busy && (!(st.nextSweepAt > now))) {
       st.done = false
       st.pageKeys = []
       st.cursor = undefined
+      st.listDone = false
+      st.purgeAll = false
+      st.nextSweepAt = now + 24 * 3600 * 1000
       await this.state.storage.put("sweepState", st)
     }
-    await this.state.storage.setAlarm(Date.now() + (busy ? 60 * 1000 : 24 * 3600 * 1000))
-    await this.pass(false)
+    let next = now + PACE_TICK_MS
+    if (!st.done) next = now + 60 * 1000
+    else if (st.nextSweepAt > now && st.nextSweepAt < next) next = st.nextSweepAt
+    await this.state.storage.setAlarm(next)
+    await this.governTick()
+    if (!st.done) await this.pass(false)
   }
 
   /** One bounded chunk of a sweep/purge pass: at most ~35 DO fetches per
@@ -3795,9 +3944,10 @@ export class SweeperDO {
       }
       await this.state.storage.put("sweepState", st)
       // re-arm 60s whenever work remains (pageKeys pending, or more pages
-      // to list); on completion arm the daily tick
+      // to list); on completion arm the governor's next tick (the daily
+      // sweep rides the ticks, gated by nextSweepAt)
       if (!st.done) await this.state.storage.setAlarm(Date.now() + 60 * 1000)
-      else await this.state.storage.setAlarm(Date.now() + 24 * 3600 * 1000)
+      else await this.state.storage.setAlarm(Date.now() + PACE_TICK_MS)
     }
     console.log(`[sweep] chunk checked=${listed} swept=${swept} done=${st.done}${purgeAll ? " purge" : ""}`)
     return { ok: true, listed, swept, done: st.done }

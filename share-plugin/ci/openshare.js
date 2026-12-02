@@ -1176,6 +1176,7 @@ function activeRules(userPatterns) {
 }
 
 // src/core.ts
+var NO_PACE = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity };
 var DEFAULT_POLICY = {
   mode: "persistent",
   turnGraceMs: 120000,
@@ -1183,9 +1184,11 @@ var DEFAULT_POLICY = {
   finalizeAfterMs: 300000,
   debounceMinMs: 0,
   debounceMaxMs: Infinity,
-  completedDelayMaxMs: Infinity
+  completedDelayMaxMs: Infinity,
+  pace: NO_PACE
 };
 var UNWATCH_GRACE_MS = 1e4;
+var FAIR_RETRY_MS = 30 * 60000;
 var stderrInfoAllowed = true;
 var log = (...a) => {
   if (!stderrInfoAllowed)
@@ -1487,6 +1490,7 @@ function createEngine(deps) {
         lastFlushAt: 0,
         forceNext: false,
         quotaTimer: null,
+        fairTimer: null,
         hseq: 0,
         snapshotNext: false,
         hintSeen: 0,
@@ -1521,16 +1525,49 @@ function createEngine(deps) {
     const prev = policyOf(url);
     policyMap.set(url, {
       mode: p.mode === "turn" ? "turn" : "persistent",
-      turnGraceMs: num(p.turnGraceMs, prev.turnGraceMs),
-      idleDropMs: num(p.idleDropMs, prev.idleDropMs),
-      finalizeAfterMs: num(p.finalizeAfterMs, prev.finalizeAfterMs),
-      debounceMinMs: num(p.debounceMinMs, 0),
-      debounceMaxMs: Math.max(num(p.debounceMaxMs, Infinity), num(p.debounceMinMs, 0)),
-      completedDelayMaxMs: num(p.completedDelayMaxMs, Infinity)
+      turnGraceMs: num2(p.turnGraceMs, prev.turnGraceMs),
+      idleDropMs: num2(p.idleDropMs, prev.idleDropMs),
+      finalizeAfterMs: num2(p.finalizeAfterMs, prev.finalizeAfterMs),
+      debounceMinMs: num2(p.debounceMinMs, 0),
+      debounceMaxMs: Math.max(num2(p.debounceMaxMs, Infinity), num2(p.debounceMinMs, 0)),
+      completedDelayMaxMs: num2(p.completedDelayMaxMs, Infinity),
+      pace: prev.pace
     });
     clampToPolicy();
     if (debugEvents)
       log(`policy ${url}: ${JSON.stringify(policyOf(url))}`);
+  };
+  const applyPace = (st, r, raw) => {
+    if (!raw || typeof raw !== "object")
+      return;
+    const p = raw;
+    const num2 = (v, d) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : d;
+    };
+    const prev = policyOf(r.url).pace;
+    const next = {
+      factor: Math.max(1, num2(p.factor, prev.factor)),
+      liveMaxMs: num2(p.liveMaxMs, prev.liveMaxMs),
+      unwatchedMaxMs: num2(p.unwatchedMaxMs, prev.unwatchedMaxMs),
+      hintMaxMs: num2(p.hintMaxMs, prev.hintMaxMs)
+    };
+    if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs)
+      return;
+    policyMap.set(r.url, { ...policyOf(r.url), pace: next });
+    if (debugEvents)
+      log(`pace ${r.url.slice(0, 24)}: x${prev.factor} -> x${next.factor}`);
+    syncHintTimer(st);
+    for (const x of st.remotes.values()) {
+      if (x.url !== r.url || !x.holdTimer)
+        continue;
+      cancelHold(x);
+      armHold(st, x);
+    }
+  };
+  const paced = (base, r, key) => {
+    const pace = policyOf(r.url).pace;
+    return Math.max(base, Math.min(pace[key], Math.round(base * pace.factor)));
   };
   const askPolicy = (url) => {
     if (policyAsked.has(url))
@@ -1586,6 +1623,7 @@ function createEngine(deps) {
     paused: false,
     pausedParkLogged: false,
     hintOn: false,
+    hintMs: 0,
     hintTimer: null,
     hintItems: new Map,
     hintDirty: new Set,
@@ -2492,6 +2530,23 @@ function createEngine(deps) {
         armHold(st, r);
     }, UNWATCH_GRACE_MS);
   };
+  const parkFair = (st, r, retryMs) => {
+    if (r.fairRemote)
+      return;
+    r.fairRemote = true;
+    cancelHold(r);
+    logStatus(`over today's row share on ${r.url.slice(0, 24)} - persisting again in ${Math.round(retryMs / 60000)} min (live view unaffected)`);
+    r.fairTimer = setTimeout(() => {
+      r.fairTimer = null;
+      if (st.closed)
+        return;
+      r.fairRemote = false;
+      if (r.wsReady)
+        sendUnsent(r);
+      else if (r.pending.some((f) => !f.sent))
+        scheduleFlush(st);
+    }, Math.max(1000, retryMs));
+  };
   const parkQuota = (st, r) => {
     if (r.quotaRemote)
       return;
@@ -2616,8 +2671,10 @@ function createEngine(deps) {
           r.backoff = 1000;
       }, 30000);
       st.everConnected = true;
-      if (frame.policy)
+      if (frame.policy) {
         applyPolicy(frame.policy, r.url);
+        applyPace(st, r, frame.pace);
+      }
       r.intentionalClose = false;
       touch(st);
       reconcilePause(st, r, frame.paused, "init-ok");
@@ -2689,6 +2746,7 @@ function createEngine(deps) {
       r.ackedRev = frame.rev ?? r.ackedRev;
       if (frame.viewers !== undefined)
         setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined);
+      applyPace(st, r, frame.pace);
       r.pausedRemote = false;
       if (r.backoffResetTimer) {
         clearTimeout(r.backoffResetTimer);
@@ -2727,6 +2785,10 @@ function createEngine(deps) {
           r.pausedRemote = true;
           if (!st.paused)
             armParkedProbe(st);
+          return;
+        }
+        if (frame.fair === true) {
+          parkFair(st, r, Number(frame.retryMs) || FAIR_RETRY_MS);
           return;
         }
         if (/quota/i.test(errText) || frame.quota === true) {
@@ -2786,10 +2848,10 @@ function createEngine(deps) {
   };
   const intervalFor = (r) => {
     if (r.watched)
-      return cfg.debounceMs;
-    return cfg.syncMode === "turn" ? Infinity : cfg.unwatchedDebounceMs;
+      return paced(cfg.debounceMs, r, "liveMaxMs");
+    return cfg.syncMode === "turn" ? Infinity : paced(cfg.unwatchedDebounceMs, r, "unwatchedMaxMs");
   };
-  const eventInterval = (st, r) => st.busy ? intervalFor(r) : cfg.debounceMs;
+  const eventInterval = (st, r) => st.busy ? intervalFor(r) : paced(cfg.debounceMs, r, "liveMaxMs");
   const remoteDue = (st, r) => r.forceNext || Date.now() - r.lastFlushAt >= eventInterval(st, r);
   const cancelHold = (r) => {
     if (r.holdTimer) {
@@ -2816,7 +2878,7 @@ function createEngine(deps) {
     r.holdTimer = setTimeout(() => {
       r.holdTimer = null;
       chain = chain.then(() => {
-        if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote)
+        if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote && !r.fairRemote)
           sendUnsent(r);
       }).catch((e) => logError("hold flush error", e?.message || e));
     }, Math.max(0, wait));
@@ -2845,6 +2907,8 @@ function createEngine(deps) {
         r.pending.push(cf);
         spoolAppend(st, r, cf);
       }
+      if (r.fairRemote)
+        continue;
       if (st.paused) {
         if (!st.pausedParkLogged) {
           st.pausedParkLogged = true;
@@ -2925,10 +2989,17 @@ function createEngine(deps) {
         body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
         signal: AbortSignal.timeout(15000)
       }).catch(() => null);
-      if (!res || !res.ok)
+      if (!res || !res.ok) {
+        if (res?.status === 429) {
+          const body2 = await res.json().catch(() => ({}));
+          if (body2.fair === true)
+            parkFair(st, r, Number(body2.retryMs) || FAIR_RETRY_MS);
+        }
         return;
+      }
       const body = await res.json().catch(() => ({}));
       r.ackedRev = body.rev ?? r.ackedRev;
+      applyPace(st, r, body.pace);
     }
     r.pending = r.pending.filter((p) => !sentSeqs.has(p.seq));
     scheduleSpoolSave(st, r);
@@ -2938,7 +3009,7 @@ function createEngine(deps) {
       return;
     let httpWork;
     for (const r of st.remotes.values()) {
-      if (!r.pending.length)
+      if (!r.pending.length || r.fairRemote)
         continue;
       if (r.wsReady) {
         sendUnsent(r);
@@ -2954,7 +3025,7 @@ function createEngine(deps) {
   const PARKED_PROBE_MS = Math.max(1000, Number(process.env.OPENSHARE_PARKED_PROBE_MS) || 30000);
   const syncPaused = (st) => {
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote || r.quotaRemote)
+      if (r.frozenRemote || r.quotaRemote || r.fairRemote)
         continue;
       if (!r.shareId || !r.secret)
         continue;
@@ -2985,7 +3056,7 @@ function createEngine(deps) {
       return;
     let wait = Infinity;
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote || r.quotaRemote)
+      if (r.frozenRemote || r.quotaRemote || r.fairRemote)
         continue;
       const w = r.forceNext ? 0 : eventInterval(st, r) - (Date.now() - r.lastFlushAt);
       if (w < wait)
@@ -3255,9 +3326,15 @@ function createEngine(deps) {
     }
   };
   const syncHintTimer = (st) => {
+    const wantMs = Math.max(...[...st.remotes.values()].filter((r) => r.watched).map((r) => paced(cfg.hintMs, r, "hintMaxMs")));
     const want = cfg.hints && st.hintOn && [...st.remotes.values()].some((r) => r.watched) && !st.closed;
+    if (want && st.hintTimer && st.hintMs !== wantMs) {
+      clearInterval(st.hintTimer);
+      st.hintTimer = null;
+    }
     if (want && !st.hintTimer) {
-      st.hintTimer = setInterval(() => emitHints(st), cfg.hintMs);
+      st.hintMs = wantMs;
+      st.hintTimer = setInterval(() => emitHints(st), wantMs);
     } else if (!want && st.hintTimer) {
       clearInterval(st.hintTimer);
       st.hintTimer = null;
@@ -4486,6 +4563,10 @@ function createEngine(deps) {
             if (r.quotaTimer) {
               clearTimeout(r.quotaTimer);
               r.quotaTimer = null;
+            }
+            if (r.fairTimer) {
+              clearTimeout(r.fairTimer);
+              r.fairTimer = null;
             }
           }
           const flushed = flush(st, true);
