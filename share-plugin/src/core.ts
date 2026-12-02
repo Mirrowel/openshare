@@ -887,7 +887,7 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
-  async function writeMetadata(st: SessionState, value: Record<string, unknown> | null) {
+  async function writeMetadata(st: SessionState, value: Record<string, unknown> | null, keep?: (info: SessionInfo) => boolean) {
     if (!st.client) return
     // the read-modify-write runs inside the shared per-session queue: the
     // TUI patches the same metadata (opt-outs, collisions) and interleaved
@@ -900,6 +900,9 @@ export function createEngine(deps: EngineDeps): Engine {
             ...(deps.directory ? { query: { directory: deps.directory } } : {}),
           }),
         )
+        // `keep` reads the authoritative state inside the queue: a write
+        // that no longer applies is dropped, not forced
+        if (value !== null && keep && !keep(info)) return
         const metadata = { ...(info?.metadata ?? {}) }
         if (value === null) delete metadata[METADATA_KEY]
         else metadata[METADATA_KEY] = value
@@ -973,7 +976,9 @@ export function createEngine(deps: EngineDeps): Engine {
   }
 
   async function writeBinding(st: SessionState) {
-    if (!st.client) return
+    // a removed state must never re-assert its binding (a write already
+    // queued when the unshare landed would leave a live flag behind)
+    if (!st.client || st.closed) return
     const servers: Record<string, unknown> = {}
     let any = false
     for (const [url, r] of st.remotes) {
@@ -998,7 +1003,14 @@ export function createEngine(deps: EngineDeps): Engine {
     if (st.ttlClamped) value.ttlClamped = st.ttlClamped
     st.binding = value
     st.wroteBinding = true
-    await writeMetadata(st, value)
+    await writeMetadata(st, value, (info) => {
+      // an unshare clears the flag through this same metadata. On an
+      // already-bound session a cleared flag means that event is still on
+      // its way (v2 refreshes are debounced) - writing over it would
+      // resurrect the share
+      const record = info.metadata?.[METADATA_KEY] as { enabled?: unknown } | undefined
+      return !(mode === "manual" && record?.enabled !== true)
+    })
   }
 
   const scheduleBindingWrite = (st: SessionState) => {
@@ -2413,7 +2425,12 @@ export function createEngine(deps: EngineDeps): Engine {
     // dormant, and then the flag-time content is skipped.
     let h: string
     try {
-      h = createHash("sha256").update(JSON.stringify(entry.item)).digest("hex")
+      // the host bumps time.updated on every metadata write, the engine's
+      // own binding writes included: re-sending the session item for that
+      // alone would ack into the next binding write, forever
+      const data = entry.item.data as { time?: Record<string, unknown> } | undefined
+      const hashed = entry.item.type === "session" && data?.time ? { ...entry.item, data: { ...data, time: { ...data.time, updated: undefined } } } : entry.item
+      h = createHash("sha256").update(JSON.stringify(hashed)).digest("hex")
     } catch {
       h = ""
     }
