@@ -928,7 +928,6 @@ export class ShareDO {
     // write-gate state for the hint relay (see gateOpen)
     this.gate = undefined
     this.viewerJoins = 0
-    this.pollTimer = undefined
     // write governor (tools/pace.mjs): the pace factor and the day's
     // demand samples live in memory between events and ride the meta row
     // across an eviction (restoreGovern)
@@ -1144,30 +1143,16 @@ export class ShareDO {
     return this.pluginLeft(ws)
   }
 
-  /** Viewers with the share open right now: open sockets, plus a polling
-   * reader (no socket) whose last tick was within 15s. */
+  /** Viewers with the share open right now: open sockets. A viewer
+   * without a socket is not a viewer (it catches up once per reconnect
+   * or refocus and reads the share unwatched): a poller's presence here
+   * once needed a timer, and a pending timer keeps the object from
+   * hibernating, billing wall-clock duration for an open tab. */
   viewerCount() {
-    let n = 0
     try {
-      n = this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1).length
-    } catch {}
-    return n + (Date.now() - (this.pollSeenAt ?? 0) < 15000 ? 1 : 0)
-  }
-
-  /** A polling viewer's tick: the cadence follows readers however they
-   * read (a socket the server refused must not leave the share unwatched). */
-  notePoll() {
-    const was = this.viewerCount()
-    this.pollSeenAt = Date.now()
-    if (this.viewerCount() !== was) this.notifyViewers()
-    // a poller that stopped polling is a viewer that left: nobody tells us
-    // when a socket-less reader closes its tab, so the count is re-checked
-    // once after its presence would have expired
-    if (!this.pollTimer) {
-      this.pollTimer = setTimeout(() => {
-        this.pollTimer = undefined
-        if (Date.now() - (this.pollSeenAt ?? 0) >= 15000) this.notifyViewers()
-      }, 16000)
+      return this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1).length
+    } catch {
+      return 0
     }
   }
 
@@ -1993,15 +1978,15 @@ export class ShareDO {
       if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) {
         return json(401, { authRequired: true })
       }
-      // `since` handshake for the poll path (same shape as the WS):
+      // `since` handshake for a one-shot catch-up (same shape as the WS):
       // unchanged rev answers an empty set; a CHANGED rev answers only
-      // the items touched since — a polling viewer stops re-transferring
-      // the whole share every 5s. NOTE: only when the caller actually
-      // PASSED since (Number(null) is 0, which would collide with a
-      // fresh share's rev 0)
+      // the items touched since, so a viewer that lost its socket pays
+      // one small request instead of the whole share. NOTE: only when the
+      // caller actually PASSED since (Number(null) is 0, which would
+      // collide with a fresh share's rev 0). A catch-up is not presence:
+      // the viewer is not counted and nothing is armed.
       const sinceRaw = url.searchParams.get("since")
       if (sinceRaw !== null) {
-        this.notePoll()
         const since = Number(sinceRaw)
         if (Number.isFinite(since)) {
           if (since === (meta.rev ?? 0)) {
@@ -2433,9 +2418,9 @@ export class ShareDO {
     // the viewer too, not delete it after re-upserting).
     // Storage shape: `i:<key>` = {r: rev, i: item} for live items and
     // {d:1, r: rev, i: tombstoneItem} for deletes — the rev stamps power
-    // /data?since deltas (poll path), and delete MARKERS (not row
-    // deletes) keep deletions visible to delta readers so an undone
-    // message cannot resurrect for a polling viewer.
+    // /data?since deltas (a one-shot catch-up), and delete MARKERS (not
+    // row deletes) keep deletions visible to delta readers so an undone
+    // message cannot resurrect for a returning viewer.
     const ops = new Map() // shard key -> { shard, it, del }
     // Wave 3 data-inventory split: pmeta items (machine-local facts:
     // directory/worktree) never become public item shards - they merge

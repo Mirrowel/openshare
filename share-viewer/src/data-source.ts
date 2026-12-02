@@ -2,7 +2,10 @@
 //   live    — served by the share worker at /s/<id>[/<sub>]: one GET /data,
 //             then a hibernating WebSocket; every plugin sync pushes
 //             {op:"frame", status, rev, items}; items merge client-side by
-//             key and the fold re-runs. Polling (5s) only if WS fails.
+//             key and the fold re-runs. No periodic polling: a viewer
+//             without a socket catches up once per reconnect, tab focus
+//             or manual refresh (a 5s poll was 17k requests a day per
+//             tab, and kept the share object awake and billed).
 //             Auth-gated shares: 401 {authRequired} -> login flow, then
 //             everything resumes exactly as before.
 //   local   — served by the decrypt tool's localhost server at /s/<id>:
@@ -98,6 +101,11 @@ export type Source = {
    * read whole messages). Resolves when nothing is left. No-op on a
    * fully loaded or unpaged share. */
   loadAll?: (sessionID: string) => Promise<void>
+  /** True while a live page has no open socket (the header offers a
+   * refresh); undefined for sources that never stream. */
+  liveLost?: () => boolean
+  /** Fetch the share's current state once (a manual refresh). */
+  refresh?: () => Promise<void>
 }
 
 /** The subagent page a route addresses. A session id is the STABLE form
@@ -300,12 +308,15 @@ function liveSource(ctx: any): Source {
   const { shareID, sub, items, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
   const { setIndex, setCursors, setLoading, cursors, loading, index } = ctx
   let stopped = false
-  // set when the server refused the stream for this share (an old server
-  // past its single-response ceiling): the page lives on polling
-  let wsRefused = false
   let ws: WebSocket | undefined
-  let pollTimer: any
   let wsRetryTimer: any
+  /** Retry ladder for a socket that is not open; an open socket resets it. */
+  const WS_BACKOFF_MS = [15_000, 30_000, 60_000]
+  let wsBackoff = 0
+  /** A failed catch-up retries on the same ladder while no socket is open. */
+  let catchUpTimer: any
+  /** True while the page has no open socket: the header offers a refresh. */
+  const [liveLost, setLiveLost] = createSignal(false)
   // a socket's FIRST frame is the full item set, the empty since-hit, or
   // (when we announced delta=1) a DELTA — every later frame is a delta.
   // Full frames replace (pruning items deleted while we were away);
@@ -519,8 +530,23 @@ function liveSource(ctx: any): Source {
     }
   }
 
+  /** Retry the socket after a drop: 15s, 30s, 60s, then every 60s. The
+   * first schedule wins (a close racing a message cannot stack a second
+   * retry), and a socket that opens resets the ladder. */
+  const scheduleWire = (ms?: number) => {
+    if (stopped || needsAuth()) return
+    if (wsRetryTimer) return
+    const wait = ms ?? WS_BACKOFF_MS[Math.min(wsBackoff, WS_BACKOFF_MS.length - 1)]
+    wsBackoff = Math.min(wsBackoff + 1, WS_BACKOFF_MS.length - 1)
+    setLiveLost(true)
+    wsRetryTimer = setTimeout(() => {
+      wsRetryTimer = undefined
+      wire()
+    }, wait)
+  }
+
   const wire = () => {
-    if (needsAuth() || wsRefused) return
+    if (needsAuth() || stopped) return
     // a re-wire (a rewind) supersedes a pending retry: two live sockets
     // would double-apply every frame
     if (wsRetryTimer) {
@@ -543,7 +569,9 @@ function liveSource(ctx: any): Source {
       sock = new WebSocket(`${proto}://${location.host}/api/share/${shareID}/ws${since}`)
       ws = sock
     } catch {
-      startPolling()
+      // no WebSocket constructor (a blocked network): the ladder keeps
+      // trying, the page stays readable and the header offers a refresh
+      scheduleWire()
       return
     }
     // a fresh socket re-bases the hint stream: nothing applies until a
@@ -565,12 +593,11 @@ function liveSource(ctx: any): Source {
       firstFrame = false
       if (frame.paged && frame.error) {
         // an old-server shape for a share past its single-response
-        // ceiling: that server cannot stream this share, so stop
-        // reopening a socket it will refuse and poll the paged path
-        wsRefused = true
+        // ceiling: that server cannot stream this share. The catch-up
+        // fetch is the live path until it is upgraded, so the close below
+        // retries the socket at the ladder's slowest step
+        wsBackoff = WS_BACKOFF_MS.length - 1
         try { ws?.close() } catch {}
-        startPolling()
-        void tick()
         return
       }
       if (isFirst && frame.kind === "paged") {
@@ -597,16 +624,23 @@ function liveSource(ctx: any): Source {
     })
     ws.addEventListener("open", () => {
       wsEverOpened = true
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = undefined }
+      wsBackoff = 0
+      if (catchUpTimer) {
+        clearTimeout(catchUpTimer)
+        catchUpTimer = undefined
+      }
+      setLiveLost(false)
     })
     ws.addEventListener("close", () => {
       // superseded sockets (the hint gap re-wire) stay dead
-      if (stopped || wsRefused || ws !== sock) return
-      // a dropped socket polls slowly until the re-wire (5s here was 17k
-      // requests a day per viewer on a flaky link); a server with no
-      // socket at all keeps the 5s poll as its only live path
-      startPolling(wsEverOpened ? 15000 : 5000)
-      wsRetryTimer = setTimeout(wire, 15000)
+      if (stopped || ws !== sock) return
+      // a dropped socket: ONE catch-up covers the gap it left, then the
+      // ladder brings the stream back. A socket that never opened has
+      // nothing to catch up on (the page was loaded whole); it is simply
+      // retried, and the header offers a refresh in the meantime
+      setLiveLost(true)
+      if (wsEverOpened) void catchUp()
+      scheduleWire()
     })
   }
 
@@ -624,7 +658,7 @@ function liveSource(ctx: any): Source {
   let hintsOpen = false
   let lastHseq: number | undefined
   /** the current socket completed its handshake: its close is a drop
-   * (slow poll), not a server without sockets (the poll is the stream) */
+   * (one catch-up covers the gap), not a socket that never opened */
   let wsEverOpened = false
   const applyHint = (frame: any) => {
     if (stopped) return
@@ -726,20 +760,19 @@ function liveSource(ctx: any): Source {
     merge(out)
   }
 
-  const startPolling = (ms = 5000) => {
-    if (pollTimer) return
-    pollTimer = setInterval(tick, ms)
-  }
   const cleanup = () => {
-    if (pollTimer) clearInterval(pollTimer)
     if (wsRetryTimer) clearTimeout(wsRetryTimer)
+    if (catchUpTimer) clearTimeout(catchUpTimer)
     try { ws?.close() } catch {}
   }
 
-  async function tick() {
+  /** One catch-up fetch: the first load, a dropped socket, a returning
+   * tab or a manual refresh. Never on a timer of its own (a 5s poll was
+   * 17k requests a day per viewer). */
+  async function catchUp() {
     try {
-      // `since`: an unchanged rev answers an empty set — the poll stops
-      // re-transferring the whole share every 5s (same handshake as the WS)
+      // `since`: an unchanged rev answers an empty set (same handshake as
+      // the WS), so a catch-up that finds nothing costs one small request
       const r = typeof rev === "function" ? rev() : 0
       // a first load asks for the paged envelope; a reload at a rev keeps
       // the since handshake (older servers ignore `paged`)
@@ -762,16 +795,10 @@ function liveSource(ctx: any): Source {
         cleanup()
         return
       }
-      // a share past the single-response ceiling answers a delta poll with
-      // 413 (the scan would read every row per tick): its stream rides the
-      // socket, which re-wires on its own timer
-      if (res.status === 413) {
-        if (pollTimer) {
-          clearInterval(pollTimer)
-          pollTimer = undefined
-        }
-        return
-      }
+      // a share past the single-response ceiling answers a delta read with
+      // 413 (the scan would read every row): its stream rides the socket,
+      // which retries on its own ladder
+      if (res.status === 413) return
       const body = await res.json()
       // Two shapes by request: without `since` the answer is the FULL
       // live set — replace, so items deleted while we were disconnected
@@ -799,12 +826,25 @@ function liveSource(ctx: any): Source {
       if (typeof body.title === "string") ctx.setShareTitle?.(body.title)
       setRev(body.rev ?? 0)
       setStatus(body.status ?? "live")
+      if (typeof body.rev === "number" && body.rev !== curRev) {
+        // the fetch re-based the page: hints extend a socket's own frames,
+        // so none applies until the next attach brings a snapshot
+        hintsOpen = false
+        lastHseq = undefined
+      }
     } catch (e) {
       // a swallowed flush exception leaves the page half-updated forever
       // (status stuck at its initial value while items render), so the catch
       // is always visible
-      console.warn("[openshare] data tick failed:", e)
-      // transient; WS or the next tick recovers
+      console.warn("[openshare] data catch-up failed:", e)
+      // retried on the socket's ladder while no socket is open; with one
+      // open, its next frame covers the gap
+      if (!stopped && !catchUpTimer && ws?.readyState !== WebSocket.OPEN) {
+        catchUpTimer = setTimeout(() => {
+          catchUpTimer = undefined
+          void catchUp()
+        }, WS_BACKOFF_MS[Math.min(wsBackoff, WS_BACKOFF_MS.length - 1)])
+      }
     }
   }
 
@@ -907,7 +947,7 @@ function liveSource(ctx: any): Source {
         setAuthState({})
         stopped = false
         setStatus("waiting")
-        await tick()
+        await catchUp()
         wire()
         return
       }
@@ -921,25 +961,29 @@ function liveSource(ctx: any): Source {
   }
 
   let lastFrameAt = 0
-  tick()
+  catchUp()
     .finally(() => (booting = false))
     .then(wire)
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || stopped || needsAuth()) return
-    // heal on user intent: a socket that is OPEN but silently dead (no
-    // close event — sleep/wake, NAT timeout) freezes the page, because
-    // polling is stopped while a socket is open. No background watchdog:
-    // an always-on timer would bill idle pages (completed shares
-    // legitimately never frame again) — the tab coming back to focus is
-    // the free signal that it's time to check.
+    // heal on user intent. No background watchdog: an always-on timer
+    // would bill idle pages (completed shares legitimately never frame
+    // again) - the tab coming back to focus is the free signal that it
+    // is time to check.
     if (ws?.readyState !== WebSocket.OPEN) {
-      tick()
+      // no socket: retry it at once instead of waiting out the ladder,
+      // and catch up on whatever arrived meanwhile
+      wsBackoff = 0
+      wire() // clears a pending retry itself
+      void catchUp()
       return
     }
     if (lastFrameAt && Date.now() - lastFrameAt > 60000) {
-      // stale open socket: force a poll + fresh wire; the since-handshake
-      // makes the poll cheap (empty on unchanged rev)
-      tick()
+      // a socket that is OPEN but silently dead (no close event:
+      // sleep/wake, NAT timeout) would freeze the page forever: force a
+      // catch-up and a fresh wire; the since-handshake makes the fetch
+      // cheap (empty on unchanged rev)
+      void catchUp()
       try { ws.close() } catch {}
       wire()
     }
@@ -996,5 +1040,7 @@ function liveSource(ctx: any): Source {
     loadOlder,
     loadingOlder: (sid: string) => !!loading()[sid],
     loadAll,
+    liveLost: () => liveLost() && !stopped,
+    refresh: catchUp,
   }
 }

@@ -520,18 +520,30 @@ check("ws-live", async () => {
   ok("ws-live", (await geom())?.ov === 0, "no overlapping rows")
 })
 
-// The same over the polling path (no socket).
-check("poll-live", async () => {
+// No periodic polling: a viewer whose socket never opens loads once and
+// then sits still (a 5s poll was 17k requests a day per tab and kept the
+// share object awake). The header says so, and a returning tab or the
+// refresh button catches up with one fetch each.
+check("catchup-live", async () => {
   await resetRig(NOWS)
   await freshPage()
   await open(base(NOWS))
+  const dataHits = () => js(`performance.getEntriesByType("resource").filter((e) => /\\/api\\/share\\/[^/]+\\/data/.test(e.name)).length`)
+  const refreshBtn = `[...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "refresh")`
   await sleep(5500)
-  await rigPost(NOWS, "/__append?role=user&text=" + encodeURIComponent("Polled prompt"))
-  const grew = await waitFor(async () => (await navCount()) === 57, 14_000, 300)
-  ok("poll-live", !!grew, "a new prompt arrives by polling", `${await navCount()}`)
+  const before = dataHits()
+  await rigPost(NOWS, "/__append?role=user&text=" + encodeURIComponent("Queued prompt"))
+  await sleep(6500)
+  ok("catchup-live", dataHits() === before, "no periodic fetches while the socket is down", `${before} -> ${dataHits()}`)
+  ok("catchup-live", (await navCount()) === 56, "nothing arrives without a catch-up", `${await navCount()}`)
+  ok("catchup-live", !!js(`!!(${refreshBtn})`), "the header offers a refresh")
+  js(`document.dispatchEvent(new Event("visibilitychange")); 1`)
+  const grew = await waitFor(async () => (await navCount()) === 57, 6000, 200)
+  ok("catchup-live", !!grew, "a returning tab catches up", `${await navCount()}`)
   await rigPost(NOWS, "/__tombstone?id=msg_live_1")
-  const gone = await waitFor(async () => (await navCount()) === 56, 14_000, 300)
-  ok("poll-live", !!gone, "the undone prompt leaves by polling", `${await navCount()}`)
+  const clicked = !!js(`(() => { const b = ${refreshBtn}; if (!b) return false; b.click(); return true })()`)
+  const gone = await waitFor(async () => (await navCount()) === 56, 6000, 200)
+  ok("catchup-live", clicked && !!gone, "the refresh button catches up", `${await navCount()}`)
 }, [NOWS])
 
 // Live hints: ephemeral frames extend the persisted rev without a write.
@@ -859,7 +871,7 @@ check("turninfo", async () => {
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "poll-live", "paused", "conversation", "narrow", "snapshot", "turninfo"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

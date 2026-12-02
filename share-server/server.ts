@@ -749,7 +749,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       if (!key) continue
       // upserts and deletes both keep a ROW: rev + del power the /data
       // `since` delta (a hard delete would be invisible to `rev > ?` and
-      // undone content would resurrect for polling viewers); full reads
+      // undone content would resurrect for a returning viewer); full reads
       // filter del rows, delta readers re-emit the tombstone verbatim
       const del = (it as { del?: boolean }).del ? 1 : 0
       const itemJson = JSON.stringify(it)
@@ -942,33 +942,13 @@ async function validViewerToken(share: ShareRow, token: string): Promise<boolean
 
 // viewer sockets: in-memory subscribers (reconnect + refetch on restart)
 const viewers = new Map<string, Set<Bun.WebSocket>>()
-/** Viewers with a share open right now (worker parity): open sockets,
- * plus a polling reader whose last tick was within 15s. */
-const pollSeenAt = new Map<string, number>()
 /** Viewer-attach counters per share (worker parity): a viewer that
  * re-wires leaves the count unchanged, and still needs its hint snapshot. */
 const viewerJoins = new Map<string, number>()
-const pollTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1).length + (Date.now() - (pollSeenAt.get(shareId) ?? 0) < 15000 ? 1 : 0)
-/** A polling viewer's tick: the cadence follows readers however they read. */
-function notePoll(shareId: string) {
-  const was = viewerCount(shareId)
-  pollSeenAt.set(shareId, Date.now())
-  if (viewerCount(shareId) !== was) notifyViewers(shareId)
-  // a poller that stopped polling is a viewer that left (worker parity):
-  // the count is re-checked once after its presence would have expired
-  if (!pollTimers.has(shareId)) {
-    pollTimers.set(shareId, setTimeout(() => {
-      pollTimers.delete(shareId)
-      if (Date.now() - (pollSeenAt.get(shareId) ?? 0) >= 15000) notifyViewers(shareId)
-    }, 16000))
-  }
-}
-/** Drop a poller's presence records once they expire (the map would
- * otherwise hold one entry per share ever polled). */
-function prunePollPresence(now: number) {
-  for (const [id, at] of pollSeenAt) if (now - at >= 150_000 && !pollTimers.has(id)) pollSeenAt.delete(id)
-}
+/** Viewers with a share open right now (worker parity): open sockets. A
+ * viewer without a socket catches up once per reconnect or refocus and
+ * is not a viewer. */
+const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1).length
 /** Tell the plugin how many viewers are open (worker parity): it sets
  * the cadence and brings an unwatched share current when the first one
  * arrives. */
@@ -1246,11 +1226,11 @@ async function httpHandler(req: Request): Promise<Response> {
       return json(401, { authRequired: true })
     }
     const params = new URL(req.url).searchParams
-    if (params.has("since")) notePoll(share.id)
-    // `since` handshake (worker parity): unchanged rev answers an empty
-    // set; a changed rev answers only the items touched since — a
-    // polling viewer stops re-transferring the whole share every 5s.
-    // Only when the caller actually PASSED since (Number(null) is 0,
+    // `since` handshake (worker parity) for a one-shot catch-up: unchanged
+    // rev answers an empty set; a changed rev answers only the items
+    // touched since. A catch-up is not presence (the viewer is not
+    // counted). Only when the caller actually PASSED since (Number(null)
+    // is 0,
     // which would collide with a fresh share's rev 0)
     const sinceRaw = params.get("since")
     if (sinceRaw !== null) {
@@ -1530,7 +1510,6 @@ function removeShare(id: string) {
   // the message index is derived data: it dies with the share's rows
   db.query("DELETE FROM msg_index WHERE shareId = ?").run(id)
   db.query("DELETE FROM msg_index_meta WHERE shareId = ?").run(id)
-  pollSeenAt.delete(id)
   viewerJoins.delete(id)
   const cached = dataCache.get(id)
   if (cached) {
@@ -2347,7 +2326,6 @@ function pluginLeft(ws: Bun.WebSocket<WsData>) {
 setInterval(() => {
   try {
     const now = Date.now()
-    prunePollPresence(now)
     // finalize: plugin gone without goodbye. A paused share keeps its
     // last status by design - never flip it to interrupted.
     const overdue = db.query("SELECT id, paused FROM shares WHERE status = 'live' AND finalizeAt IS NOT NULL AND finalizeAt < ?").all(now) as Array<{ id: string; paused: number }>

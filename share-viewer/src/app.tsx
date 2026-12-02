@@ -242,7 +242,7 @@ const STATUS_DOT: Record<string, string> = {
   "login required": "#eab308",
 }
 
-function StatusLine(props: { status: string }) {
+function StatusLine(props: { status: string; liveLost?: boolean; onRefresh?: () => void }) {
   return (
     <div class="flex items-center gap-1.5 text-12-mono text-text-weak whitespace-nowrap">
       <span
@@ -252,6 +252,16 @@ function StatusLine(props: { status: string }) {
       <span>{props.status}</span>
       <Show when={props.status === "live"}>
         <span class="animate-pulse">·</span>
+      </Show>
+      {/* a page with no socket shows its age instead of sitting silently
+          stale: the button is the one catch-up fetch a reader can ask for */}
+      <Show when={props.liveLost && props.onRefresh}>
+        <span class="ml-1.5 inline-flex items-center gap-1.5 pointer-events-auto">
+          <span>· live updates off</span>
+          <button type="button" class="underline underline-offset-2 hover:text-text-base" onClick={() => void props.onRefresh!()}>
+            refresh
+          </button>
+        </span>
       </Show>
     </div>
   )
@@ -835,7 +845,7 @@ function SessionView(props: {
                         flex flow it sat far left without branding and far right
                         with ml-auto */}
                     <div class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
-                      <StatusLine status={props.source.status()} />
+                      <StatusLine status={props.source.status()} liveLost={props.source.liveLost?.()} onRefresh={props.source.refresh} />
                     </div>
                     <div class="flex items-center gap-2.5 ml-auto">
                       {/* the header search palette (prompts, responses,
