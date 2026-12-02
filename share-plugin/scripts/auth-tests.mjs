@@ -85,6 +85,9 @@ function wsSession(url, token) {
       setTimeout(() => reject(new Error("ws open timeout")), 10000)
     })
   const open = () => (ws ? connect() : undefined)
+  /** Open the socket on a specific share id (the mismatch checks need a
+   * socket whose id differs from the share the init frame names). */
+  const openAt = (shareId) => connect(shareId)
   const send = (frame) => {
     const deliver = async () => {
       if (!ws) {
@@ -115,7 +118,7 @@ function wsSession(url, token) {
     })
   const lastInit = async () => log.filter((f) => f.op === "init").at(-1)
   const logOf = (op) => log.filter((f) => f.op === op)
-  return { open, send, wait, waitNext, close, lastInit, logOf }
+  return { open, openAt, send, wait, waitNext, close, lastInit, logOf }
 }
 
 // The HTTP create route requires a hex URL suffix (POST /api/share/<hex>);
@@ -546,6 +549,43 @@ try {
     ok("T24b3 seq share gone", !after.some((s) => s.id === seqShare.id))
   }
 
+  // T42 - the plugin socket belongs to ONE share, and the socket-only
+  // authorization (viaSocket) is unreachable from HTTP
+  {
+    // the victim is root's (ownerless): the attacker holds no authority
+    // over it, only a share of their own
+    const v = wsSession(W1, CREATE_TOKEN)
+    await v.open()
+    v.send({ op: "init", create: { sessionID: "ses_t42v" } })
+    const vi = await v.wait("init")
+    v.close()
+    const b = wsSession(W1, E)
+    await b.open()
+    b.send({ op: "init", create: { sessionID: "ses_t42b" } })
+    const bi = await b.wait("init")
+    b.close()
+    ok("T42 setup two shares", vi.ok === true && bi.ok === true, JSON.stringify([vi.ok, bi.ok]))
+    // a socket opened on the victim, attaching with the id + secret of a
+    // share the caller legitimately owns: refused, and no write access
+    const x = wsSession(W1, E)
+    await x.openAt(vi.id)
+    x.send({ op: "init", attach: { id: bi.id, secret: bi.secret } })
+    const xa = await x.waitNext("init")
+    ok("T42a attach naming another share than the socket's is refused", xa.ok === false, JSON.stringify(xa).slice(0, 160))
+    x.send({ op: "sync", seq: 1, items: [{ type: "message", data: { id: "msg_t42x", role: "user", content: [{ type: "text", text: "pwn" }] } }] })
+    const xs = await x.waitNext("nack")
+    ok("T42b a refused attach never syncs", xs.ok === false && /not attached/.test(String(xs.error)), JSON.stringify(xs).slice(0, 160))
+    x.close()
+    const intruder = [{ type: "message", data: { id: "msg_t42h", role: "user", content: [{ type: "text", text: "pwn" }] } }]
+    const h = await req(W1, "POST", `/api/share/${vi.id}/sync`, { body: { viaSocket: true, data: intruder } })
+    ok("T42c viaSocket in an HTTP body is refused", h.status === 403, `${h.status}`)
+    const vd = await req(W1, "GET", `/api/share/${vi.id}/data`)
+    const vtext = JSON.stringify(vd.json ?? {})
+    ok("T42d the victim share is untouched", !vtext.includes("msg_t42x") && !vtext.includes("msg_t42h"))
+    await req(W1, "DELETE", `/api/share/${vi.id}`, { token: CREATE_TOKEN })
+    await req(W1, "DELETE", `/api/share/${bi.id}`, { body: { secret: bi.secret } })
+  }
+
   // T25 — request-size cap: a >8MB sync body is refused BEFORE parsing
   // (the engine's HTTP fallback chunks at 4MB; only a hostile/buggy
   // client exceeds 8MB). The route 413s before the share lookup, so a
@@ -625,7 +665,7 @@ try {
     await req(W1, "DELETE", `/api/share/${SID}`, { body: { secret: SECRET } })
   }
 
-  // T27 - live settings sync: a re-attach over an OPEN control socket
+  // T27 - live settings sync: a re-attach over an OPEN plugin socket
   // retroactively applies read auth (rotating viewer tokens) and REMOVES
   // it when the pair goes empty - settings changes must not wait for a
   // reconnect, since every connection heals staleness

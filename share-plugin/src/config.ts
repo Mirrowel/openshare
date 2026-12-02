@@ -653,7 +653,7 @@ export function loadConfig(pluginDir: string, options?: Record<string, unknown>)
   cfg.announceStderr = normalizeAnnounce(cfg.announceStderr, "all")
 
   // URL hygiene: a trailing slash on a server url becomes
-  // wss://host//api/ws and https://host//s/<id> downstream - strip once,
+  // wss://host//api/share/<id>/ws and https://host//s/<id> downstream - strip once,
   // at the source, so every consumer agrees
   if (cfg.workerUrl) cfg.workerUrl = cfg.workerUrl.trim().replace(/\/+$/, "")
   if (cfg.servers) {

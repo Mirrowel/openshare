@@ -1114,7 +1114,8 @@ async function httpHandler(req: Request): Promise<Response> {
     const body = await bodyJson(req, 8_000_000)
     if (body._tooLarge) return json(413, { error: "payload too large" })
     const ident = await resolveIdentity(req, body)
-    const r = applySync(id, { ...body, ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind })
+    // built field by field: a client-supplied viaSocket would pass the gate
+    const r = applySync(id, { secret: body.secret, ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status })
     return json(r.status, r.body)
   }
   if (req.method === "GET" && op === "/meta") {
@@ -1434,7 +1435,9 @@ async function httpCreate(body: Record<string, unknown>, ownerId: string | null,
   const ttlHours = clampTtlHours(ttlHoursFrom(body) ?? (ownerDefault || undefined), ttlMax)
   // a share born while its plugin is paused is not live (the socket create
   // path passes the same flag)
-  const { id, secret } = await createShare(body.sessionID, ttlHours, ownerId, String(body.authLogin ?? ""), String(body.authPassword ?? ""), normCustom(body.meta), tokenId, typeof body.title === "string" ? body.title : "", body.paused === true)
+  const created = await createShare(body.sessionID, ttlHours, ownerId, String(body.authLogin ?? ""), String(body.authPassword ?? ""), normCustom(body.meta), tokenId, typeof body.title === "string" ? body.title : "", body.paused === true)
+  if (!created) return json(409, { ok: false, error: "share exists" })
+  const { id, secret } = created
   return json(200, { ok: true, id, secret, ttlHours })
 }
 
@@ -2014,8 +2017,9 @@ async function staticOr404(req: Request, url: URL): Promise<Response> {
 // --- websockets -----------------------------------------------------------------
 
 /** The plugin's data socket (worker parity): one per share. Per-socket
- * state lives in Bun's `data`; frames run one at a time per socket, so the
- * handshake's auth round-trips finish before the first sync is gated. */
+ * state lives in Bun's `data`; frames run one at a time per SHARE (the
+ * worker serializes them on the share's object), so the handshake's auth
+ * round-trips finish before any sync is gated. */
 type PluginData = {
   kind: "plugin"
   shareId: string
@@ -2024,40 +2028,55 @@ type PluginData = {
   a: boolean
   ident: { ownerId: string | null; root: boolean; tokenId: string | null; tokenKind: string | null }
   checkedAt: number
-  chain: Promise<unknown>
 }
 type ViewerData = { kind: "viewer"; shareId: string; since?: string; delta?: string; paged?: string }
 type WsData = PluginData | ViewerData
 
-type PluginIdent = PluginData["ident"]
-
 /** Every plugin socket per share: presence (finalize stands down while one
  * is attached) and the viewer-aware cadence's signal path. */
 const pluginSockets = new Map<string, Set<Bun.WebSocket<WsData>>>()
+/** Frame queue per share (worker parity: one chain per share object). */
+const shareChains = new Map<string, Promise<unknown>>()
+const enqueue = (shareId: string, run: () => Promise<unknown>) => {
+  const next = (shareChains.get(shareId) ?? Promise.resolve()).then(run, run)
+  shareChains.set(shareId, next.catch(() => {}))
+  return next
+}
 const pluginAttached = (shareId: string, except?: Bun.WebSocket<WsData>) => {
   for (const ws of pluginSockets.get(shareId) ?? []) {
-    if (ws !== except && (ws.data as PluginData).a) return true
+    // a closing socket is still in the set; only an open one is presence
+    if (ws !== except && ws.readyState === 1 && (ws.data as PluginData).a) return true
   }
   return false
 }
-const otherPluginSockets = (shareId: string, except: Bun.WebSocket<WsData>) =>
-  [...(pluginSockets.get(shareId) ?? [])].filter((ws) => ws !== except && (ws.data as PluginData).a)
+
+/** Presence older than this is not trusted (worker parity): those
+ * sockets are closed so the handshake either revives (the plugin
+ * reconnects and re-attaches) or ends (the close arms the finalize). */
+const PRESENCE_STALE_MS = 24 * 3600 * 1000
+function stalePresence(share: ShareRow) {
+  if (Date.now() - share.pluginSeen < PRESENCE_STALE_MS) return
+  for (const ws of pluginSockets.get(share.id) ?? []) {
+    try { ws.close(4000, "presence stale") } catch {}
+  }
+}
 
 /** The plugin's last socket closed without a goodbye: arm the finalize
- * clock (a second attached socket - a reconnect racing its predecessor's
- * close - keeps the share live). */
+ * clock. A second attached socket (a reconnect racing its predecessor's
+ * close) keeps the share live. */
 function pluginGone(shareId: string, except: Bun.WebSocket<WsData>) {
   if (pluginAttached(shareId, except)) return
   const share = q.share(shareId)
   if (!share || share.status !== "live") return
   const after = resolvePolicy().finalizeAfterMs
-  if (after <= 0 || share.finalizeAt) return
+  if (after <= 0) return
   db.query("UPDATE shares SET finalizeAt = ? WHERE id = ?").run(Date.now() + after, shareId)
 }
 
 async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Frame, send: (obj: unknown) => void) {
   if (frame.create) {
     const createBody = frame.create as Record<string, unknown>
+    if (typeof createBody.sessionID !== "string" || !createBody.sessionID) return send({ op: "init", ok: false, error: "sessionID required" })
     // the id is the plugin's choice: a taken id is a collision, never a
     // re-initialize over stored items
     if (q.share(data.shareId)) {
@@ -2074,17 +2093,25 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     }
     // explicit ttlHours wins (legacy ttlDays converts); else default
     const ttlHours = clampTtlHours(ttlHoursFrom(createBody) ?? (chk.defaultTtlHours || undefined), chk.ttlMaxHours ?? 0)
-    const created = await createShare(String(createBody.sessionID ?? ""), ttlHours, chk.userId ?? null, String(createBody.authLogin ?? ""), String(createBody.authPassword ?? ""), normCustom(createBody.meta), chk.tokenId ?? null, typeof createBody.title === "string" ? createBody.title : "", createBody.paused === true, data.shareId)
-    if (!created) return send({ op: "init", ok: false, error: "share exists" })
+    const created = await createShare(String(createBody.sessionID), ttlHours, chk.userId ?? null, String(createBody.authLogin ?? ""), String(createBody.authPassword ?? ""), normCustom(createBody.meta), chk.tokenId ?? null, typeof createBody.title === "string" ? createBody.title : "", createBody.paused === true, data.shareId).catch(() => null)
+    if (!created) {
+      // lost the create race for this id (a retried handshake)
+      send({ op: "init", ok: false, error: "share exists" })
+      try { ws.close(4009, "exists") } catch {}
+      return
+    }
     const { id, secret } = created
     data.a = true
-    data.ident = { ownerId: chk.userId ?? null, root: chk.kind === "root", tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
+    data.ident = { ownerId: chk.userId ?? null, root: !!CREATE_TOKEN && data.token === CREATE_TOKEN, tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
     data.checkedAt = Date.now()
     return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword })
   }
   if (frame.attach) {
     const attach = frame.attach as Record<string, unknown>
-    const share = q.share(String(attach.id ?? ""))
+    // one socket, one share: the socket was opened for data.shareId, so
+    // the attach frame cannot name another (authorizing B, writing A)
+    if (String(attach.id ?? "") !== data.shareId) return send({ op: "init", ok: false, error: "share not found" })
+    const share = q.share(data.shareId)
     if (!share) return send({ op: "init", ok: false, error: "share not found" })
     // owner-token control: the socket's bearer may own the share even
     // without the secret; root administers everything
@@ -2130,8 +2157,10 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
       // chk (from /check) already carries the token's maxTtlDays - a
       // create-check here would burn a daily-create slot
       const ttlH = clampTtlHours(attachTtlH, chk.kind === "user" ? ((JSON.parse(chk.token.limits).maxTtlHours || 0) || Math.floor((JSON.parse(chk.token.limits).maxTtlDays || 0) * 24)) : 0)
-      db.query("UPDATE shares SET ttlHours = ?, ttlDays = ? WHERE id = ?").run(ttlH, Math.ceil(ttlH / 24), share.id)
-      console.log("[attach] ttl updated to", ttlH, "hours")
+      if (ttlH !== share.ttlHours) {
+        db.query("UPDATE shares SET ttlHours = ?, ttlDays = ? WHERE id = ?").run(ttlH, Math.ceil(ttlH / 24), share.id)
+        console.log("[attach] ttl updated to", ttlH, "hours")
+      }
     }
     const updated = q.share(share.id)!
     // no `data` payload (worker parity): the plugin backfills from the
@@ -2148,26 +2177,25 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
     // message-size cap before parse: a hostile socket posting a huge
     // frame must not burn CPU on the parse (engine WS chunks at ~512KB)
     if (String(raw).length > 8_000_000) return send({ op: "error", error: "payload too large" })
-    const frame = JSON.parse(String(raw)) as Frame
+    let frame: Frame
+    try { frame = JSON.parse(String(raw)) as Frame } catch { return send({ op: "error", error: "bad json" }) }
     // frame auth: the token rides the socket instead of the query string
     if (frame.op === "auth") {
       data.token = typeof frame.token === "string" ? frame.token : ""
       return send({ op: "authed", ok: true })
     }
-    if (frame.op === "init") {
+    if (data.a && data.token && Date.now() - data.checkedAt > 300000) {
       // revocation latency (worker parity): re-validate the bearer every
-      // 5 minutes on ESTABLISHED sockets; the first exchange authenticates
-      // and answers itself
-      if (data.a && data.token && Date.now() - data.checkedAt > 300000) {
-        data.checkedAt = Date.now()
-        if (data.token !== CREATE_TOKEN && (await checkToken(data.token)).kind !== "user") {
-          send({ op: "error", error: "token no longer valid" })
-          try { ws.close(4003, "token invalid") } catch {}
-          return
-        }
+      // 5 minutes on ESTABLISHED sockets, whatever the frame; the first
+      // exchange authenticates and answers itself
+      data.checkedAt = Date.now()
+      if (data.token !== CREATE_TOKEN && (await checkToken(data.token)).kind !== "user") {
+        send({ op: "error", error: "token no longer valid" })
+        try { ws.close(4003, "token invalid") } catch {}
+        return
       }
-      return pluginInit(ws, data, frame, send)
     }
+    if (frame.op === "init") return pluginInit(ws, data, frame, send)
     if (!data.a) {
       // no handshake on this socket: an init refusal must reach the plugin
       // as init ok:false, everything else as a nack it can classify
@@ -2187,7 +2215,20 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
     }
     send({ op: "error", error: "unknown op" })
   }
-  data.chain = data.chain.then(run).catch((e) => send({ op: "error", error: (e as Error)?.message || String(e) }))
+  // a thrown handler must still answer: the plugin would otherwise wait
+  // out its handshake deadline on a silent socket
+  enqueue(data.shareId, run).catch((e) => send({ op: "error", error: (e as Error)?.message || String(e) }))
+}
+
+/** The plugin's socket died without a goodbye (worker parity). Queued
+ * behind any handshake still in flight, so a socket that closes mid-init
+ * is judged by the state that init left behind. */
+function pluginLeft(ws: Bun.WebSocket<WsData>) {
+  const data = ws.data as PluginData
+  pluginSockets.get(data.shareId)?.delete(ws)
+  return enqueue(data.shareId, async () => {
+    if (data.a) pluginGone(data.shareId, ws)
+  })
 }
 
 // --- sweeper (TTL + finalize backstop) --------------------------------------------
@@ -2202,7 +2243,10 @@ setInterval(() => {
       const share = q.share(r.id)!
       if (share.paused) continue
       // an attached plugin socket is alive whatever pluginSeen says
-      if (pluginAttached(r.id)) continue
+      if (pluginAttached(r.id)) {
+        stalePresence(share)
+        continue
+      }
       if ((share.pluginSeen ?? share.createdAt) + resolvePolicy().finalizeAfterMs > now) continue
       db.query("UPDATE shares SET status = 'interrupted', rev = rev + 1, finalizeAt = NULL WHERE id = ?").run(r.id)
       broadcast(r.id, { op: "frame", status: "interrupted", rev: share.rev + 1, items: [] })
@@ -2212,7 +2256,13 @@ setInterval(() => {
     const rows = db.query("SELECT id, ttlDays, ttlHours, lastActive FROM shares").all() as Array<{ id: string; ttlDays: number; ttlHours: number; lastActive: number }>
     for (const r of rows) {
       const hours = (r.ttlHours && r.ttlHours > 0) ? r.ttlHours : Math.floor((r.ttlDays || 90) * 24)
-      if (r.lastActive + hours * 3600000 < now) removeShare(r.id)
+      if (r.lastActive + hours * 3600000 < now) {
+        removeShare(r.id)
+        continue
+      }
+      // presence hygiene (worker parity): a half-open plugin socket older
+      // than a day is closed so the share can settle if the plugin is gone
+      if (pluginAttached(r.id)) stalePresence(q.share(r.id)!)
     }
     // hygiene: daily-create counters and rate rows expire themselves out
     // (k = "<tokenId>:<YYYY-MM-DD>" / ip rows carry resetAt) - without
@@ -2247,8 +2297,10 @@ const server = Bun.serve<WsData>({
     const wm = url.pathname.match(/^\/api\/share\/([0-9a-f]+)\/ws$/)
     if (wm && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
       if (url.searchParams.get("role") === "plugin") {
-        // the plugin's socket: no share yet on a create, so no auth precheck
-        if (srv.upgrade(req, { data: { kind: "plugin", shareId: wm[1], token: bearer(req) || url.searchParams.get("token") || "", a: false, ident: { ownerId: null, root: false, tokenId: null, tokenKind: null }, checkedAt: 0, chain: Promise.resolve() } satisfies PluginData })) return
+        // the plugin's socket: no share yet on a create, so no auth
+        // precheck; the id is the plugin's mint and must be a real one
+        if (wm[1].length !== 32) return new Response("not found", { status: 404 })
+        if (srv.upgrade(req, { data: { kind: "plugin", shareId: wm[1], token: bearer(req) || url.searchParams.get("token") || "", a: false, ident: { ownerId: null, root: false, tokenId: null, tokenKind: null }, checkedAt: 0 } satisfies PluginData })) return
         return new Response("upgrade failed", { status: 400 })
       }
       return httpHandler(req).then((res) => {
@@ -2338,11 +2390,7 @@ const server = Bun.serve<WsData>({
       // viewer sockets are server-push only (parity with the worker)
     },
     close(ws) {
-      if (ws.data.kind === "plugin") {
-        pluginSockets.get(ws.data.shareId)?.delete(ws)
-        if (ws.data.a) pluginGone(ws.data.shareId, ws)
-        return
-      }
+      if (ws.data.kind === "plugin") return pluginLeft(ws)
       viewers.get(ws.data.shareId)?.delete(ws)
     },
   },

@@ -119,6 +119,8 @@ type RemoteState = {
   socketSeq: number
   initTimer: ReturnType<typeof setTimeout> | null
   initWasAttach: boolean
+  /** an attach in flight is an opts re-sync, not a (re)connect */
+  resync?: boolean
   /** the id a CREATE will open its socket on (minted client-side: one
    * socket per share, on the share's own object, so the id precedes the
    * connection); dropped when the server refuses it as taken */
@@ -1393,6 +1395,9 @@ export function createEngine(deps: EngineDeps): Engine {
       const attach: Record<string, unknown> = { id: r.shareId, secret: r.secret, ...authFrame(st, r) }
       const ttl = resolvedFor(st, r).ttlHours?.value
       if (ttl) attach.ttlHours = ttl
+      // an opts re-sync over a create-born socket is not a server joining
+      // the session: no fan-out backfill behind it
+      r.resync = true
       const sent = wsSend(r, { op: "init", attach })
       if (sent) logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`)
     }
@@ -1425,6 +1430,7 @@ export function createEngine(deps: EngineDeps): Engine {
     r.ackedRev = 0
     r.pendingId = null
     r.initWasAttach = false
+    r.resync = false
     r.connecting = false
     r.wsReady = false
     r.intentionalClose = true
@@ -1902,7 +1908,7 @@ export function createEngine(deps: EngineDeps): Engine {
         // bad base (mismatch protocol). Content REPLAYS to the new share,
         // and pending is never dropped on a reset: dropping it leaves the
         // recreate as a husk with the title and zero messages.
-        if (/limit|too many|rate/i.test(err)) {
+        if (/limit|too many|rate|max shares|unavailable/i.test(err)) {
           // quota/429 ("max shares reached", "daily create limit", the
           // anonymous caps): an immediate re-init on the same socket is a
           // hot loop against the server - back off through the normal
@@ -1938,7 +1944,8 @@ export function createEngine(deps: EngineDeps): Engine {
         recreateOnNewSocket(st, r)
         return
       }
-      const wasFanoutCreate = !r.initWasAttach && st.everConnected
+      const wasFanoutCreate = !r.initWasAttach && st.everConnected && !r.resync
+      r.resync = false
       const shareChanged = !!frame.id && frame.id !== r.shareId
       if (shareChanged) r.announced = false
       r.shareId = (frame.id as string) ?? r.shareId

@@ -2028,6 +2028,7 @@ function createEngine(deps) {
       const ttl = resolvedFor(st, r).ttlHours?.value;
       if (ttl)
         attach.ttlHours = ttl;
+      r.resync = true;
       const sent = wsSend(r, { op: "init", attach });
       if (sent)
         logStatus(`opts re-synced to ${url.slice(0, 24)}${ttl ? ` (ttl ${ttl}h)` : ""}`);
@@ -2052,6 +2053,7 @@ function createEngine(deps) {
     r.ackedRev = 0;
     r.pendingId = null;
     r.initWasAttach = false;
+    r.resync = false;
     r.connecting = false;
     r.wsReady = false;
     r.intentionalClose = true;
@@ -2437,7 +2439,7 @@ function createEngine(deps) {
             queueConnect(st, r);
           return;
         }
-        if (/limit|too many|rate/i.test(err)) {
+        if (/limit|too many|rate|max shares|unavailable/i.test(err)) {
           st.lastError = `create refused: ${frame.error ?? "rate limited"}`;
           scheduleBindingWrite(st);
           logError(`${r.url}: create refused:`, frame.error, "- retrying with backoff");
@@ -2465,7 +2467,8 @@ function createEngine(deps) {
         recreateOnNewSocket(st, r);
         return;
       }
-      const wasFanoutCreate = !r.initWasAttach && st.everConnected;
+      const wasFanoutCreate = !r.initWasAttach && st.everConnected && !r.resync;
+      r.resync = false;
       const shareChanged = !!frame.id && frame.id !== r.shareId;
       if (shareChanged)
         r.announced = false;
