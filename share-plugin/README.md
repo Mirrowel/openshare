@@ -150,7 +150,12 @@ queue, spool or wire:
   renames; empty follows them), paused (freeze-parity: syncing stops, the
   page shows `paused` with its content frozen, unpause backfills) —, share to another
   server, per-server stop (delete or leave a snapshot) on multi-server
-  shares, stop sharing everywhere. Per-share rows show the EFFECTIVE
+  shares, stop sharing everywhere, a live **Sync** row (watched or not, the
+  interval in force and whether the governor stretched it, with a help
+  page on watched/unwatched and turn mode) and, for the server's admin
+  token only, **Server budget** (rows written today against the share's
+  fair share, active shares, the budget, with the governor explained).
+  Per-share rows show the EFFECTIVE
   value and its tier (general < server default < this share); inherited
   values render dim. A credential conflict opens the collision dialog
   (copy debug info / share on a new share / don't share).
@@ -161,7 +166,7 @@ queue, spool or wire:
   middle tier: TTL + read auth for every share sent there), per-server
   **admin panel** — users, tokens, codes, shares, purge —, test,
   remove), **Config** (every general key in one place: connection
-  (worker URL, create token, config set), sharing (mode, cadence, TTL,
+  (worker URL, create token, config set), sharing (mode, sync mode + watched/unwatched intervals, live hints + rate, cadence, TTL,
   model label, redaction patterns, meta labels), read-auth defaults,
   advanced plumbing (spool, url file + format, stderr ladder), plus the
   config-file tools (write target, source map)), Interface (one
@@ -170,11 +175,26 @@ queue, spool or wire:
   tier values dim, `[i]` panes paged (`## sections`, 1-9 jump),
   messages wrap in real bodies (no clipped one-liners).
 - Sidebar chip (v1: the `sidebar_title` slot; v2: the `sidebar.footer`
-  slot) — share status next to the session title (`·N` when the session streams
-  to several servers); click copies the link. A share whose page died
-  server-side renders `⊘ gone` — clicking opens the share manager, which
-  verifies every bound server, auto-clears dead entries and offers
-  Share again (see Gone detection in the root README).
+  slot) - share status next to the session title, collapsible and
+  collapsed by default: a status dot plus `re:share - click to copy link`
+  (the text copies the link; the arrow on its right is its own click and
+  expands the block). The dot is green when everything is normal, blue
+  while the server's write governor stretches this share's sync
+  intervals or holds its writes back, red when something needs you (the
+  page died server-side, the server refused or froze the share, the
+  server is unreachable). Expanded, each line appears only when true:
+  `watched - N viewers` (nothing while unwatched), the sync timer
+  (`next sync in 6s - every 10s`, `syncs at turn end`, `paused`),
+  `live hints on`, `server load x4 - sync stretched`, the quota park
+  with its return time, problem lines, and - when the plugin holds the
+  server's admin token - `server 1,240 / 8,000 rows today - 7 active
+  shares - budget 70k`. The facts come from a file the engine writes
+  next to its spool and rewrites only on change (`<spool>/<session>
+.sync-state.json`); the operator numbers ride the acks the server
+  already sends and never reach a plain user token. A share whose page
+  died server-side renders `⊘ gone` - the click opens the share manager,
+  which verifies every bound server, auto-clears dead entries and
+  offers Share again (see Gone detection in the root README).
 - Every menu row carries an `[i]` detail pane (what it does, current
   value + source, full URLs/ids); Interface rows set menu width/height
   (host preference store).

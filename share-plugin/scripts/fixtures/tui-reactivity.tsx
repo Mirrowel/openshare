@@ -9,6 +9,9 @@
 import type { BoxRenderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import { createSignal } from "solid-js"
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { __testInternals } from "../../dist/tui.js"
 
 type Layer = { commands: Array<{ name: string; run: (ctx?: unknown) => void }>; bindings: Array<{ key: string; cmd: string }> }
@@ -315,7 +318,7 @@ export async function verifyV2SidebarChip(): Promise<void> {
     }
     setSession(binding)
     await app.flush()
-    if (!frame().includes("◉ re:share — click to copy link")) throw new Error(`a live share shows no live chip: ${JSON.stringify(frame())}`)
+    if (!frame().includes("re:share — click to copy link")) throw new Error(`a live share shows no live chip: ${JSON.stringify(frame())}`)
     setSession(undefined)
     await app.flush()
     if (frame().includes("re:share")) throw new Error(`the chip outlived its binding: ${JSON.stringify(frame())}`)
@@ -324,4 +327,62 @@ export async function verifyV2SidebarChip(): Promise<void> {
     dispose()
   }
   if (registered) throw new Error("dispose did not unregister the claim")
+}
+
+/** The v1 sidebar chip: collapsed by default (dot + label + the arrow, no
+ * detail lines), the arrow's own click expands it, the lines follow the
+ * engine's sync-state file (watched line only while watched), and the
+ * open flag is per session so a re-render keeps the block open. */
+export async function verifyV1SidebarChip(): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "osh-chip-"))
+  const SID = "ses_chip1"
+  const file = join(dir, `${SID}.sync-state.json`)
+  const base = {
+    url: "http://127.0.0.1:9", status: "live", mode: "live", watched: true, viewers: 1, intervalMs: 10000, baseMs: 10000,
+    lastFlushAt: Date.now() - 2000, queued: true, pending: 0, pace: 1, hintMs: 500, paused: false, quotaUntil: null,
+    socket: "ws", error: null, frozen: false, rev: 1, gov: null,
+  }
+  const publish = (servers: unknown[]) => {
+    writeFileSync(file, JSON.stringify({ v: 1, sessionID: SID, status: "live", busy: true, at: Date.now(), servers }))
+    const later = new Date(Date.now() + 5000)
+    utimesSync(file, later, later)
+  }
+  publish([base])
+  const [session, setSession] = createSignal<Record<string, unknown> | undefined>(undefined)
+  const api = {
+    state: { session: { get: (sid: string) => (sid === SID ? session() : undefined) } },
+    theme: { current: { ...theme, info: "#00aaff" } },
+    ui: { toast: () => {} },
+  } as never
+  const slot = __testInternals.createSidebarSlot(api, { spoolDir: dir }) as { slots: { sidebar_title: (ctx: unknown, props: unknown) => unknown } }
+  const ctx = { theme: { current: { ...theme, info: "#00aaff" } } }
+  setSession({ id: SID, metadata: { openshare: { v: 2, enabled: true, servers: { "http://127.0.0.1:9": { id: "abc123", secret: "s", rev: 0, url: "http://127.0.0.1:9/s/abc123" } } } } })
+  try {
+    const app = await mount(() => slot.slots.sidebar_title(ctx, { session_id: SID, title: "Chip" }))
+    const frame = () => (app.captureCharFrame() as string).split("\n").map((line) => line.trimEnd()).join("\n")
+    const collapsed = frame()
+    if (!collapsed.includes("re:share — click to copy link")) throw new Error(`collapsed chip missing its line: ${JSON.stringify(collapsed)}`)
+    if (!collapsed.includes("▸")) throw new Error(`collapsed chip missing the expand arrow: ${JSON.stringify(collapsed)}`)
+    if (collapsed.includes("watched")) throw new Error(`a collapsed chip shows detail lines: ${JSON.stringify(collapsed)}`)
+    // the arrow click target flips the per-session open flag (the mouse
+    // wiring itself is the host's; this rig cannot read a setter back)
+    __testInternals.toggleChip(SID)
+    await app.flush()
+    const expanded = frame()
+    for (const expected of ["watched - 1 viewer", "next sync in", "every 10s", "live hints on"]) {
+      if (!expanded.includes(expected)) throw new Error(`expanded chip lacks "${expected}": ${JSON.stringify(expanded)}`)
+    }
+    if (!expanded.includes("▾")) throw new Error(`an expanded chip still shows the collapsed arrow: ${JSON.stringify(expanded)}`)
+    app.renderer.destroy()
+    // unwatched: the watched line is gone, the open flag survives a remount
+    publish([{ ...base, watched: false, viewers: 0, intervalMs: 240000, baseMs: 240000, hintMs: null }])
+    const again = await mount(() => slot.slots.sidebar_title(ctx, { session_id: SID, title: "Chip" }))
+    const unwatched = (again.captureCharFrame() as string).split("\n").map((line) => line.trimEnd()).join("\n")
+    if (unwatched.includes("watched")) throw new Error(`an unwatched share still shows the watched line: ${JSON.stringify(unwatched)}`)
+    if (!unwatched.includes("every 4m")) throw new Error(`the unwatched interval is not shown: ${JSON.stringify(unwatched)}`)
+    again.renderer.destroy()
+    setSession(undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }

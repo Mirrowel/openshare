@@ -15,7 +15,7 @@
 
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   sleep,
@@ -430,6 +430,48 @@ try {
       const authRow17b = dash17b?.options.find((o) => o.value === "session:auth")
       check("F17e: row shows no gate after clear", /no gate/.test(authRow17b?.description ?? "") && !/alice17/.test(authRow17b?.description ?? ""), authRow17b?.description ?? "")
       void secret17
+    }
+
+    // F18: the dashboard reads the engine's published sync state (a local
+    // file - no server request), shows the operator numbers only when the
+    // server attached them to its acks, and the config group carries the
+    // cadence keys. The hints row writes a boolean.
+    {
+      const { spoolDirFor } = await import(new URL("../dist/config.js", import.meta.url).href)
+      const { currentConfig } = await import(new URL("../dist/share-flow.js", import.meta.url).href)
+      const file18 = join(spoolDirFor(currentConfig()), `${sid}.sync-state.json`)
+      mkdirSync(dirname(file18), { recursive: true })
+      const srv18 = { url: WORKER_URL, status: "live", mode: "live", watched: true, viewers: 1, intervalMs: 10000, baseMs: 10000, lastFlushAt: Date.now() - 2000, queued: false, pending: 0, pace: 2.5, hintMs: 500, paused: false, quotaUntil: null, socket: "ws", error: null, frozen: false, rev: 5, gov: { rows: 1240, fair: 8000, n: 7, budget: 70000 } }
+      const publish18 = (gov) => writeFileSync(file18, JSON.stringify({ v: 1, sessionID: sid, status: "live", busy: true, at: Date.now(), servers: [{ ...srv18, gov }] }))
+      publish18(srv18.gov)
+      const h18 = mockHost(client)
+      h18.state.menuAnswers.push("__back", "action:exit")
+      await settings.settingsDialog(h18.host, sid, "session")
+      const dash18 = h18.state.menus.findLast((m) => /This session/.test(m.title))
+      const syncRow18 = dash18?.options.find((o) => o.value === "__sync")
+      check("F18a: the dashboard carries the Sync row", !!syncRow18, JSON.stringify(dash18?.options.map((o) => o.value)))
+      check("F18b: the Sync row reads watched, the interval and the stretch", syncRow18?.description === "watched · 1 viewer · every 10s · stretched ×2.5", syncRow18?.description)
+      const govRow18 = dash18?.options.find((o) => o.value === "__gov")
+      check("F18c: operator numbers on the state show the budget row with a help page", /1,240 \/ 8,000 rows today · 7 active · pace ×2\.5/.test(govRow18?.description ?? "") && /## Server write budget/.test(govRow18?.help ?? ""), `${govRow18?.description} | ${(govRow18?.help ?? "").slice(0, 40)}`)
+      check("F18d: the Sync help page explains watched/unwatched", /Watched \(a viewer has the page open\): every 10s/.test(syncRow18?.help ?? "") && /Unwatched: every 4m/.test(syncRow18?.help ?? ""), (syncRow18?.help ?? "").slice(0, 80))
+      publish18(null)
+      const h18b = mockHost(client)
+      h18b.state.menuAnswers.push("__back", "action:exit")
+      await settings.settingsDialog(h18b.host, sid, "session")
+      const dash18b = h18b.state.menus.findLast((m) => /This session/.test(m.title))
+      check("F18e: without operator numbers there is no budget row", !dash18b?.options.some((o) => o.value === "__gov") && !!dash18b?.options.find((o) => o.value === "__sync"), JSON.stringify(dash18b?.options.map((o) => o.value)))
+      const h18c = mockHost(client)
+      h18c.state.menuAnswers.push("group:config", "key:syncMode", "turn", "key:hints", "false", "__back", "__back", "action:exit")
+      await settings.settingsDialog(h18c.host)
+      const cfgMenu18 = h18c.state.menus.findLast((m) => m.options.some((o) => o.value === "key:shareMode"))
+      const keyValues18 = cfgMenu18?.options.map((o) => o.value) ?? []
+      check("F18f: the config group carries the cadence keys", ["key:syncMode", "key:debounceMs", "key:unwatchedDebounceMs", "key:hints", "key:hintMs"].every((v) => keyValues18.includes(v)), JSON.stringify(keyValues18))
+      const cfgPath18 = join(homeDir, "opencode", "openshare.config.json")
+      const cfg18 = JSON.parse(readFileSync(cfgPath18, "utf8"))
+      check("F18g: sync mode and hints persist as their own types", cfg18.syncMode === "turn" && cfg18.hints === false, JSON.stringify({ syncMode: cfg18.syncMode, hints: cfg18.hints }))
+      // the live serve re-reads its config: leave the cadence as the suite expects it
+      writeFileSync(cfgPath18, JSON.stringify({ ...cfg18, syncMode: "live", hints: true }, null, 2) + "\n")
+      rmSync(file18, { force: true })
     }
 
     // F14: leave-as-is keeps control (D4). The snapshot path once dropped

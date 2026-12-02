@@ -7,6 +7,22 @@
 // server plugin writes the binding. The v2 host renders the same state
 // into its `sidebar.footer` slot (sidebar-v2.tsx); both share chip-state.ts.
 //
+// COLLAPSIBLE (collapsed by default): the text is the dot + "re:share —
+// click to copy link"; the arrow on its right is its own click target and
+// expands the block under it (watched, the sync timer, server load, the
+// quota park, problems, the operator line). The dot's tone is toneOf:
+// green = normal, blue = the server's governor at work, red = a problem
+// that needs the user.
+//
+// SYNC STATE comes from a file the engine writes next to its spool (one
+// per session, content-compared - see sync-state.ts). The slot function
+// runs inside the host's reactive scope and may run again on every store
+// change, so everything stateful lives at module level: one signal per
+// session for the open flag, one per session for the last read state, and
+// a single 1s ticker that re-reads the files of sessions with a chip on
+// screen and advances the clock the countdowns render from. Nothing is
+// created per run, so nothing leaks per run.
+//
 // SLOT CONTRACT: (1) @opentui/core SlotRenderer is called as (ctx, props),
 // CONTEXT FIRST. (2) The payload MUST be box-rooted: a text root with text
 // children is not hostable through the slot machinery
@@ -16,9 +32,16 @@
 // LEAVES here, string content only.
 
 import type { JSX } from "@opentui/solid"
+import { createSignal, For } from "solid-js"
+import { readFileSync, statSync } from "node:fs"
+import { join } from "node:path"
 import { chipState, copyShareLink } from "./chip-state.js"
+import { spoolDirFor } from "./config.js"
+import { currentConfig } from "./share-flow.js"
+import { isSyncState, serverLines, toneOf, type SyncState } from "./sync-state.js"
 import type { SessionInfo } from "./core.js"
 import type { TuiPluginApi, TuiSlotContext } from "@opencode-ai/plugin/tui"
+
 /** value -> `kind:preview` so the log shows TYPES (the crash was a type bug) */
 export function dbg(v: unknown, depth = 0): string {
   const t = typeof v
@@ -47,7 +70,83 @@ type SidebarTitleProps = {
   share_url?: string
 }
 
-export function createSidebarSlot(api: TuiPluginApi, opts?: { onShareCommand?: () => void }) {
+// ---- per-session chip state (module level, see the header) --------------
+type ChipMem = { open: ReturnType<typeof createSignal<boolean>>; state: ReturnType<typeof createSignal<SyncState | undefined>>; stamp: string; seenAt: number }
+const mem = new Map<string, ChipMem>()
+/** sessions whose chip was rendered in the last minute keep their file
+ * polled; the rest are dropped (the map follows the sidebar, it never
+ * accumulates a session list) */
+const CHIP_TTL_MS = 60_000
+const POLL_MS = 1000
+const [now, setNow] = createSignal(Date.now())
+let ticker: ReturnType<typeof setInterval> | null = null
+
+const memoryOf = (sid: string): ChipMem => {
+  let m = mem.get(sid)
+  if (!m) {
+    m = { open: createSignal(false), state: createSignal<SyncState | undefined>(undefined), stamp: "", seenAt: 0 }
+    mem.set(sid, m)
+  }
+  m.seenAt = Date.now()
+  if (!ticker) ticker = setInterval(tick, POLL_MS)
+  return m
+}
+/** The v2 chip (sidebar-v2.tsx) shares the per-session memory and the clock. */
+export const chipMemory = memoryOf
+export const chipClock = now
+
+const readState = (m: ChipMem, path: string) => {
+  try {
+    const stamp = String(statSync(path).mtimeMs)
+    if (stamp === m.stamp) return
+    m.stamp = stamp
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
+    m.state[1](isSyncState(parsed) ? parsed : undefined)
+  } catch {
+    m.stamp = ""
+    m.state[1](undefined)
+  }
+}
+export const readChipState = readState
+
+/** The arrow's click: flips the session's open flag (shared by both chips). */
+export function toggleChip(sid: string) {
+  const m = memoryOf(sid)
+  m.open[1](!m.open[0]())
+}
+
+function tick() {
+  setNow(Date.now())
+  const cutoff = Date.now() - CHIP_TTL_MS
+  const root = spoolRoot
+  for (const [sid, m] of mem) {
+    if (m.seenAt < cutoff) {
+      mem.delete(sid)
+      continue
+    }
+    readState(m, join(root, `${sid}.sync-state.json`))
+  }
+  if (!mem.size && ticker) {
+    clearInterval(ticker)
+    ticker = null
+  }
+}
+
+let spoolRoot = spoolDirFor(currentConfig())
+/** Test seam and a config reload: where the engine's sync-state files live. */
+export function setChipSpoolRoot(dir: string | undefined) {
+  spoolRoot = dir ?? spoolDirFor(currentConfig())
+}
+export const chipSpoolRoot = () => spoolRoot
+
+type Fg = TuiSlotContext["theme"]["current"]["text"]
+type Theme = { text: Fg; textMuted: Fg; success: Fg; error: Fg; warning: Fg; info: Fg }
+
+const toneColor = (s: { tone?: string }, theme: Theme) =>
+  s.tone === "red" ? theme.error : s.tone === "blue" ? theme.info : s.tone === "warning" ? theme.warning : s.tone === "green" ? theme.success : theme.textMuted
+
+export function createSidebarSlot(api: TuiPluginApi, opts?: { onShareCommand?: () => void; spoolDir?: string }) {
+  if (opts?.spoolDir) setChipSpoolRoot(opts.spoolDir)
   return {
     slots: {
       sidebar_title: (ctx: TuiSlotContext, props: SidebarTitleProps): JSX.Element => {
@@ -56,13 +155,13 @@ export function createSidebarSlot(api: TuiPluginApi, opts?: { onShareCommand?: (
           const title = String(props?.title ?? "") || "Session"
           const session = sid ? (api.state.session.get(sid) as unknown as SessionInfo | undefined) : undefined
           const chip = chipState(session, sid)
-          const theme = ctx?.theme?.current ?? api.theme.current
+          const theme = (ctx?.theme?.current ?? api.theme.current) as Theme
 
           // chip on its own line under the title (takes the blank line that
-          // separated the title block from the context blocks); clicking it
-          // copies the share link — proven pattern: onMouseDown on a box.
-          // A verified-gone share renders dim (⊘) and clicking opens the
-          // share manager (verify + gone modal) instead of a dead copy.
+          // separated the title block from the context blocks); clicking its
+          // text copies the share link — proven pattern: onMouseDown on a
+          // box. A verified-gone share renders dim (⊘) and clicking it opens
+          // the share manager (verify + gone modal) instead of a dead copy.
           const copyLink = async () => {
             if (chip.anyGone) {
               opts?.onShareCommand?.()
@@ -75,13 +174,48 @@ export function createSidebarSlot(api: TuiPluginApi, opts?: { onShareCommand?: (
               api.ui.toast({ variant: copied ? "success" : "info", title: "OpenShare", message: copied ? `Share link copied: ${url}` : `Share link: ${url}`, duration: 6000 })
             } catch {}
           }
-          const fg = chip.anyGone ? theme.error : theme.success
+          const m = chip.status && sid ? memoryOf(sid) : undefined
+          if (m) readState(m, join(spoolRoot, `${sid}.sync-state.json`))
+          const [open, setOpen] = m ? m.open : createSignal(false)
+          const state = m ? m.state[0] : () => undefined
+          const tone = () => toneOf(state())
+          const dotFg = () => {
+            if (chip.anyGone) return theme.error
+            const servers = state()?.servers ?? []
+            if (servers.some((s) => s.paused)) return theme.warning
+            return tone() === "red" ? theme.error : tone() === "blue" ? theme.info : theme.success
+          }
+          const lines = () => {
+            const s = state()
+            if (!s) return []
+            const t = now()
+            const multi = s.servers.length > 1
+            return s.servers.flatMap((srv) => [
+              ...(multi ? [{ text: hostOf(srv.url), tone: "muted" as const }] : []),
+              ...serverLines(srv, t),
+            ])
+          }
           const el = (
             <box flexDirection="column" paddingRight={1}>
               <text fg={theme.text}>{title}</text>
               {chip.status ? (
-                <box onMouseDown={copyLink}>
-                  <text fg={fg}>{chip.label}</text>
+                <box flexDirection="row">
+                  <box onMouseDown={copyLink}>
+                    <text fg={chip.anyGone ? theme.error : theme.text}>
+                      <span style={{ fg: dotFg() }}>{chip.anyGone ? "⊘" : "●"}</span> re:share — click to copy link
+                    </text>
+                  </box>
+                  {m ? (
+                    <box onMouseDown={() => toggleChip(sid)}>
+                      <text fg={theme.textMuted}>{open() ? " ▾" : " ▸"}</text>
+                    </box>
+                  ) : null}
+                </box>
+              ) : null}
+              {m && open() ? (
+                <box flexDirection="column" paddingLeft={2}>
+                  <For each={lines()}>{(l) => <text fg={toneColor(l, theme)}>{l.text}</text>}</For>
+                  {state() ? null : <text fg={theme.textMuted}>no sync info yet - the engine publishes it on the next change</text>}
                 </box>
               ) : null}
             </box>
@@ -92,5 +226,13 @@ export function createSidebarSlot(api: TuiPluginApi, opts?: { onShareCommand?: (
         }
       },
     },
+  }
+}
+
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
   }
 }

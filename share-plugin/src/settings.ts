@@ -13,12 +13,14 @@ import {
   pluginVersion,
   saveServerOverrides,
   saveShareOverrides,
+  spoolDirFor,
   writeCandidates,
   type ShareConfig,
   type ShareOverrides,
   type WriteCandidate,
 } from "./config.js"
 import { resolveFor, type SettingProvenance } from "./share-settings.js"
+import { GOV_HELP, SYNC_HELP, readSyncState, syncSummary } from "./sync-state.js"
 import {
   adminClient,
   adminTokenFor,
@@ -222,11 +224,45 @@ const LABELS: Record<string, LabelMeta> = {
   },
   debounceMs: {
     label: "Sync interval (ms)",
-    help: "Max time between syncs while streaming; anything batched rides the next one. Turn-end batches flush immediately. Default 10000; clamped into the server policy window.",
+    help: "Persistence interval while a viewer has the page open; anything batched rides the next one. Turn-end batches flush immediately. Default 10000; clamped into the server policy window.",
     kind: "number",
     section: "Sharing",
-    info: "A rate limit anchored at the previous flush, not a restart-on-every-event debounce: an update arriving AFTER the interval flushes instantly; anything earlier rides the next tick. Turn-end batches (idle) always flush immediately regardless of this value.\n\nThe server clamps it into its allowed window (DEBOUNCE_MIN_MS..DEBOUNCE_MAX_MS, default 1000..60000).",
+    info: "A rate limit anchored at the previous flush, not a restart-on-every-event debounce: an update arriving AFTER the interval flushes instantly; anything earlier rides the next tick. Turn-end batches (idle) always flush immediately regardless of this value.\n\nThis interval applies while at least one viewer has the share page open (the sidebar chip says \"watched\"). With no viewer the Unwatched sync interval applies instead. The server clamps both into its allowed window (DEBOUNCE_MIN_MS..DEBOUNCE_MAX_MS, default 1000..3600000), and under load its write governor may stretch them further (the chip turns blue).",
     def: "10000",
+  },
+  syncMode: {
+    label: "Sync mode",
+    help: '"live" syncs on the interval, watched or not. "turn" writes nothing mid-turn unless someone has the page open, then lands the whole turn at its end (the CI bundle\'s default).',
+    kind: "text",
+    options: ["live", "turn"],
+    section: "Sharing",
+    info: "live: the sync intervals apply all the time.\n\nturn: while nobody watches, nothing is persisted during a turn; the turn-end flush (idle, opencode exit, the next prompt) writes it whole - one write per turn instead of one per interval. A viewer opening the page switches to live syncing at once and the plugin flushes immediately, so the page is current the moment someone looks. That is the CI shape: nobody watches a CI run, and its transcript lands once per turn.\n\nApplies to the sessions synced after the change (the engine re-reads its config on the next flush).",
+    def: "live (turn in the CI bundle)",
+  },
+  unwatchedDebounceMs: {
+    label: "Unwatched sync interval (ms)",
+    help: "Persistence interval while no viewer has the page open. Default 240000; a viewer arriving flushes at once.",
+    kind: "number",
+    section: "Sharing",
+    info: "Watched vs unwatched: the share server tells the plugin how many viewers have the page open. With a viewer open, changes persist every Sync interval; with none, every Unwatched sync interval - the page only needs to be current when somebody looks, and a viewer arriving triggers an immediate flush (so the first thing they see is never older than the last write). Ten seconds after the last viewer leaves, the cadence falls back to this interval.\n\nThis is where the server's daily write budget goes: a share nobody reads costs one write per interval, so a long interval here is what lets many sessions share one free-tier server.",
+    def: "240000",
+  },
+  hints: {
+    label: "Live hints",
+    help: '"true" streams what changes to open viewers between syncs (never stored, no server writes). "false": the page moves only on syncs.',
+    kind: "text",
+    options: ["true", "false"],
+    section: "Sharing",
+    info: "While someone has the page open, what changed since the last sync travels to the viewers as ephemeral hint frames every Hint rate - text as it is written, tool calls as they start, the completion as it lands. Hints are never stored on the server and write no rows: they are what lets the sync interval be long while the page still looks live.\n\nTurn them off if you only ever read pages after the fact; the page then updates once per sync.",
+    def: "true",
+  },
+  hintMs: {
+    label: "Hint rate (ms)",
+    help: "How often live hints go out while someone watches. Default 500; the server may stretch it to 1000 under load.",
+    kind: "number",
+    section: "Sharing",
+    info: "The tick of the live-hint stream: every Hint rate the plugin sends what changed since its previous hint to the viewers of the share. 500 reads as streaming; 250 is smoother and doubles the socket traffic (socket messages are billed at a twentieth of a request and write nothing). Floor 250.",
+    def: "500",
   },
   completedDelayMs: {
     label: "Completed delay (ms)",
@@ -370,6 +406,7 @@ async function editKey(host: ShareHostApi, cfg: ShareConfig, key: string): Promi
     if (picked === undefined) return undefined
     const next = { ...cfg } as unknown as Record<string, unknown>
     if (key === "shareMode") next[key] = picked === "auto" ? undefined : picked
+    else if (key === "hints") next[key] = picked === "true"
     else next[key] = picked
     return next as ShareConfig
   }
@@ -1293,6 +1330,30 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
       help: `## This share\n${live.length ? `Live on:\n${live.map((b) => `• ${b.url}`).join("\n")}` : "No page exists yet — Share this session creates one."}\n\nSettings below show the EFFECTIVE value and which tier it comes from (general < server default < this share). Inherited values render dim; setting an override here wins for this share only.`,
     })
 
+    // live sync facts: the engine's published state for the root session
+    // (children share their parent's engine state), read once on open
+    if (binding?.url) {
+      const sync = readSyncState(spoolDirFor(cfg), root)
+      const srv = sync?.servers.find((s) => s.url === scopeServer) ?? sync?.servers[0]
+      rows.push({
+        title: "Sync",
+        value: "__sync",
+        disabled: true,
+        description: syncSummary(srv, cfg),
+        help: SYNC_HELP(cfg),
+      })
+      // operator numbers reach this dialog only through an admin token
+      if (srv?.gov) {
+        rows.push({
+          title: "Server budget",
+          value: "__gov",
+          disabled: true,
+          description: `${srv.gov.rows.toLocaleString()} / ${srv.gov.fair.toLocaleString()} rows today · ${srv.gov.n} active · pace ×${srv.pace < 10 ? srv.pace.toFixed(1) : Math.round(srv.pace)}`,
+          help: GOV_HELP(srv.gov),
+        })
+      }
+    }
+
     if (live.length === 0) {
       rows.push({
         title: "Share this session",
@@ -1392,16 +1453,21 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
       })
     }
     if (binding?.lastError || binding?.ttlClamped) {
-      const bits: string[] = []
+      const syncNotes = live
+        .map((b) => readSyncState(spoolDirFor(cfg), root)?.servers.find((s) => s.url === b.server))
+        .filter((s) => s?.quotaUntil && (s.quotaUntil as number) > Date.now())
+        .map((s) => `${hostOf(s!.url)}: over today's row share - persisting again at ${new Date(s!.quotaUntil as number).toISOString().slice(11, 16)} UTC (live viewers unaffected)`)
+      const bits: string[] = [...syncNotes]
       if (binding?.ttlClamped) bits.push(`TTL clamped ${binding.ttlClamped.requested}h -> ${binding.ttlClamped.effective}h by server/token policy`)
       if (binding?.lastError) bits.push(`last share error: ${binding.lastError}`)
-      rows.push({
-        title: "Share status notes",
-        value: "__notes",
-        description: bits[0].slice(0, 60),
-        disabled: true,
-        help: `Engine-recorded notes for this session's share(s):\n\n${bits.join("\n")}\n\nThe clamp note appears when the server or your token's policy reduced a requested TTL. The error note is the engine's last create/attach refusal (quota, freeze, rate limit) - it clears on the next successful sync.`,
-      })
+      if (bits.length)
+        rows.push({
+          title: "Share status notes",
+          value: "__notes",
+          description: bits[0].slice(0, 60),
+          disabled: true,
+          help: `Engine-recorded notes for this session's share(s):\n\n${bits.join("\n")}\n\nThe clamp note appears when the server or your token's policy reduced a requested TTL. The error note is the engine's last create/attach refusal (quota, freeze, rate limit) - it clears on the next successful sync. The row-share note appears while the server's write governor holds this share's writes back until a retry time.`,
+        })
     }
     return rows
   }
@@ -1786,7 +1852,7 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
     })
     groups.push({
       id: "config",
-      summary: `sync ${seconds(cfg.debounceMs, 10000)} · TTL ${fmtHours(cfg.ttlHours ?? 2160)} · auth ${cfg.authLogin ? "on" : "off"}`,
+      summary: `sync ${cfg.syncMode === "turn" ? "turn end" : seconds(cfg.debounceMs, 10000)}/${seconds(cfg.unwatchedDebounceMs, 240000)}${cfg.syncMode === "turn" ? " unwatched" : ""} · TTL ${fmtHours(cfg.ttlHours ?? 2160)} · auth ${cfg.authLogin ? "on" : "off"}`,
       help: `Every general (all-shares) setting in one place: connection (server URL, config set), sharing (mode, cadence, TTL, model label, redaction, meta labels), read-auth defaults, advanced plumbing (spool, url file, stderr) — plus the config-file tools (write target, source map).\n\nThese are the DEFAULTS tier: per-server defaults and per-share overrides beat them.`,
     })
     groups.push({

@@ -8,17 +8,27 @@
 // reactive session store, so the chip updates the moment the server plugin
 // writes it.
 //
+// Collapsible like the v1 chip: the dot's tone is toneOf (green normal,
+// blue = the server's governor at work, red = a problem), the arrow is
+// its own click target, and the expanded block reads the engine's
+// sync-state file through the shared per-session memory (sidebar.tsx).
+//
 // Same slot contract as v1: the payload must be box-rooted with text nodes
 // as string-only leaves (see sidebar.tsx).
 
 import type { JSX } from "@opentui/solid"
+import { For } from "solid-js"
+import { join } from "node:path"
 import { chipState, copyShareLink } from "./chip-state.js"
+import { chipClock, chipMemory, chipSpoolRoot, readChipState, setChipSpoolRoot, toggleChip } from "./sidebar.js"
+import { serverLines, toneOf } from "./sync-state.js"
 import type { SessionInfo } from "./core.js"
 import { pickThemeToken, type V2TuiContext } from "./v2-types.js"
 
-export function createV2SidebarChip(context: V2TuiContext, opts?: { onShareCommand?: () => void }): () => void {
+export function createV2SidebarChip(context: V2TuiContext, opts?: { onShareCommand?: () => void; spoolDir?: string }): () => void {
   const slot = context.ui.slot
   if (!slot) return () => undefined
+  if (opts?.spoolDir) setChipSpoolRoot(opts.spoolDir)
   try {
     return slot({
       append: "sidebar.footer",
@@ -28,8 +38,35 @@ export function createV2SidebarChip(context: V2TuiContext, opts?: { onShareComma
         const sid = () => (typeof props?.sessionID === "string" ? props.sessionID : "")
         const chip = () =>
           chipState(sid() && context.data?.session ? (context.data.session.get(sid()) as unknown as SessionInfo | undefined) : undefined, sid())
-        const fg = () => (chip().anyGone ? pickThemeToken(context.theme, "text", "feedback", "error", "default") : pickThemeToken(context.theme, "text", "feedback", "success", "default")) as string | undefined
         const defaultFg = () => context.theme.text.default as string | undefined
+        const token = (...path: string[]) => pickThemeToken(context.theme, ...path, "default") as string | undefined
+        const mem = () => (chip().status && sid() ? chipMemory(sid()) : undefined)
+        // the open flag is the per-session one (the v1 chip shares it)
+        const openState = () => mem()?.open[0]() ?? false
+        const state = () => {
+          const m = mem()
+          if (!m) return undefined
+          readChipState(m, join(chipSpoolRoot(), `${sid()}.sync-state.json`))
+          return m.state[0]()
+        }
+        const dotFg = () => {
+          if (chip().anyGone) return token("text", "feedback", "error") ?? defaultFg()
+          const s = state()
+          if (s?.servers.some((x) => x.paused)) return token("text", "feedback", "warning") ?? defaultFg()
+          return tone() === "red" ? token("text", "feedback", "error") ?? defaultFg() : tone() === "blue" ? token("text", "feedback", "info") ?? token("primary") ?? defaultFg() : token("text", "feedback", "success") ?? defaultFg()
+        }
+        const tone = () => toneOf(state())
+        const lineFg = (t: string | undefined) =>
+          t === "red" ? token("text", "feedback", "error") ?? defaultFg() : t === "blue" ? token("text", "feedback", "info") ?? token("primary") ?? defaultFg() : t === "green" ? token("text", "feedback", "success") ?? defaultFg() : defaultFg()
+        const lines = () => {
+          const s = state()
+          if (!s) return []
+          const multi = s.servers.length > 1
+          return s.servers.flatMap((srv) => [
+            ...(multi ? [{ text: hostOf(srv.url), tone: undefined as string | undefined }] : []),
+            ...serverLines(srv, chipClock()),
+          ])
+        }
         // a verified-gone share opens the share manager instead of copying
         // a dead link; otherwise the click copies the link
         const click = async () => {
@@ -48,8 +85,22 @@ export function createV2SidebarChip(context: V2TuiContext, opts?: { onShareComma
         return (
           <box flexDirection="column" paddingLeft={1}>
             {chip().status ? (
-              <box onMouseDown={click}>
-                <text fg={fg() ?? defaultFg()}>{chip().label}</text>
+              <box flexDirection="row">
+                <box onMouseDown={click}>
+                  <text fg={defaultFg()}>
+                    <span style={{ fg: dotFg() }}>{chip().anyGone ? "⊘" : "●"}</span> re:share — click to copy link
+                  </text>
+                </box>
+                {mem() ? (
+                  <box onMouseDown={() => toggleChip(sid())}>
+                    <text fg={defaultFg()}>{openState() ? " ▾" : " ▸"}</text>
+                  </box>
+                ) : null}
+              </box>
+            ) : null}
+            {mem() && openState() ? (
+              <box flexDirection="column" paddingLeft={2}>
+                <For each={lines()}>{(l) => <text fg={lineFg(l.tone)}>{l.text}</text>}</For>
               </box>
             ) : null}
           </box>
@@ -59,5 +110,13 @@ export function createV2SidebarChip(context: V2TuiContext, opts?: { onShareComma
   } catch {
     // an older beta without the slot tree: no chip
     return () => undefined
+  }
+}
+
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
   }
 }

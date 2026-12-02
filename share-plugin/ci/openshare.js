@@ -652,6 +652,11 @@ function resolveFor(cfg, serverUrl, sessionID, mirror) {
   });
 }
 
+// src/sync-state.ts
+function syncStateOf(input, now) {
+  return { v: 1, sessionID: input.sessionID, status: input.status, busy: input.busy, at: now, servers: input.servers };
+}
+
 // src/task-pairing.ts
 var PROMPT_DRIFT_TOKENS = 8;
 var PROMPT_DRIFT_FRACTION = 0.01;
@@ -1581,6 +1586,7 @@ function createEngine(deps) {
       cancelHold(x);
       armHold(st, x);
     }
+    schedulePublish(st);
   };
   const paced = (base, r, key) => {
     const pace = policyOf(r.url).pace;
@@ -1642,6 +1648,7 @@ function createEngine(deps) {
     hintOn: false,
     hintMs: 0,
     hintTimer: null,
+    syncStateTimer: null,
     hintItems: new Map,
     hintDirty: new Set,
     hintByMsg: new Map,
@@ -2315,6 +2322,7 @@ function createEngine(deps) {
           return;
         r.wsReady = false;
         r.connecting = false;
+        schedulePublish(st);
         if (r.intentionalClose) {
           r.intentionalClose = false;
           return;
@@ -2504,6 +2512,7 @@ function createEngine(deps) {
     if (count === r.viewers && !joined)
       return;
     r.viewers = count;
+    schedulePublish(st);
     if (count > 0) {
       if (r.unwatchTimer) {
         clearTimeout(r.unwatchTimer);
@@ -2552,12 +2561,16 @@ function createEngine(deps) {
       return;
     r.fairRemote = true;
     cancelHold(r);
+    r.quotaUntil = Date.now() + Math.max(1000, retryMs);
+    schedulePublish(st);
     logStatus(`over today's row share on ${r.url.slice(0, 24)} - persisting again in ${Math.round(retryMs / 60000)} min (live view unaffected)`);
     r.fairTimer = setTimeout(() => {
       r.fairTimer = null;
       if (st.closed)
         return;
       r.fairRemote = false;
+      r.quotaUntil = undefined;
+      schedulePublish(st);
       if (r.wsReady)
         sendUnsent(r);
       else if (r.pending.some((f) => !f.sent))
@@ -2571,10 +2584,14 @@ function createEngine(deps) {
     cancelHold(r);
     const reset = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1);
     const wait = Math.max(1000, reset - Date.now() + 60000);
+    r.quotaUntil = Date.now() + wait;
+    schedulePublish(st);
     logError(`${r.url}: daily write quota exhausted on the server - parked until it resets (${Math.round(wait / 60000)} min)`);
     r.quotaTimer = setTimeout(() => {
       r.quotaTimer = null;
       r.quotaRemote = false;
+      r.quotaUntil = undefined;
+      schedulePublish(st);
       if (st.closed)
         return;
       r.wsReady = false;
@@ -2672,6 +2689,7 @@ function createEngine(deps) {
       r.ackedRev = frame.rev ?? 0;
       r.wsReady = true;
       r.connecting = false;
+      schedulePublish(st);
       r.collided = null;
       if (r.frozenRemote && !frame.error)
         r.frozenRemote = false;
@@ -2691,6 +2709,8 @@ function createEngine(deps) {
       if (frame.policy) {
         applyPolicy(frame.policy, r.url);
         applyPace(st, r, frame.pace);
+        noteGov(r, frame.gov);
+        schedulePublish(st);
       }
       r.intentionalClose = false;
       touch(st);
@@ -2764,6 +2784,8 @@ function createEngine(deps) {
       if (frame.viewers !== undefined)
         setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined);
       applyPace(st, r, frame.pace);
+      noteGov(r, frame.gov);
+      schedulePublish(st);
       r.pausedRemote = false;
       if (r.backoffResetTimer) {
         clearTimeout(r.backoffResetTimer);
@@ -2951,6 +2973,7 @@ function createEngine(deps) {
     }
     if (st.remotes.size)
       st.lastFlushAt = Date.now();
+    schedulePublish(st);
     if (httpWork)
       httpWork.catch((e) => logError("http flush error", e?.message || e));
     return httpWork;
@@ -3017,6 +3040,8 @@ function createEngine(deps) {
       const body = await res.json().catch(() => ({}));
       r.ackedRev = body.rev ?? r.ackedRev;
       applyPace(st, r, body.pace);
+      noteGov(r, body.gov);
+      schedulePublish(st);
     }
     r.pending = r.pending.filter((p) => !sentSeqs.has(p.seq));
     scheduleSpoolSave(st, r);
@@ -3418,6 +3443,83 @@ function createEngine(deps) {
         st.hintBase.set(key, JSON.stringify(it));
       }
     }
+  };
+  const SYNC_STATE_MS = 200;
+  const syncStatePath = (st) => join2(spoolRoot, `${st.sid}.sync-state.json`);
+  const syncStateBody = (st) => {
+    const servers = [...st.remotes.values()].map((r) => {
+      const watched = r.watched && r.viewers > 0;
+      const raw = watched ? cfg.debounceMs : cfg.syncMode === "turn" ? null : cfg.unwatchedDebounceMs;
+      const intervalMs = raw === null ? null : paced(st.busy ? raw : cfg.debounceMs, r, watched || !st.busy ? "liveMaxMs" : "unwatchedMaxMs");
+      return {
+        url: r.url,
+        status: st.status,
+        mode: cfg.syncMode,
+        watched,
+        viewers: r.viewers,
+        intervalMs,
+        baseMs: raw ?? cfg.unwatchedDebounceMs,
+        lastFlushAt: r.lastFlushAt || null,
+        queued: st.queue.size > 0,
+        pending: r.pending.filter((f) => !f.sent).length,
+        pace: policyOf(r.url).pace.factor,
+        hintMs: st.hintOn && cfg.hints ? st.hintMs : null,
+        paused: !!st.paused,
+        quotaUntil: r.quotaUntil ?? null,
+        socket: r.wsReady ? "ws" : r.connecting || r.ws ? "connecting" : "http",
+        error: r.collided ?? st.lastError ?? null,
+        frozen: !!r.frozenRemote,
+        rev: r.ackedRev,
+        gov: r.gov ?? null
+      };
+    });
+    return JSON.stringify(syncStateOf({ sessionID: st.sid, status: st.status, busy: st.busy, servers }, 0));
+  };
+  const publishSyncState = (st) => {
+    if (st.closed)
+      return;
+    let body;
+    try {
+      body = syncStateBody(st);
+    } catch {
+      return;
+    }
+    if (body === st.lastSyncState)
+      return;
+    st.lastSyncState = body;
+    try {
+      mkdirSync(spoolRoot, { recursive: true });
+      writeFileSync2(syncStatePath(st), JSON.stringify({ ...JSON.parse(body), at: Date.now() }));
+    } catch (e) {
+      if (!st.syncStateWarned) {
+        st.syncStateWarned = true;
+        logError("sync state file not written (the TUI shows stale sync info):", e?.message || e);
+      }
+    }
+  };
+  const schedulePublish = (st) => {
+    if (st.closed || st.syncStateTimer)
+      return;
+    st.syncStateTimer = setTimeout(() => {
+      st.syncStateTimer = null;
+      publishSyncState(st);
+    }, SYNC_STATE_MS);
+  };
+  const clearSyncState = (st) => {
+    if (st.syncStateTimer) {
+      clearTimeout(st.syncStateTimer);
+      st.syncStateTimer = null;
+    }
+    try {
+      rmSync(syncStatePath(st), { force: true });
+    } catch {}
+  };
+  const noteGov = (r, raw) => {
+    if (!raw || typeof raw !== "object")
+      return;
+    const g = raw;
+    const gov = { rows: Number(g.rows) || 0, fair: Number(g.fair) || 0, n: Number(g.n) || 1, budget: Number(g.budget) || 0 };
+    r.gov = gov.rows || gov.fair || gov.budget ? gov : undefined;
   };
   statsProvider = (sid) => {
     const st = sessions.get(sid);
@@ -4022,6 +4124,7 @@ function createEngine(deps) {
   };
   const remove = (st, deleted = false) => {
     st.closed = true;
+    clearSyncState(st);
     st.activated = false;
     if (st.timer)
       clearTimeout(st.timer);
@@ -4389,6 +4492,7 @@ function createEngine(deps) {
           if (type === "busy") {
             st.statusEpoch++;
             st.busy = true;
+            schedulePublish(st);
             if (st.completedTimer) {
               clearTimeout(st.completedTimer);
               st.completedTimer = null;
@@ -4398,8 +4502,10 @@ function createEngine(deps) {
             ensureConnected(st);
             scheduleFlush(st);
           } else if (type === "idle") {
-            if (sid === st.sid)
+            if (sid === st.sid) {
               st.busy = false;
+              schedulePublish(st);
+            }
             if (sid !== st.sid && ![...st.remotes.values()].some((x) => x.watched)) {
               scheduleFlush(st);
               return;
@@ -4413,6 +4519,7 @@ function createEngine(deps) {
             const epoch = st.statusEpoch;
             const settle = () => {
               st.status = st.badSignal ? "error" : "completed";
+              schedulePublish(st);
               st.badSignal = false;
               if (st.timer)
                 clearTimeout(st.timer);

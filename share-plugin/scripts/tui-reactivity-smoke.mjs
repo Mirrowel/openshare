@@ -114,6 +114,7 @@ try {
     ["prompt input round-trips through keys", fixture.verifyPromptInputRoundTrips],
     ["size picker adjusts live", fixture.verifySizePickerAdjusts],
     ["v2 sidebar chip claims sidebar.footer and follows the session store", fixture.verifyV2SidebarChip],
+    ["v1 sidebar chip collapses, expands on its arrow and follows the sync-state file", fixture.verifyV1SidebarChip],
   ]
   for (const [name, check] of checks) {
     try {
