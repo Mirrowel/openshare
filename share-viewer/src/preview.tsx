@@ -25,6 +25,8 @@ const data = {
   message: { [SESSION]: [] },
   session_diff: { [SESSION]: [] },
   model: {},
+  system_prompt: {},
+  tools: {},
   provider: { all: new Map(), default: {}, connected: [] },
   // task cards render their chevron only when they can open a child; give
   // the gallery a no-op navigation target so the hover affordances exist

@@ -734,8 +734,67 @@ check("deepland", async () => {
   ok("deepland", !!g2 && g2.vis > 3 && !!prompt && Math.abs(prompt.top) <= 6, "the top edge lands on the prompt with content below it", `prompt=${JSON.stringify(prompt)} visible=${g2?.vis}`)
 })
 
+// The turn footer's request-info button (plugin-stamped turns only) opens
+// the request dialog: the overview first (model, variant, parameters), the
+// saved system prompt and the tool set one tab behind. The fixture stamps
+// the last finished turn only, so exactly one button exists on the page.
+// pierce shadow roots: the kit's File renders its lines inside pierre's
+// shadow tree, which innerText never sees
+const DEEP_TEXT = `(() => {
+  const deep = (root) => {
+    let out = ""
+    const walk = (n) => {
+      if (n.shadowRoot) out += deep(n.shadowRoot)
+      for (const c of n.childNodes) {
+        if (c.nodeType === 3) out += c.textContent
+        else if (c.nodeType === 1 && !(c instanceof HTMLScriptElement) && !(c instanceof HTMLStyleElement)) walk(c)
+      }
+    }
+    walk(root)
+    return out
+  }
+  const d = document.querySelector('[data-component="osh-turn-info"]')
+  return d ? d.getAttribute("data-tab") + "|" + deep(d).replace(/\\s+/g, " ") : ""
+})()`
+const turnInfo = () => js(DEEP_TEXT)
+const clickInfoTab = (label) =>
+  js(`(() => {
+    const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim() === ${JSON.stringify(label)})
+    if (b) b.click()
+    return b ? 1 : 0
+  })()`)
+check("turninfo", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "", 4500)
+  const buttons = js(`document.querySelectorAll('[aria-label="Request info"]').length`)
+  if (buttons !== 1) return
+  js(`(() => { document.querySelector('[aria-label="Request info"]').click(); return 1 })()`)
+  await sleep(600)
+  js(`(() => { globalThis.__oshTurnInfo({ messageID: "msg_p45_as1" }); return 1 })()`)
+  await sleep(600)
+  const overview = turnInfo()
+  ok("turninfo", overview.startsWith("overview|") && /probe\/probe-1/.test(overview) && /Variant/.test(overview) && /high/.test(overview) && /temperature/.test(overview) && /0\.7/.test(overview) && /reasoningEffort/.test(overview), "the dialog opens on the overview: model, variant, parameters", overview.slice(0, 200))
+  ok("turninfo", clickInfoTab("System prompt") === 1, "the system prompt is a secondary tab")
+  const prompt = await waitFor(async () => {
+    const text = turnInfo()
+    return text.startsWith("prompt|") && /PROBE SYSTEM PROMPT MARKER/.test(text) ? text : false
+  }, 8000, 250)
+  ok("turninfo", !!prompt && /Rule 40/.test(prompt), "the system prompt tab renders the saved prompt", String(prompt).slice(0, 160))
+  ok("turninfo", clickInfoTab("Tools") === 1, "the tools are a secondary tab")
+  await sleep(600)
+  const tools = turnInfo()
+  ok("turninfo", tools.startsWith("tools|") && /3 tools/.test(tools) && /bash/.test(tools) && /Run a shell command/.test(tools), "the tools tab lists the saved tool set", tools.slice(0, 160))
+  js(`(() => { const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim().startsWith("bash")); if (b) b.click(); return b ? 1 : 0 })()`)
+  const schema = await waitFor(async () => {
+    const text = turnInfo()
+    return text.startsWith("tools|") && /"required"/.test(text) && /"command"/.test(text) ? text : false
+  }, 8000, 250)
+  ok("turninfo", !!schema, "a tool expands to its JSON schema", String(schema).slice(0, 160))
+})
+
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "poll-live", "paused", "conversation", "narrow", "snapshot"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "poll-live", "paused", "conversation", "narrow", "snapshot", "turninfo"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

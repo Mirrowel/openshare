@@ -36,6 +36,31 @@ export type Branding = {
   ogImage?: string
 }
 
+/** Store key of one contract item: the identity every merge path keys on
+ *  (an upsert and its tombstone derive the same key). Null for item types
+ *  the viewer keeps no state for - the fold ignores those too. */
+export function itemKeyOf(it: any): string | null {
+  if (!it || typeof it !== "object") return null
+  switch (it.type) {
+    case "session":
+      return `session/${it.data?.id ?? ""}`
+    case "message":
+      return `message/${it.sessionID ?? it.data?.sessionID ?? ""}/${it.data?.id ?? ""}`
+    case "model":
+      return `model/${it.sessionID ?? ""}`
+    case "prefs":
+      return "prefs"
+    case "session_diff":
+      return `session_diff/${it.sessionID ?? ""}`
+    case "system_prompt":
+      return `system_prompt/${it.sessionID ?? ""}/${it.data?.id ?? ""}`
+    case "tools":
+      return `tools/${it.sessionID ?? ""}/${it.data?.id ?? ""}`
+    default:
+      return null
+  }
+}
+
 export type Source = {
   mode: "live" | "local"
   shareID: string
@@ -171,12 +196,7 @@ export function useShareSource(): Source {
       let changed = false
       const next = new Map(prev)
       for (const it of incoming) {
-        const key = it.type === "session" ? `session/${it.data?.id ?? ""}`
-          : it.type === "message" ? `message/${it.sessionID ?? it.data?.sessionID ?? ""}/${it.data?.id ?? ""}`
-          : it.type === "model" ? `model/${it.sessionID ?? ""}`
-          : it.type === "prefs" ? "prefs"
-          : it.type === "session_diff" ? `session_diff/${it.sessionID ?? ""}`
-          : null
+        const key = itemKeyOf(it)
         // tombstones (opencode undo → removed message): same key
         // derivation as the upsert, opposite effect; deleting a key that
         // is already gone is a no-op, not a change
@@ -203,11 +223,7 @@ export function useShareSource(): Source {
       for (const [k, v] of prev) if (isSkeleton(v) === false) next.set(k, v)
       for (const it of incoming ?? []) {
         if (it?.del) continue
-        const key = it.type === "session" ? `session/${it.data?.id ?? ""}`
-          : it.type === "model" ? `model/${it.sessionID ?? ""}`
-          : it.type === "prefs" ? "prefs"
-          : it.type === "session_diff" ? `session_diff/${it.sessionID ?? ""}`
-          : null
+        const key = itemKeyOf(it)
         if (key) next.set(key, it)
       }
       return next
@@ -224,12 +240,7 @@ export function useShareSource(): Source {
     setItems((prev) => {
       const next = new Map<string, any>()
       for (const it of incoming ?? []) {
-        const key = it.type === "session" ? `session/${it.data?.id ?? ""}`
-          : it.type === "message" ? `message/${it.sessionID ?? it.data?.sessionID ?? ""}/${it.data?.id ?? ""}`
-          : it.type === "model" ? `model/${it.sessionID ?? ""}`
-          : it.type === "prefs" ? "prefs"
-          : it.type === "session_diff" ? `session_diff/${it.sessionID ?? ""}`
-          : null
+        const key = itemKeyOf(it)
         if (key && !it.del) next.set(key, it)
       }
       if (next.size === prev.size) {

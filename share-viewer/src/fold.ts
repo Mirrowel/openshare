@@ -8,6 +8,11 @@
 //   session_diff FileDiffInfo[]
 //   model        [{id, providerID, name?}] per session
 //   prefs        viewer preferences
+//   system_prompt {id, text, created, model?, agent?} - the resolved system
+//                prompt of a model request, one item per change; assistant
+//                messages name the one they answered (metadata.openshare.req)
+//   tools        {id, tools: [{name, description, input}], created, source}
+//                - the tool set a request carried, one item per change
 import type { SessionStatus } from "@opencode/client/promise"
 // the agent rewrite runs at fold time so EVERY entry (classic, the
 // standalone conversation view, sub pages) inherits it - mounting an
@@ -28,6 +33,34 @@ export type SessionLite = {
 }
 
 export type FileDiffInfo = Record<string, any>
+
+/** the resolved system prompt of a model request, saved by the plugin once
+ *  per change; `id` is a hash of the text */
+export type SystemPromptItem = { id: string; text: string; created?: number; model?: { providerID?: string; id?: string }; agent?: string }
+
+/** the tool set a request carried, exactly as the host gave it; `source`
+ *  "registry" marks v1's stand-in (the model's tool registry list) */
+export type ToolsItem = {
+  id: string
+  tools: Array<{ name: string; description: string; input: unknown }>
+  count?: number
+  created?: number
+  model?: { providerID?: string; id?: string }
+  source?: "request" | "registry"
+}
+
+/** the request an assistant message answered (metadata.openshare.req):
+ *  item ids into the session's system_prompt / tools lists, plus the
+ *  generation parameters */
+export type RequestStamp = { prompt?: string; tools?: string; params?: Record<string, unknown> }
+
+/** the request behind one assistant message: its stamp resolved against
+ *  the session's saved items (missing items read as not captured) */
+export type RequestInfo = {
+  stamp?: RequestStamp
+  prompt?: SystemPromptItem
+  tools?: ToolsItem
+}
 
 /** v2 renderers read additions/deletions unguarded — guarantee the counts
  * (compute from the patch when absent) so no share can crash the page.
@@ -65,6 +98,8 @@ export type ShareData = {
   message: { [sessionID: string]: V2Message[] }
   session_diff: { [sessionID: string]: FileDiffInfo[] }
   model: { [sessionID: string]: Array<{ id: string; providerID: string; name?: string }> }
+  system_prompt: { [sessionID: string]: SystemPromptItem[] }
+  tools: { [sessionID: string]: ToolsItem[] }
   provider: ProviderCatalog
   status: string
 }
@@ -93,6 +128,8 @@ export function fold(
     message: {},
     session_diff: {},
     model: {},
+    system_prompt: {},
+    tools: {},
     provider: { all: new Map(), default: {}, connected: [] },
     status,
   }
@@ -132,6 +169,16 @@ export function fold(
           entry.models[m.id] = { name: typeof m.name === "string" && m.name ? m.name : m.id }
           result.provider.all.set(m.providerID, entry)
         }
+        break
+      }
+      case "system_prompt": {
+        const sid = item.sessionID ?? sessionID
+        ;(result.system_prompt[sid] ??= []).push(item.data as SystemPromptItem)
+        break
+      }
+      case "tools": {
+        const sid = item.sessionID ?? sessionID
+        ;(result.tools[sid] ??= []).push(item.data as ToolsItem)
         break
       }
     }

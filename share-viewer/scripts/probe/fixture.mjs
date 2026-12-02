@@ -112,6 +112,34 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
       data: { id: idOfAssistant(t, 1), type: "assistant", modelID: "md_probe", time: { created: base + 9_100, completed: base + 9_900 }, content: [{ type: "text", text: `Completion ${t + 1}: the ${WORDS[t % WORDS.length]} path now holds. Two things changed: the ${WORDS[(t + 3) % WORDS.length]} is read once per fold, and the ${WORDS[(t + 7) % WORDS.length]} no longer re-fires on a page landing.\n\nNext step is ${TASKS[(t + 1) % TASKS.length].toLowerCase()}.` }] },
     })
   }
+  // request capture: one saved system prompt and one tool set for the root;
+  // the last FINISHED turn's completion carries the stamp naming them (older
+  // turns ran "before capture" and show no info button; the active turn of a
+  // live share has no hover footer at all, by the kit's design). The
+  // fixture's completion stamps sort nine prompts late, so turn t's last
+  // text is completion t-9.
+  const PROBE_PROMPT = `You are the probe agent.\n<env>\n  Working directory: .\n  Today's date: Tue Dec 01 2026\n</env>\nPROBE SYSTEM PROMPT MARKER: answer with evidence, cite file paths.\n${Array.from({ length: 40 }, (_, i) => `- Rule ${i + 1}: keep the answer short and exact.`).join("\n")}`
+  items.push({ type: "system_prompt", sessionID: ROOT, data: { id: "a1b2c3d4e5f6", text: PROBE_PROMPT, created: 9_000, model: { providerID: "probe", id: "probe-1" }, agent: "build" } })
+  items.push({
+    type: "tools",
+    sessionID: ROOT,
+    data: {
+      id: "f6e5d4c3b2a1",
+      tools: [
+        { name: "bash", description: "Run a shell command in the project directory", input: { type: "object", properties: { command: { type: "string", description: "the command" } }, required: ["command"] } },
+        { name: "read", description: "Read a file from disk", input: { type: "object", properties: { path: { type: "string" }, offset: { type: "number" } } } },
+        { name: "grep", description: "Search the repository by pattern", input: { type: "object", properties: { pattern: { type: "string" } } } },
+      ],
+      count: 3,
+      created: 9_000,
+      model: { providerID: "probe", id: "probe-1" },
+      source: "request",
+    },
+  })
+  const stamped = items.find((it) => it.data?.id === idOfAssistant(turns - 11, 1))
+  stamped.data.model = { id: "probe-1", providerID: "probe", variant: "high" }
+  stamped.data.metadata = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: { temperature: 0.7, topP: 0.9, maxOutputTokens: 8000, options: { reasoningEffort: "high" } } } } }
+
   // an internal child (memory/dreamer style): parentID but no task call, so
   // it must never appear in the share's subagent list
   items.push({ type: "session", sessionID: "ses_probe_internal", data: { id: "ses_probe_internal", title: "memory: dreamer notes", parentID: ROOT, time: { created: 9_500 } } })

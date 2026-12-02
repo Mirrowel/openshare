@@ -1803,7 +1803,7 @@ html[data-osh-nav="sidebar"] .osh-indent .md\:px-6 {
     same globals (the thought end-mark, reasoning labels, diff badges)
     keep the quiet palette. Custom properties inherit through pierre's
     shadow roots, so one rule covers the rendered spans. */
-.osh-file-scroll, .osh-pre, [data-transcript-scroll] pre {
+.osh-file-scroll, .osh-pre, .osh-turn-info-text, [data-transcript-scroll] pre {
   --syntax-keyword: var(--osh-code-keyword, var(--text-weak));
   --syntax-operator: var(--osh-code-operator, var(--text-base));
   --syntax-comment: var(--osh-code-comment, var(--text-weak));

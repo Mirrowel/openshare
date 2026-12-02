@@ -2,7 +2,7 @@
 // prompt-anchored sections so every view starts from the same shape:
 // sections[i] = one user prompt + the assistant content that answered it.
 import { type Accessor } from "solid-js"
-import type { ShareData } from "../fold"
+import type { RequestStamp, ShareData } from "../fold"
 import { visibleMessages } from "../fold"
 
 export type AnyPart = { type: string; text?: string; name?: string; state?: any; [k: string]: any }
@@ -52,6 +52,10 @@ export type SessionSection = {
   // per-prompt presentation facts (mode/model/time), classic-style
   mode?: string
   at?: number
+  /** the turn's first assistant message and its request stamp (the
+   *  plugin's request capture): the meta line's info button opens them */
+  assistantMessageID?: string
+  request?: RequestStamp
 }
 
 /** Sections of a session in timeline order. `data` may be the document or
@@ -120,6 +124,10 @@ function buildSessionSections(doc: ShareData, sessionID: string): SessionSection
       continue
     }
     if (m?.type !== "assistant" || !current) continue
+    if (!current.assistantMessageID) {
+      current.assistantMessageID = m.id
+      current.request = (m.metadata?.openshare as { req?: RequestStamp } | undefined)?.req
+    }
     // per-message ordinals for text/reasoning: the kit's projection
     // synthesizes part ids as `${message.id}:${type}:${ordinal}` for
     // non-tool content (projection.ts contentEntries) - the search

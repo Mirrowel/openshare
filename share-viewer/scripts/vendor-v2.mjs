@@ -1845,6 +1845,61 @@ $2`,
     }
   }
 
+  // vendor fork (message-content): request-info button in the turn footer.
+  // An assistant message stamped by the plugin's request capture
+  // (metadata.openshare.req) gets an info button after the copy/model
+  // footer; it opens the viewer's request-info dialog through the
+  // __oshTurnInfo bridge (vendored code must not import from src/).
+  {
+    const p = join(ROOT, "vendor/session-ui-v2/src/message/message-content.tsx")
+    if (existsSync(p)) {
+      let s = readFileSync(p, "utf8").replace(/\r\n/g, "\n")
+      const has = s.includes('icon="info"')
+      if (!has) {
+        const must = (cond, what) => {
+          if (!cond) throw new Error("vendor-v2: request-info footer fork failed (" + what + ") - upstream drifted")
+        }
+        let before = s
+        s = s.replace(
+          '    icon: "check" | "copy" | "reset" | "fork" | "arrow-down-to-line" | "outline-trash"',
+          '    icon: "check" | "copy" | "reset" | "fork" | "arrow-down-to-line" | "outline-trash" | "info"',
+        )
+        must(s !== before, "icon union")
+        before = s
+        s = s.replace(
+          [
+            "        <Show when={meta().length > 0}>",
+            '          <span data-slot="text-part-meta">',
+            '            <MetaItems items={meta()} slot="text-part" />',
+            "          </span>",
+            "        </Show>",
+            "      </div>",
+          ].join("\n"),
+          [
+            "        <Show when={meta().length > 0}>",
+            '          <span data-slot="text-part-meta">',
+            '            <MetaItems items={meta()} slot="text-part" />',
+            "          </span>",
+            "        </Show>",
+            "        {(props.message as any).metadata?.openshare?.req ? (",
+            "          <MessageActionButton",
+            '            icon="info"',
+            '            size="small"',
+            '            label="Request info"',
+            "            onMouseDown={(event) => event.preventDefault()}",
+            "            onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}",
+            '            aria-label="Request info"',
+            "          />",
+            "        ) : null}",
+            "      </div>",
+          ].join("\n"),
+        )
+        must(s.includes('icon="info"'), "footer button")
+        writeFileSync(p, s)
+      }
+    }
+  }
+
   // vendor fork (markdown.tsx): paragraph-SHAPED fallback. Upstream's
   // fallback() joined the whole text with <br>, so a paragraph break
   // rendered as a full blank LINE while ready markdown uses

@@ -51,6 +51,7 @@ import { promptNavKey, registerPromptNav } from "./prompt-nav"
 import { findParentTurn, parentHash } from "./parent-link"
 import { createMediaQuery } from "@solid-primitives/media"
 import { InfoPanel } from "./views/info-panel"
+import { TurnInfoHost } from "./turn-info"
 import { findView, resolveSessionID, resolveSubSession, applyCodeSurface } from "./views/registry"
 import { setVendoredData } from "./views/vendored-part"
 
@@ -1477,6 +1478,7 @@ export function App() {
                 >
                   <FullPageView source={source} settings={settings()} updateSettings={updateSettings} search={search()} onSearch={setSearch} sub={sub} />
                 </DataProvider>
+                <TurnInfoHost data={source.data()} />
               </DialogProvider>
             </FileComponentProvider>
               <Show when={settings().view === "classic" || settings().view === "reader"}>

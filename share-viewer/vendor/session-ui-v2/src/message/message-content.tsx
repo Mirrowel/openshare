@@ -124,7 +124,7 @@ function MetaItems(props: { items: MetaItem[]; slot: "user-message" | "text-part
 
 function MessageActionButton(
   props: Pick<ComponentProps<"button">, "disabled" | "onMouseDown" | "onClick" | "aria-label"> & {
-    icon: "check" | "copy" | "reset" | "fork" | "arrow-down-to-line" | "outline-trash"
+    icon: "check" | "copy" | "reset" | "fork" | "arrow-down-to-line" | "outline-trash" | "info"
     label: JSX.Element
     size?: "small" | "normal"
   },
@@ -1293,6 +1293,16 @@ export function AssistantTextContent(props: {
             <MetaItems items={meta()} slot="text-part" />
           </span>
         </Show>
+        {(props.message as any).metadata?.openshare?.req ? (
+          <MessageActionButton
+            icon="info"
+            size="small"
+            label="Request info"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}
+            aria-label="Request info"
+          />
+        ) : null}
       </div>
     )
   }
