@@ -68,7 +68,8 @@
     "ci:package": "npm run typecheck && npm run build && npm run test:tui-reactivity && npm run pack:dry-run",
     "test:tui-reactivity": "bun --conditions=browser scripts/tui-reactivity-smoke.mjs",
     "pack:dry-run": "node scripts/pack-dry-run.mjs",
-    "test:regression": "node scripts/regression-tests.mjs",
+    "test:regression": "node scripts/run-matrix.mjs unit-tests regression-tests",
+    "test:unit": "node scripts/unit-tests.mjs",
     "prepublishOnly": "npm run typecheck && npm run build",
     "test:manual": "node scripts/manual-tests.mjs",
     "test:tui-flow": "node scripts/tui-flow-tests.mjs",
@@ -83,9 +84,13 @@
     "test:index": "node scripts/index-tests.mjs",
     "test:paging": "node scripts/paging-tests.mjs",
     "test:server-paging": "node scripts/paging-tests.mjs bun",
-    "test": "node scripts/run-matrix.mjs",
-    "test:quick": "node scripts/run-matrix.mjs manual-core regression-tests tui-flow-tests v2-mock-tests auth-tests index-tests paging-tests",
-    "test:cli": "node scripts/cli-test.mjs"
+    "test": "node scripts/run-matrix.mjs fast",
+    "test:fast": "node scripts/run-matrix.mjs fast",
+    "test:quick": "node scripts/run-matrix.mjs quick",
+    "test:serve": "node scripts/run-matrix.mjs serve",
+    "test:full": "node scripts/run-matrix.mjs",
+    "test:cli": "node scripts/cli-test.mjs",
+    "test:live": "node scripts/live-test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
