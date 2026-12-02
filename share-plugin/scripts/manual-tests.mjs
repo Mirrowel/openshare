@@ -41,7 +41,8 @@ import {
   CREATE_TOKEN,
   PROVIDER,
   bindingUrlOf,
-} from "./suite-lib.mjs"
+  carriesBinding,
+   } from "./suite-lib.mjs"
 
 const here = (rel) => fileURLToPath(new URL(rel, import.meta.url))
 const ROOT = here("../")
@@ -230,7 +231,7 @@ try {
     }
 
     // redaction under manual mode too
-    const leaked = (firstShareBody.data ?? []).filter((i) => i.data?.metadata && "openshare" in i.data.metadata)
+    const leaked = (firstShareBody.data ?? []).filter(carriesBinding)
     check("S2: binding never reaches viewers", leaked.length === 0)
     check("S2: manual mode never writes urlFile", !(await readUrlFile(urlFile)))
   } finally {
@@ -280,9 +281,18 @@ try {
     }, "S4: re-share backfilled")
 
     // backfill parity: the re-share carries the same content as the first
-    const a = JSON.stringify(normalizeShare(firstShareBody, sandbox))
-    const b = JSON.stringify(normalizeShare(secondBody, sandbox))
+    // share. Request capture is not retroactive: serve2 is a fresh host
+    // process that never saw the request, so the re-share carries no
+    // system_prompt/tools items and its parity leaves them out
+    const REQUEST_ITEMS = ["system_prompt", "tools"]
+    const parityOf = (body) => {
+      const normalized = normalizeShare(body, sandbox)
+      return JSON.stringify({ ...normalized, items: normalized.items.filter((i) => !REQUEST_ITEMS.includes(i.type)) })
+    }
+    const a = parityOf(firstShareBody)
+    const b = parityOf(secondBody)
     check("S4: re-share content == first share content", a === b, diffSummary(a, b))
+    check("S4: request capture is not retroactive across a host restart", REQUEST_ITEMS.every((t) => secondBody.data.every((i) => i.type !== t)), `${secondBody.data.length} items`)
 
     // S7 (same serve — reuse beats a fresh spawn): per-session opts —
     // read auth rides the create frame; the share must reject anonymous
@@ -961,7 +971,14 @@ try {
       const shareJson = async () => (await (await fetch(`${WORKER_URL}/api/share/${id}/data`)).json())
       const userCount = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "user").length
       const base = await waitForShareData(id, (p) => (userCount(p) >= 1 ? p : undefined), "S16: baseline turn visible")
-      const revBase = base.rev
+      // the baseline turn has late writers (its completed flush, the model's
+      // registry tool set that lands async): the frozen-rev baseline is a
+      // rev that holds still, not the first read that shows the prompt
+      const revBase = await waitFor(async () => {
+        const before = (await shareJson()).rev
+        await sleep(1200)
+        return (await shareJson()).rev === before ? before : false
+      }, "S16: baseline rev settled", 30000)
       const usersBase = userCount(base)
       const patchOpts = async (optsPatch) => {
         const info = await (await httpGet(`${s16Serve.base}/session/${sid}`)).json()

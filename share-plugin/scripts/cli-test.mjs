@@ -16,7 +16,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { sleep, waitFor, httpGet, killWranglerSuites, startMockLLM, startWorker, startServe, stopServe, WORKER_URL, WORKER_PORT, LLM_PORT, bindingUrlOf,
+import { sleep, waitFor, httpGet, killWranglerSuites, startMockLLM, startWorker, startServe, stopServe, WORKER_URL, WORKER_PORT, LLM_PORT, bindingUrlOf, carriesBinding,
 } from "./suite-lib.mjs"
 
 const PKG_DIR = fileURLToPath(new URL("..", import.meta.url)).replace(/\\/g, "/")
@@ -136,7 +136,7 @@ try {
   }, "CLI: share data complete")
   console.log(`  items: ${(body.data ?? []).map((i) => i.type).join(",")}`)
   check("CLI: share complete on the worker", true)
-  const leaked = (body.data ?? []).filter((i) => i.data?.metadata && "openshare" in i.data.metadata)
+  const leaked = (body.data ?? []).filter(carriesBinding)
   check("CLI: binding never reaches viewers", leaked.length === 0)
 
   // 2) second run = second session = second share (all-mode shares

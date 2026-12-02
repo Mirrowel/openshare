@@ -650,6 +650,150 @@ try {
   const dreamInParent = (parentBody.data ?? []).filter((i) => (i.sessionID ?? i.data?.sessionID) === DREAM2 || i.data?.id === DREAM2)
   check("M5 (all-mode): its messages never ride the parent's share either", dreamInParent.length === 0, `dream items on the parent share: ${dreamInParent.length}`)
   await dispose4?.()
+
+  // M6: request capture. The v2 host's "context" hook hands the plugin each
+  // primary request (prompt, parameters, tools); the engine saves the prompt
+  // and the tool set ONCE per change and stamps every assistant message
+  // created after a request with what it answered. Messages older than the
+  // first captured request stay unstamped.
+  const mock6 = makeMockV2Host()
+  const hooks6 = new Map()
+  mock6.context.session = {
+    async hook(name, callback) {
+      hooks6.set(name, callback)
+      return { dispose: async () => {} }
+    },
+  }
+  mock6.context.options = { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, urlFile: "none" }
+  mock6.store.sessions.set(mock6.SID, { ...mock6.sessionInfo(), metadata: {} })
+  mock6.store.messages.set(mock6.SID, [mock6.userMessage(), mock6.assistantMessage("old reply")])
+  const flag6 = { openshare: { enabled: true } }
+  mock6.script(200, mock6.event("session.created"))
+  mock6.script(400, async () => {
+    mock6.store.sessions.get(mock6.SID).metadata = { ...flag6 }
+    return mock6.event("session.metadata.updated", { metadata: flag6 })
+  })
+  const dispose6 = await createV2ServerSetup()(mock6.context)
+  await waitFor(() => mock6.store.updates.find((u) => bindingUrlOf(u.metadata?.openshare)), "M6: share created")
+  const first6 = await waitFor(async () => {
+    const share = (await adminShares(WORKER_URL)).find((s) => s.sessionID === mock6.SID)
+    if (!share) return false
+    const r = await httpGet(`${WORKER_URL}/api/share/${share.id}/data`)
+    return r.ok ? share : false
+  }, "M6: share readable", 45000)
+  const fireRequest = async (prompt, tools) => {
+    hooks6.get("context")({
+      sessionID: mock6.SID,
+      model: { providerID: "mockv2", modelID: "v2model", variant: "high" },
+      system: prompt.split("\n\n").map((text) => ({ type: "text", text })),
+      options: { temperature: 0.7, maxTokens: 8000, reasoningEffort: "high" },
+      agent: "build",
+      tools,
+    })
+  }
+  const addReply = async (id, text) => {
+    mock6.store.messages.get(mock6.SID).push({ id, type: "assistant", agent: "build", model: { providerID: "mockv2", id: "v2model", variant: "high" }, time: { created: Date.now() }, content: [{ type: "text", text }] })
+    mock6.emit(mock6.event("session.message.updated"))
+  }
+  const shareItems6 = async () => {
+    const share = (await adminShares(WORKER_URL)).find((s) => s.sessionID === mock6.SID)
+    return (await (await httpGet(`${WORKER_URL}/api/share/${share.id}/data`)).json()).data ?? []
+  }
+  const rules = Array.from({ length: 40 }, (_, i) => `- Rule ${i + 1}: keep the answer short and exact.`).join("\n")
+  const PROMPT_A = `You are a coding agent.\n<env>\n  Working directory: /mock/project\n  Today's date: Tue Dec 01 2026\n</env>\n${rules}`
+  const PROMPT_A_NEXT_DAY = PROMPT_A.replace("Tue Dec 01 2026", "Wed Dec 02 2026")
+  const PROMPT_B = `You are the plan agent. ${"Plan carefully, list every step, verify assumptions, and never edit files. ".repeat(12)}`
+  const TOOLS_1 = { bash: { description: "Run a shell command", input: { type: "object", properties: { command: { type: "string" } } } }, read: { description: "Read a file", input: { type: "object", properties: { path: { type: "string" } } } } }
+  await fireRequest(PROMPT_A, TOOLS_1)
+  await addReply("msg_req_1", "first step")
+  const after1 = await waitFor(async () => {
+    const items = await shareItems6()
+    return items.some((i) => i.type === "message" && i.data?.id === "msg_req_1" && i.data?.metadata?.openshare?.req) ? items : false
+  }, "M6: the reply is stamped with its request", 45000)
+  const prompts1 = after1.filter((i) => i.type === "system_prompt")
+  const tools1 = after1.filter((i) => i.type === "tools")
+  const req1 = after1.find((i) => i.type === "message" && i.data?.id === "msg_req_1").data.metadata.openshare.req
+  check("M6: the prompt and the tool set are saved once, keyed by content",
+    prompts1.length === 1 && prompts1[0].data.text === PROMPT_A && tools1.length === 1 && tools1[0].data.tools.length === 2 && tools1[0].data.source === "request",
+    JSON.stringify({ prompts: prompts1.length, tools: tools1.length, source: tools1[0]?.data.source }))
+  check("M6: the stamp names both items and carries the parameters",
+    req1.prompt === prompts1[0].data.id && req1.tools === tools1[0].data.id && req1.params?.temperature === 0.7 && req1.params?.reasoningEffort === "high",
+    JSON.stringify(req1))
+  check("M6: a reply older than capture stays unstamped", !after1.find((i) => i.type === "message" && i.data?.id === mock6.MSG_ASSISTANT).data?.metadata?.openshare)
+  // the next day's prompt differs only in the date line: no new item, the
+  // new reply reuses the saved one
+  await fireRequest(PROMPT_A_NEXT_DAY, TOOLS_1)
+  await addReply("msg_req_2", "second step")
+  const after2 = await waitFor(async () => {
+    const items = await shareItems6()
+    return items.some((i) => i.type === "message" && i.data?.id === "msg_req_2" && i.data?.metadata?.openshare?.req) ? items : false
+  }, "M6: the second reply is stamped", 45000)
+  const req2 = after2.find((i) => i.type === "message" && i.data?.id === "msg_req_2").data.metadata.openshare.req
+  check("M6: date-only drift reuses the saved prompt", after2.filter((i) => i.type === "system_prompt").length === 1 && req2.prompt === req1.prompt,
+    JSON.stringify({ prompts: after2.filter((i) => i.type === "system_prompt").length, same: req2.prompt === req1.prompt }))
+  // a different agent's prompt is a real change: a second item
+  await fireRequest(PROMPT_B, TOOLS_1)
+  await addReply("msg_req_3", "plan step")
+  const after3 = await waitFor(async () => {
+    const items = await shareItems6()
+    return items.some((i) => i.type === "message" && i.data?.id === "msg_req_3" && i.data?.metadata?.openshare?.req) ? items : false
+  }, "M6: the third reply is stamped", 45000)
+  const prompts3 = after3.filter((i) => i.type === "system_prompt")
+  const req3 = after3.find((i) => i.type === "message" && i.data?.id === "msg_req_3").data.metadata.openshare.req
+  check("M6: a real prompt change saves a new item and the reply points at it",
+    prompts3.length === 2 && prompts3.some((p) => p.data.text === PROMPT_B) && req3.prompt !== req1.prompt && req3.tools === req1.tools,
+    JSON.stringify({ prompts: prompts3.length, reusedTools: req3.tools === req1.tools }))
+  check("M6: items are keyed per session", prompts3.every((p) => p.sessionID === mock6.SID) && after3.filter((i) => i.type === "tools").every((t) => t.sessionID === mock6.SID))
+
+  // pairing is "newest request at or before the reply": request B was
+  // noted a second after replies 1-2 were created, inside the 2 s pair
+  // slack. Re-feeding reply 2 (a content update) must keep ITS request
+  const list6 = mock6.store.messages.get(mock6.SID)
+  const idx2 = list6.findIndex((m) => m.id === "msg_req_2")
+  list6[idx2] = { ...list6[idx2], content: [{ type: "text", text: "second step, revised" }] }
+  mock6.emit(mock6.event("session.message.updated"))
+  const stampOf = (items, id) => items.find((i) => i.type === "message" && i.data?.id === id)?.data?.metadata?.openshare?.req
+  const after2b = await waitFor(async () => {
+    const items = await shareItems6()
+    return items.find((i) => i.type === "message" && i.data?.id === "msg_req_2")?.data?.content?.[0]?.text === "second step, revised" ? items : false
+  }, "M6: the revised reply lands", 45000)
+  check("M6: a later request never claims an earlier reply", stampOf(after2b, "msg_req_2")?.prompt === req1.prompt && stampOf(after2b, "msg_req_3")?.prompt === req3.prompt,
+    JSON.stringify({ reply2: stampOf(after2b, "msg_req_2")?.prompt === req1.prompt, reply3: stampOf(after2b, "msg_req_3")?.prompt === req3.prompt }))
+  // a small-model request (a title, a summary) is not captured at all: no
+  // item and no record, so the reply after it still answers the previous
+  // request (a params-only record would have claimed it without a prompt)
+  await fireRequest("You are a titling assistant. Reply with a title only.", TOOLS_1)
+  await addReply("msg_req_small", "a title")
+  const afterSmall = await waitFor(async () => {
+    const items = await shareItems6()
+    return items.some((i) => i.type === "message" && i.data?.id === "msg_req_small" && i.data?.metadata?.openshare?.req) ? items : false
+  }, "M6: the reply after the small request lands stamped", 45000)
+  check("M6: a short (small-model) prompt is not captured",
+    !afterSmall.some((i) => i.type === "system_prompt" && i.data.text.includes("titling assistant")) && afterSmall.filter((i) => i.type === "system_prompt").length === 2 && stampOf(afterSmall, "msg_req_small")?.prompt === req3.prompt,
+    `prompts: ${afterSmall.filter((i) => i.type === "system_prompt").length} claimed by previous: ${stampOf(afterSmall, "msg_req_small")?.prompt === req3.prompt}`)
+
+  // M6b: unsharing keeps the captured requests. Sharing the session again
+  // (same host process) creates a NEW share whose re-backfilled replies
+  // keep their stamps, so every saved version those stamps name is
+  // re-delivered with them
+  mock6.store.sessions.get(mock6.SID).metadata = {}
+  mock6.emit(mock6.event("session.metadata.updated", { metadata: {} }))
+  await waitFor(async () => !(await adminShares(WORKER_URL)).some((s) => s.sessionID === mock6.SID), "M6b: share removed on unshare", 45000)
+  mock6.store.sessions.get(mock6.SID).metadata = { ...flag6 }
+  mock6.emit(mock6.event("session.metadata.updated", { metadata: flag6 }))
+  const reshard = await waitFor(async () => {
+    const share = (await adminShares(WORKER_URL)).find((s) => s.sessionID === mock6.SID)
+    if (!share) return false
+    const items = (await (await httpGet(`${WORKER_URL}/api/share/${share.id}/data`)).json()).data ?? []
+    return items.some((i) => i.type === "message" && i.data?.id === "msg_req_3" && i.data?.metadata?.openshare?.req) ? { share, items } : false
+  }, "M6b: the re-share re-stamps the replies", 45000)
+  const promptsB = reshard.items.filter((i) => i.type === "system_prompt")
+  const stampedB = reshard.items.filter((i) => i.type === "message" && i.data?.metadata?.openshare?.req)
+  check("M6b: a re-share re-delivers every saved prompt and tool set the stamps name",
+    reshard.share.id !== first6.id && promptsB.length === 2 && promptsB.some((p) => p.data.text === PROMPT_A) && promptsB.some((p) => p.data.text === PROMPT_B) && reshard.items.some((i) => i.type === "tools") &&
+      stampedB.length === 4 && stampedB.every((m) => promptsB.some((p) => p.data.id === m.data.metadata.openshare.req.prompt)),
+    JSON.stringify({ prompts: promptsB.length, stamped: stampedB.length }))
+  await dispose6?.()
 } catch (error) {
   console.error("SUITE ERROR:", error.message)
   failures.push(`suite-error: ${error.message}`)

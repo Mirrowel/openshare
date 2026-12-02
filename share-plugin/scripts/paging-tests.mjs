@@ -258,6 +258,46 @@ try {
     await req(W, "DELETE", `/api/share/${IDB}`, { body: { secret: SECRETB } })
   } else console.log("  ..  P13 skipped on Bun (its single-response ceiling is 25 MB)")
 
+  // ---- P14 request-capture items: skeleton, path rewriting, tombstone ----
+  // The plugin saves a session's system prompts and tool sets as their own
+  // keyed items; every reader needs them whole (the skeleton), the prompt's
+  // machine paths rewrite like tool paths, and a version tombstone removes
+  // exactly that version.
+  {
+    const R4 = "ses_pg_req_root"
+    const created4 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R4 } })
+    const IDR = created4.json?.id ?? ""
+    const SECRETR = created4.json?.secret ?? ""
+    const PROMPT = "You are a coding agent.\n<env>\n  Working directory: /mock/project\n  Home: /home/mockuser\n  Today's date: Tue Dec 01 2026\n</env>\nAlso see /mock/projects/other and /home/mockuser2/x, which are NOT this folder.\nRules follow."
+    const syncR = (data) => req(W, "POST", `/api/share/${IDR}/sync`, { body: { secret: SECRETR, data, status: "live" } })
+    const seed = await syncR([
+      { type: "session", sessionID: R4, data: { id: R4, title: "req", time: { created: 0 } } },
+      { type: "pmeta", sessionID: R4, data: { directory: "/mock/project", home: "/home/mockuser" } },
+      { type: "system_prompt", sessionID: R4, data: { id: "aaaaaaaaaaaa", text: PROMPT, created: 1 } },
+      { type: "system_prompt", sessionID: R4, data: { id: "bbbbbbbbbbbb", text: "another prompt ".repeat(60), created: 2 } },
+      { type: "tools", sessionID: R4, data: { id: "cccccccccccc", tools: [{ name: "bash", description: "Run a shell command in /mock/project", input: { type: "object" } }], count: 1, created: 3, source: "request" } },
+      { type: "message", sessionID: R4, data: { id: "msg_pg_req_1", type: "assistant", time: { created: 4 }, content: [{ type: "text", text: "reply" }], metadata: { openshare: { req: { prompt: "aaaaaaaaaaaa", tools: "cccccccccccc", params: { temperature: 0.7 } } } } } },
+      { type: "message", sessionID: R4, data: { id: "msg_pg_req_2", type: "assistant", time: { created: 5 }, content: [{ type: "tool", id: "prt_pg_req_read", name: "read", state: { status: "completed", input: { path: "/mock/project/src/app.ts" }, output: [{ type: "text", text: "x" }] } }] } },
+    ])
+    const frame = await req(W, "GET", `/api/share/${IDR}/data?paged=1&budget=first`)
+    const skeleton = frame.json?.index?.skeleton ?? []
+    const prompts = skeleton.filter((i) => i.type === "system_prompt")
+    const toolsItem = skeleton.find((i) => i.type === "tools")
+    const stamped = (frame.json?.data ?? []).find((i) => i.type === "message")
+    ok("P14 request items ride the skeleton of the paged frame", seed.json?.ok === true && frame.status === 200 && prompts.length === 2 && !!toolsItem && stamped?.data?.metadata?.openshare?.req?.prompt === "aaaaaaaaaaaa", JSON.stringify({ seed: seed.json?.ok, status: frame.status, prompts: prompts.length, tools: !!toolsItem }))
+    const text = prompts.find((p) => p.data.id === "aaaaaaaaaaaa")?.data.text ?? ""
+    const toolPath = (frame.json?.data ?? []).find((i) => i.data?.id === "msg_pg_req_2")?.data?.content?.[0]?.state?.input?.path
+    ok("P14 the prompt's machine paths are rewritten like tool paths", text.includes("Working directory: .") && text.includes("Home: ~") && !text.includes("/mock/project\n") && !text.includes("/home/mockuser\n"), JSON.stringify(text.slice(0, 120)))
+    ok("P14 a path is rewritten only at a name boundary", text.includes("/mock/projects/other") && text.includes("/home/mockuser2/x"), JSON.stringify(text.match(/Also see[^\n]*/)?.[0]))
+    ok("P14 a pmeta-only share's tool paths are rewritten too (no inline directory)", toolPath === "src/app.ts", JSON.stringify(toolPath))
+    ok("P14 the tool set passes through as given, its description's paths rewritten like the prompt", toolsItem?.data.tools?.[0]?.name === "bash" && toolsItem?.data.tools[0].input?.type === "object" && toolsItem?.data.source === "request" && toolsItem?.data.tools[0].description === "Run a shell command in .", JSON.stringify(toolsItem?.data.tools?.[0]?.description))
+    const tomb = await syncR([{ type: "system_prompt", del: true, sessionID: R4, data: { id: "bbbbbbbbbbbb" } }])
+    const after = await req(W, "GET", `/api/share/${IDR}/data?paged=1&budget=first`)
+    const promptsAfter = (after.json?.index?.skeleton ?? []).filter((i) => i.type === "system_prompt")
+    ok("P14 a tombstone removes one version and leaves the rest", tomb.json?.ok === true && promptsAfter.length === 1 && promptsAfter[0].data.id === "aaaaaaaaaaaa", JSON.stringify(promptsAfter.map((p) => p.data.id)))
+    await req(W, "DELETE", `/api/share/${IDR}`, { body: { secret: SECRETR } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)

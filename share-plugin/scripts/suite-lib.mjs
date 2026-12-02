@@ -578,7 +578,12 @@ function normalizeItem(item, sandboxRoot) {
   const strip = (value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return
     delete value.time
-    if (value.metadata) delete value.metadata.openshare
+    if (value.metadata) {
+      delete value.metadata.openshare
+      // a message that carried ONLY the plugin's request stamp is otherwise
+      // left with an empty `metadata` the unstamped variant never had
+      if (Object.keys(value.metadata).length === 0) delete value.metadata
+    }
     if ("slug" in value) delete value.slug // random word pair per session
     if ("path" in value && typeof value.path === "string") delete value.path // relative sandbox path per variant
     for (const key of Object.keys(value)) {
@@ -586,6 +591,13 @@ function normalizeItem(item, sandboxRoot) {
     }
   }
   strip(clone)
+  // request-capture items: `id` is a content hash (the system prompt embeds
+  // the per-variant sandbox path), `created` a clock reading. The prompt
+  // text and the tool list themselves still compare.
+  if (clone.type === "system_prompt" || clone.type === "tools") {
+    delete clone.data.id
+    delete clone.data.created
+  }
   if (sandboxRoot) {
     const forms = [sandboxRoot, sandboxRoot.replace(/\\/g, "/")]
     const neutralize = (v) => {
@@ -656,6 +668,15 @@ function diffSummary(a, b) {
   for (const item of la) if (!lb.includes(item)) diffs.push(`only in A: ${item.slice(0, 160)}`)
   for (const item of lb) if (!la.includes(item)) diffs.push(`only in B: ${item.slice(0, 160)}`)
   return diffs.slice(0, 5).join(" | ")
+}
+
+/** True when an item's data carries the session BINDING (server map, write
+ *  secret) under metadata.openshare - the leak the suites guard against.
+ *  The request stamp the plugin writes on assistant messages
+ *  (`metadata.openshare.req`) shares the namespace and is not a binding. */
+export function carriesBinding(item) {
+  const value = item?.data?.metadata?.openshare
+  return !!value && typeof value === "object" && ["servers", "secret", "url", "enabled", "rev", "collided"].some((k) => k in value)
 }
 
 /** Primary share URL from a raw metadata.openshare record — v2 map

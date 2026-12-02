@@ -40,7 +40,8 @@ import {
   SERVE_PORT,
   LLM_PORT,
   PROVIDER,
-} from "./suite-lib.mjs"
+  carriesBinding,
+   } from "./suite-lib.mjs"
 
 const here = (rel) => fileURLToPath(new URL(rel, import.meta.url))
 const ROOT = here("../")
@@ -101,7 +102,7 @@ async function runVariant(variant, suiteDir, servePort) {
     }, `[${variant.name}] share completed`)
 
     // redaction: the binding (with the write secret) must never reach viewers
-    const withBinding = (body.data ?? []).filter((i) => i.data?.metadata && "openshare" in i.data.metadata)
+    const withBinding = (body.data ?? []).filter(carriesBinding)
     if (withBinding.length) throw new Error(`[${variant.name}] metadata binding leaked into share data (${withBinding.length} items)`)
 
     const removed = await httpGet(`${serve.base}/session/${sid}`, { method: "DELETE" })
@@ -193,9 +194,26 @@ try {
     }
     return JSON.stringify(sort(value))
   }
-  const [standalone, pkg, pkgDir] = results.map((r) => stable(r.normalized))
+  // The request-capture items are environment-dependent by nature (the
+  // system prompt lists the host's skills, whose location and set differ
+  // between the variants' sandboxes), so they leave the byte parity and
+  // get a shape check: one prompt, one tool set, the same names everywhere
+  const REQUEST_ITEMS = ["system_prompt", "tools"]
+  const [standalone, pkg, pkgDir] = results.map((r) => stable({ ...r.normalized, items: r.normalized.items.filter((i) => !REQUEST_ITEMS.includes(i.type)) }))
   check("parity: package == standalone", pkg === standalone, diffSummary(standalone, pkg))
   check("parity: package-dir (file:// URL) == standalone", pkgDir === standalone, diffSummary(standalone, pkgDir))
+  const requestShapes = results.map((r) => {
+    const items = r.normalized.items
+    const tools = items.filter((i) => i.type === "tools")
+    return JSON.stringify({
+      prompts: items.filter((i) => i.type === "system_prompt").length,
+      promptChars: items.find((i) => i.type === "system_prompt")?.data?.text?.length > 0,
+      tools: tools.length,
+      source: tools[0]?.data?.source,
+      names: tools[0]?.data?.tools?.map((t) => t.name),
+    })
+  })
+  check("parity: request capture in every variant (one prompt, one registry tool set, same tool names)", requestShapes.length === 3 && requestShapes.every((s) => s === requestShapes[0]) && JSON.parse(requestShapes[0]).prompts === 1 && (JSON.parse(requestShapes[0]).names ?? []).includes("bash"), requestShapes.join(" vs ").slice(0, 300))
 } catch (error) {
   console.error("SUITE ERROR:", error.message)
   failures.push(`suite-error: ${error.message}`)
@@ -327,7 +345,7 @@ try {
 // arrival tiebreaker, no re-claiming, and unpaired when nothing clears
 // the bar (an unanchored card beats a wrong anchor).
 try {
-  const { pairPromptID, promptCoverage } = await import(pathToFileURL(join(here(".."), "dist", "task-pairing.js")).href)
+  const { pairPromptID, promptCoverage, promptChanged } = await import(pathToFileURL(join(here(".."), "dist", "task-pairing.js")).href)
   const PREAMBLE = "You are a subagent spawned by another session.\n"
   const t0 = 1_000_000
   const cands = [
@@ -363,6 +381,26 @@ try {
   const ok2 = c_inline === 1 && c_renamed >= 0.75 && c_pre === 1 && c_shuffle < 0.75
   console.log(`${ok2 ? "PASS" : "FAIL"} task-pairing: line alignment (inline=${c_inline} renamed=${c_renamed.toFixed(2)} preamble=${c_pre} shuffled=${c_shuffle.toFixed(2)})`)
   if (!ok2) failures.push("task-pairing: line alignment")
+
+  // the system-prompt similarity rule: the hosts inject the date into
+  // every request, so date-only drift (and a renamed file or two) reuses
+  // the saved prompt; another agent's prompt is a new item
+  const bigPrompt = Array.from({ length: 600 }, (_, i) => `- Rule ${i + 1}: keep the answer short, verify every assumption before acting, and never edit files outside the project.`).join("\n")
+  const P = (date, rules = bigPrompt) => `You are a coding agent.\n<env>\n  Today's date: ${date}\n</env>\n${rules}`
+  const driftSame = !promptChanged(P("Wed Dec 02 2026"), P("Tue Dec 01 2026"))
+  const driftEdited = !promptChanged(P("Tue Dec 01 2026", bigPrompt.replace("Rule 300:", "Rule three hundred:")), P("Tue Dec 01 2026"))
+  const driftReal = promptChanged(P("Tue Dec 01 2026", "You are the plan agent. " + "Plan carefully and never edit files. ".repeat(400)), P("Tue Dec 01 2026"))
+  const driftExact = !promptChanged(P("Tue Dec 01 2026"), P("Tue Dec 01 2026"))
+  // a block relocated (the host moved a section) is not an edit: the token
+  // pass re-matches it inside the unmatched region
+  const movedRules = [bigPrompt.split("\n")[0], ...bigPrompt.split("\n").slice(200), ...bigPrompt.split("\n").slice(1, 200)].join("\n")
+  const driftMoved = !promptChanged(P("Tue Dec 01 2026", movedRules), P("Tue Dec 01 2026"))
+  const t0d = performance.now()
+  for (let i = 0; i < 20; i++) promptChanged(P(`Tue Dec 0${(i % 9) + 1} 2026`), P("Tue Dec 01 2026"))
+  const perCallMs = (performance.now() - t0d) / 20
+  const ok3 = driftSame && driftEdited && driftReal && driftExact && driftMoved && perCallMs < 20
+  console.log(`${ok3 ? "PASS" : "FAIL"} prompt similarity (date=${driftSame} edited=${driftEdited} real=${driftReal} exact=${driftExact} moved=${driftMoved} ${perCallMs.toFixed(1)}ms/call on a ${bigPrompt.length}-char prompt)`)
+  if (!ok3) failures.push("prompt similarity")
 } catch (e) {
   console.log("FAIL task-pairing unit block:", String(e.message || e))
   failures.push("task-pairing: unit block crashed")

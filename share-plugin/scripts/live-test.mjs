@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { sleep, waitFor, httpGet } from "./suite-lib.mjs"
+import { sleep, waitFor, httpGet, carriesBinding } from "./suite-lib.mjs"
 
 const CI_BUNDLE = fileURLToPath(new URL("../ci/openshare.js", import.meta.url)).replace(/\\/g, "/")
 const PKG_DIR = fileURLToPath(new URL("..", import.meta.url)).replace(/\\/g, "/")
@@ -111,7 +111,7 @@ async function verifyShare(label, shareId, expectSubagent) {
   console.log(`  sessions: ${sessions.length} (children: ${children.length})`)
   if (expectSubagent) check(`${label}: subagent session on the share page`, children.length >= 1)
 
-  const leaked = items.filter((i) => i.data?.metadata && "openshare" in i.data.metadata)
+  const leaked = items.filter(carriesBinding)
   check(`${label}: binding never reaches viewers`, leaked.length === 0)
   return body
 }
