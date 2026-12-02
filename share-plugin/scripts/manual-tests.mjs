@@ -17,6 +17,7 @@
 //                    -> all-mode wins (explicit config beats detection)
 //  S7 no urlFile:    manual mode never writes the urlFile
 
+import { randomBytes } from "node:crypto"
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -806,7 +807,9 @@ try {
   // after FINALIZE_AFTER_MS (4s in the suite) the share settles "interrupted";
   // a completed share is never touched
   {
-    const ws = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/ws?token=${CREATE_TOKEN}`)
+    // the plugin mints the share id and opens the share's own socket
+    const s12id = randomBytes(16).toString("hex")
+    const ws = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${s12id}/ws?role=plugin&token=${CREATE_TOKEN}`)
     const opened = await new Promise((resolve, reject) => {
       ws.addEventListener("open", () => resolve(), { once: true })
       ws.addEventListener("error", () => reject(new Error("S12 ws open failed")), { once: true })

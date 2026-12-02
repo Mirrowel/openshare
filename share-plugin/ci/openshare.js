@@ -586,7 +586,7 @@ function resolveShareMode(cfg, input) {
 // src/core.ts
 import { appendFileSync, existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir } from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join as join2 } from "node:path";
 
 // src/share-settings.ts
@@ -1443,6 +1443,7 @@ function createEngine(deps) {
         socketSeq: 0,
         initTimer: null,
         initWasAttach: false,
+        pendingId: null,
         serverPaused: undefined,
         backoff: 1000,
         backoffResetTimer: null,
@@ -2044,6 +2045,24 @@ function createEngine(deps) {
       signal: AbortSignal.timeout(8000)
     }).catch(() => {});
   };
+  const recreateOnNewSocket = (st, r) => {
+    deleteAbandoned(r);
+    r.shareId = null;
+    r.secret = null;
+    r.ackedRev = 0;
+    r.pendingId = null;
+    r.initWasAttach = false;
+    r.connecting = false;
+    r.wsReady = false;
+    r.intentionalClose = true;
+    r.socketSeq += 1;
+    try {
+      r.ws?.close(4000, "recreate");
+    } catch {}
+    r.ws = null;
+    if (!st.closed)
+      queueConnect(st, r);
+  };
   const queueConnect = (st, r) => {
     if (st.closed || r.connectQueued || r.connecting || r.authBlocked || r.collided)
       return;
@@ -2165,7 +2184,8 @@ function createEngine(deps) {
         return;
       }
       const useFrameAuth = !!token && frameAuthUrls.has(r.url);
-      const ws = new WebSocket(`${wsUrl(r.url)}/api/ws${useFrameAuth ? "" : `?token=${encodeURIComponent(token ?? "")}`}`);
+      const shareId = r.initWasAttach ? r.shareId : r.pendingId ??= randomBytes(16).toString("hex");
+      const ws = new WebSocket(`${wsUrl(r.url)}/api/share/${shareId}/ws?role=plugin${useFrameAuth ? "" : `&token=${encodeURIComponent(token ?? "")}`}`);
       r.ws = ws;
       await new Promise((resolve, reject) => {
         const t = setTimeout(() => reject(new Error("ws open timeout")), 15000);
@@ -2429,23 +2449,20 @@ function createEngine(deps) {
             scheduleReconnect(st, r);
           return;
         }
+        if (/exists/i.test(err) && !r.initWasAttach) {
+          r.pendingId = null;
+          recreateOnNewSocket(st, r);
+          return;
+        }
         logError(`${r.url}: init refused:`, frame.error, "- creating fresh share");
         st.lastError = `init refused: ${frame.error ?? "unknown"}`;
         scheduleBindingWrite(st);
-        deleteAbandoned(r);
-        r.shareId = null;
-        r.secret = null;
-        r.ackedRev = 0;
-        wsSend(r, createInit(st, r));
+        recreateOnNewSocket(st, r);
         return;
       }
       if (r.initWasAttach && typeof frame.rev === "number" && frame.rev < r.ackedRev) {
         logError(`${r.url}: mismatch: worker rev ${frame.rev} < acked ${r.ackedRev} - recreating`);
-        deleteAbandoned(r);
-        r.shareId = null;
-        r.secret = null;
-        r.ackedRev = 0;
-        wsSend(r, createInit(st, r));
+        recreateOnNewSocket(st, r);
         return;
       }
       const wasFanoutCreate = !r.initWasAttach && st.everConnected;
@@ -2457,7 +2474,6 @@ function createEngine(deps) {
       r.ackedRev = frame.rev ?? 0;
       r.wsReady = true;
       r.connecting = false;
-      r.initWasAttach = false;
       r.collided = null;
       if (r.frozenRemote && !frame.error)
         r.frozenRemote = false;

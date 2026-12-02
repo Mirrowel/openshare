@@ -44,7 +44,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { isAbsolute, join } from "node:path"
 import { METADATA_KEY, DEFAULTS, configHomePath, configSourceMap, deleteShareOverrides, loadConfig, resolveShareMode, spoolDirFor, URL_FILE_NONE, resolveServer, saveServerToken, saveShareOverrides, type ShareConfig, type ShareMode, type ServerEntry } from "./config.js"
 import { resolveFor } from "./share-settings.js"
@@ -119,6 +119,10 @@ type RemoteState = {
   socketSeq: number
   initTimer: ReturnType<typeof setTimeout> | null
   initWasAttach: boolean
+  /** the id a CREATE will open its socket on (minted client-side: one
+   * socket per share, on the share's own object, so the id precedes the
+   * connection); dropped when the server refuses it as taken */
+  pendingId: string | null
   /** what this server last reported for the pause gate (init-ok / ack):
    * the engine's gate is the union over remotes - see reconcilePause */
   serverPaused: boolean | undefined
@@ -631,6 +635,7 @@ export function createEngine(deps: EngineDeps): Engine {
         socketSeq: 0,
         initTimer: null,
         initWasAttach: false,
+        pendingId: null,
         serverPaused: undefined,
         backoff: 1000,
         backoffResetTimer: null,
@@ -1405,7 +1410,30 @@ export function createEngine(deps: EngineDeps): Engine {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ secret }),
       signal: AbortSignal.timeout(8000),
-    }).catch(() => {})
+      }).catch(() => {})
+  }
+
+  /** Replace this remote's share with a fresh one on a NEW socket: the
+   * share id is bound to its object, so a create can never ride the
+   * socket of the share it replaces. Abandons the old husk when we still
+   * hold its secret (nothing to abandon on a refused create), then lets
+   * the connect queue mint an id and open. */
+  const recreateOnNewSocket = (st: SessionState, r: RemoteState) => {
+    deleteAbandoned(r)
+    r.shareId = null
+    r.secret = null
+    r.ackedRev = 0
+    r.pendingId = null
+    r.initWasAttach = false
+    r.connecting = false
+    r.wsReady = false
+    r.intentionalClose = true
+    r.socketSeq += 1 // the old socket's frames are dead from here
+    try {
+      r.ws?.close(4000, "recreate")
+    } catch {}
+    r.ws = null
+    if (!st.closed) queueConnect(st, r)
   }
 
   /** Single-flight connect queuing: multiple paths (activation, event
@@ -1559,7 +1587,11 @@ export function createEngine(deps: EngineDeps): Engine {
       // rides the socket in order — the server sets its identity before
       // our init arrives. Old servers fall back to ?token=.
       const useFrameAuth = !!token && frameAuthUrls.has(r.url)
-      const ws = new WebSocket(`${wsUrl(r.url)}/api/ws${useFrameAuth ? "" : `?token=${encodeURIComponent(token ?? "")}`}`)
+      // the share id is ours to mint: a create opens ITS socket (one
+      // socket per share, on the share's own object), so the id exists
+      // before the connection does
+      const shareId = r.initWasAttach ? r.shareId : (r.pendingId ??= randomBytes(16).toString("hex"))
+      const ws = new WebSocket(`${wsUrl(r.url)}/api/share/${shareId}/ws?role=plugin${useFrameAuth ? "" : `&token=${encodeURIComponent(token ?? "")}`}`)
       r.ws = ws
       await new Promise((resolve, reject) => {
         const t = setTimeout(() => reject(new Error("ws open timeout")), 15000)
@@ -1885,14 +1917,17 @@ export function createEngine(deps: EngineDeps): Engine {
           if (!st.closed) scheduleReconnect(st, r)
           return
         }
+        if (/exists/i.test(err) && !r.initWasAttach) {
+          // our minted id is taken (collision, or a takeover attempt the
+          // server refused): mint another, on a new socket
+          r.pendingId = null
+          recreateOnNewSocket(st, r)
+          return
+        }
         logError(`${r.url}: init refused:`, frame.error, "- creating fresh share")
         st.lastError = `init refused: ${frame.error ?? "unknown"}`
         scheduleBindingWrite(st)
-        deleteAbandoned(r)
-        r.shareId = null
-        r.secret = null
-        r.ackedRev = 0
-        wsSend(r, createInit(st, r))
+        recreateOnNewSocket(st, r)
         return
       }
       if (r.initWasAttach && typeof frame.rev === "number" && frame.rev < r.ackedRev) {
@@ -1900,11 +1935,7 @@ export function createEngine(deps: EngineDeps): Engine {
         // legitimately starts at rev 0, and misreading that as data loss
         // spawns a fresh husk)
         logError(`${r.url}: mismatch: worker rev ${frame.rev} < acked ${r.ackedRev} - recreating`)
-        deleteAbandoned(r)
-        r.shareId = null
-        r.secret = null
-        r.ackedRev = 0
-        wsSend(r, createInit(st, r))
+        recreateOnNewSocket(st, r)
         return
       }
       const wasFanoutCreate = !r.initWasAttach && st.everConnected
@@ -1915,7 +1946,9 @@ export function createEngine(deps: EngineDeps): Engine {
       r.ackedRev = (frame.rev as number) ?? 0
       r.wsReady = true
       r.connecting = false
-      r.initWasAttach = false
+      // initWasAttach stays for the socket's life: it says whether THIS
+      // socket was opened for an attach, which is what separates an
+      // opts re-sync from a server joining a live session (fan-out)
       r.collided = null
       // a successful handshake proves write access: an admin unfreeze
       // revives the remote from here (frozenRemote is otherwise sticky)
@@ -2100,8 +2133,8 @@ export function createEngine(deps: EngineDeps): Engine {
         }
       }
       logError(`${r.url}: worker refused frame:`, JSON.stringify(frame).slice(0, 200))
-      // the control socket lost its attach state (worker-side eviction of
-      // the control DO): force a reconnect — init attach replays pending
+      // the socket lost its handshake (worker-side eviction of the share
+      // object): force a reconnect — init attach replays pending
       if (frame.op === "error" && r.wsReady && !st.closed) {
         r.wsReady = false
         try {
@@ -2179,9 +2212,9 @@ export function createEngine(deps: EngineDeps): Engine {
         r.pending.push(cf)
         spoolAppend(st, r, cf)
       }
-      // never send syncs before the init ack: the worker's per-socket
-      // ControlDO has no attach until OUR init completes, and a racing
-      // sync dies as "unknown op", losing whole turns on post-drop
+      // never send syncs before the init ack: the share object knows
+      // nothing of this socket until OUR init completes, and a racing
+      // sync dies as "not attached", losing whole turns on post-drop
       // reconnects. The init-ok handler flushes pending itself.
       // PAUSED sessions stop here: pending+spool keep accumulating, no
       // frame leaves the machine until the pause clears (then drainRemotes).
@@ -3196,7 +3229,7 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       // wsReady delete only when THIS remote still owns a share: a stray
       // child teardown clears shareId after adopting into the parent, and
-      // the ControlDO's server-side attach would then delete the very
+      // the share's server-side delete would then remove the very
       // share the parent just inherited.
       if (r.wsReady && r.shareId) {
         wsSend(r, { op: "delete" })

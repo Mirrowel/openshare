@@ -12,8 +12,8 @@
 //   HTTP: POST /api/share/<hex> (create), /api/share/:id/sync|/auth,
 //         GET /api/share/:id/data, DELETE /api/share/:id, /health,
 //         /branding, /api/enroll, /api/me*, /api/token*, /api/admin/*
-//   WS:   /api/ws?token= (plugin control: init create/attach, sync, delete)
-//         /api/share/:id/ws (viewer: frame pushes)
+//   WS:   /api/share/:id/ws?role=plugin (plugin: init create/attach, sync, delete;
+//         the socket is the plugin's presence), /api/share/:id/ws (viewer: frame pushes)
 //
 // Env: PORT (8787), CREATE_TOKEN (root admin + legacy creates — REQUIRED
 // for admin), AUTH_MODE (private|public), MAX_TTL_DAYS, policy vars
@@ -502,8 +502,11 @@ function makeAuth(login: string, password: string) {
   })
 }
 
-async function createShare(sessionID: string, ttlHours: number, ownerId: string | null, authLogin: string, authPassword: string, custom: Record<string, string> = {}, creatorTokenId: string | null = null, title = "", paused = false): Promise<{ id: string; secret: string }> {
-  const id = randomId()
+/** Create a share. `id` is the plugin's own mint on the socket path
+ * (worker parity): a taken id is refused, never re-initialized over
+ * stored items. Returns null when the id exists. */
+async function createShare(sessionID: string, ttlHours: number, ownerId: string | null, authLogin: string, authPassword: string, custom: Record<string, string> = {}, creatorTokenId: string | null = null, title = "", paused = false, id: string = randomId()): Promise<{ id: string; secret: string } | null> {
+  if (q.share(id)) return null
   const secret = randomId() + randomId()
   // hash BEFORE the insert: a viewer logging in the instant the create
   // returns must not race the credentials (worker parity - the DO awaits
@@ -590,8 +593,10 @@ function setsPublicView(sets: Record<string, TokenSet> | undefined): Record<stri
 
 /** Write gate parity: owner token (ownerId resolved server-side), root, or
  * the per-share secret — while the owner is in good standing. */
-function writeGate(share: ShareRow, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null }): "" | "forbidden" | "frozen" {
+function writeGate(share: ShareRow, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null; viaSocket?: boolean }): "" | "forbidden" | "frozen" {
   if (body.root === true) return ""
+  // an attached plugin socket passed this gate at its handshake (worker parity)
+  if (body.viaSocket) return share.frozen ? "frozen" : ""
   if (body.secret && body.secret === share.secret) return share.frozen ? "frozen" : ""
   if (body.ownerId && share.ownerId && body.ownerId === share.ownerId) {
     if (share.frozen) return "frozen"
@@ -637,7 +642,7 @@ function fitItem<T>(it: T): T {
   return clone as T
 }
 
-function applySync(shareId: string, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null; data?: unknown[]; status?: string }): { status: number; body: Record<string, unknown> } {
+function applySync(shareId: string, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null; viaSocket?: boolean; data?: unknown[]; status?: string }): { status: number; body: Record<string, unknown> } {
   const share = q.share(shareId)
   if (!share) return { status: 404, body: { ok: false, error: "share not found" } }
   const gate = writeGate(share, body)
@@ -2006,177 +2011,183 @@ async function staticOr404(req: Request, url: URL): Promise<Response> {
 
 // --- websockets -----------------------------------------------------------------
 
-type ControlData = {
-  kind: "control"
+// --- websockets -----------------------------------------------------------------
+
+/** The plugin's data socket (worker parity): one per share. Per-socket
+ * state lives in Bun's `data`; frames run one at a time per socket, so the
+ * handshake's auth round-trips finish before the first sync is gated. */
+type PluginData = {
+  kind: "plugin"
+  shareId: string
   token: string
-  attachId?: string
-  attachSecret?: string
-  attachOwner?: string | null
-  attachRoot?: boolean
-  attachTokenId?: string | null
-  attachTokenKind?: string | null
-  earlySyncs: Frame[]
-  /** bytes buffered in earlySyncs (the count cap alone admits a whole backfill) */
-  earlyBytes: number
+  /** handshake completed: ident authorizes sync/delete on this share */
+  a: boolean
+  ident: { ownerId: string | null; root: boolean; tokenId: string | null; tokenKind: string | null }
+  checkedAt: number
+  chain: Promise<unknown>
 }
 type ViewerData = { kind: "viewer"; shareId: string; since?: string; delta?: string; paged?: string }
-type WsData = ControlData | ViewerData
+type WsData = PluginData | ViewerData
 
-async function controlMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
-  const data = ws.data as ControlData
+type PluginIdent = PluginData["ident"]
+
+/** Every plugin socket per share: presence (finalize stands down while one
+ * is attached) and the viewer-aware cadence's signal path. */
+const pluginSockets = new Map<string, Set<Bun.WebSocket<WsData>>>()
+const pluginAttached = (shareId: string, except?: Bun.WebSocket<WsData>) => {
+  for (const ws of pluginSockets.get(shareId) ?? []) {
+    if (ws !== except && (ws.data as PluginData).a) return true
+  }
+  return false
+}
+const otherPluginSockets = (shareId: string, except: Bun.WebSocket<WsData>) =>
+  [...(pluginSockets.get(shareId) ?? [])].filter((ws) => ws !== except && (ws.data as PluginData).a)
+
+/** The plugin's last socket closed without a goodbye: arm the finalize
+ * clock (a second attached socket - a reconnect racing its predecessor's
+ * close - keeps the share live). */
+function pluginGone(shareId: string, except: Bun.WebSocket<WsData>) {
+  if (pluginAttached(shareId, except)) return
+  const share = q.share(shareId)
+  if (!share || share.status !== "live") return
+  const after = resolvePolicy().finalizeAfterMs
+  if (after <= 0 || share.finalizeAt) return
+  db.query("UPDATE shares SET finalizeAt = ? WHERE id = ?").run(Date.now() + after, shareId)
+}
+
+async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Frame, send: (obj: unknown) => void) {
+  if (frame.create) {
+    const createBody = frame.create as Record<string, unknown>
+    // the id is the plugin's choice: a taken id is a collision, never a
+    // re-initialize over stored items
+    if (q.share(data.shareId)) {
+      send({ op: "init", ok: false, error: "share exists" })
+      try { ws.close(4009, "exists") } catch {}
+      return
+    }
+    const chk = await createCheck(data.token, createBody.set)
+    if (!chk.ok) return send({ op: "init", ok: false, error: chk.error })
+    // B4 Class A: provisioned set overrides client values
+    if (chk.setA) {
+      if (chk.setA.authLogin !== undefined) { createBody.authLogin = chk.setA.authLogin; createBody.authPassword = chk.setA.authPassword ?? "" }
+      if (chk.setA.ttlHours !== undefined) createBody.ttlHours = chk.setA.ttlHours
+    }
+    // explicit ttlHours wins (legacy ttlDays converts); else default
+    const ttlHours = clampTtlHours(ttlHoursFrom(createBody) ?? (chk.defaultTtlHours || undefined), chk.ttlMaxHours ?? 0)
+    const created = await createShare(String(createBody.sessionID ?? ""), ttlHours, chk.userId ?? null, String(createBody.authLogin ?? ""), String(createBody.authPassword ?? ""), normCustom(createBody.meta), chk.tokenId ?? null, typeof createBody.title === "string" ? createBody.title : "", createBody.paused === true, data.shareId)
+    if (!created) return send({ op: "init", ok: false, error: "share exists" })
+    const { id, secret } = created
+    data.a = true
+    data.ident = { ownerId: chk.userId ?? null, root: chk.kind === "root", tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
+    data.checkedAt = Date.now()
+    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword })
+  }
+  if (frame.attach) {
+    const attach = frame.attach as Record<string, unknown>
+    const share = q.share(String(attach.id ?? ""))
+    if (!share) return send({ op: "init", ok: false, error: "share not found" })
+    // owner-token control: the socket's bearer may own the share even
+    // without the secret; root administers everything
+    const chk = await checkToken(data.token)
+    const ownerId = chk.kind === "user" ? chk.userId : null
+    const root = chk.kind === "root"
+    const tokenId = chk.kind === "user" ? chk.tokenId : null
+    const tokenKind = chk.kind === "user" ? chk.tokenKind : null
+    const gate = writeGate(share, { secret: attach.secret, ownerId, root, tokenId, tokenKind })
+    if (gate) return send({ op: "init", ok: false, error: gate })
+    data.a = true
+    data.ident = { ownerId, root, tokenId, tokenKind }
+    data.checkedAt = Date.now()
+    // attach = the plugin is actively here: cancel finalize, note the
+    // contact, and keep TTL from expiring under a live-but-quiet session
+    db.query("UPDATE shares SET pluginSeen = ?, lastActive = ?, finalizeAt = NULL WHERE id = ?").run(Date.now(), Date.now(), share.id)
+    // resume retroactively applies/updates/clears the read gate (worker parity).
+    // The plugin sends BOTH fields on EVERY attach — only rotate when the
+    // credentials actually CHANGED (an unconditional re-hash logged every
+    // viewer out on each turn-mode reconnect)
+    if (attach.authLogin !== undefined && attach.authPassword !== undefined) {
+      const wantAuth = attach.authLogin && attach.authPassword
+      let sameAuth = false
+      if (wantAuth && share.auth) {
+        const auth = JSON.parse(share.auth) as { salt: string; loginHash: string; passHash: string }
+        sameAuth = auth.loginHash === await pbkdf2(String(attach.authLogin), auth.salt)
+          && auth.passHash === await pbkdf2(String(attach.authPassword), auth.salt)
+      }
+      if (wantAuth && !sameAuth) {
+        db.query("UPDATE shares SET auth = ?, tokens = ?, attempts = ? WHERE id = ?")
+          .run(await makeAuth(String(attach.authLogin), String(attach.authPassword)), "[]", JSON.stringify({ ips: {}, total: 0, lockUntil: 0 }), share.id)
+        console.log("[attach] auth updated, tokens rotated")
+      } else if (!wantAuth && share.auth) {
+        db.query("UPDATE shares SET auth = NULL WHERE id = ?").run(share.id)
+        console.log("[attach] auth removed (owner action)")
+      }
+    }
+    // explicit per-session TTL override changing mid-life: clamp like
+    // create (server cap + the token's maxTtlDays), then rebase the
+    // sweeper deadline (worker parity)
+    const attachTtlH = ttlHoursFrom(attach)
+    if (attachTtlH !== undefined) {
+      // chk (from /check) already carries the token's maxTtlDays - a
+      // create-check here would burn a daily-create slot
+      const ttlH = clampTtlHours(attachTtlH, chk.kind === "user" ? ((JSON.parse(chk.token.limits).maxTtlHours || 0) || Math.floor((JSON.parse(chk.token.limits).maxTtlDays || 0) * 24)) : 0)
+      db.query("UPDATE shares SET ttlHours = ?, ttlDays = ? WHERE id = ?").run(ttlH, Math.ceil(ttlH / 24), share.id)
+      console.log("[attach] ttl updated to", ttlH, "hours")
+    }
+    const updated = q.share(share.id)!
+    // no `data` payload (worker parity): the plugin backfills from the
+    // host and ignores attach data
+    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused })
+  }
+  send({ op: "init", ok: false, error: "init needs create|attach" })
+}
+
+function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
+  const data = ws.data as PluginData
   const send = (obj: unknown) => { try { ws.send(JSON.stringify(obj)) } catch {} }
-  try {
+  const run = async () => {
     // message-size cap before parse: a hostile socket posting a huge
     // frame must not burn CPU on the parse (engine WS chunks at ~512KB)
     if (String(raw).length > 8_000_000) return send({ op: "error", error: "payload too large" })
     const frame = JSON.parse(String(raw)) as Frame
-    // frame auth: /health advertises frameAuth — the plugin can keep the
-    // token out of the query string (proxy logs) by sending it as the
-    // first frame. The ?token= upgrade param still works (old plugins).
+    // frame auth: the token rides the socket instead of the query string
     if (frame.op === "auth") {
       data.token = typeof frame.token === "string" ? frame.token : ""
       return send({ op: "authed", ok: true })
     }
     if (frame.op === "init") {
-      if (frame.create) {
-        const createBody = frame.create as Record<string, unknown>
-        const chk = await createCheck(data.token, createBody.set)
-        if (!chk.ok) return send({ op: "init", ok: false, error: chk.error })
-        // B4 Class A: provisioned set overrides client values
-        if (chk.setA) {
-          if (chk.setA.authLogin !== undefined) { createBody.authLogin = chk.setA.authLogin; createBody.authPassword = chk.setA.authPassword ?? "" }
-          if (chk.setA.ttlHours !== undefined) createBody.ttlHours = chk.setA.ttlHours
+      // revocation latency (worker parity): re-validate the bearer every
+      // 5 minutes on ESTABLISHED sockets; the first exchange authenticates
+      // and answers itself
+      if (data.a && data.token && Date.now() - data.checkedAt > 300000) {
+        data.checkedAt = Date.now()
+        if (data.token !== CREATE_TOKEN && (await checkToken(data.token)).kind !== "user") {
+          send({ op: "error", error: "token no longer valid" })
+          try { ws.close(4003, "token invalid") } catch {}
+          return
         }
-        // explicit ttlHours wins (legacy ttlDays converts); else default
-        const ttlHours = clampTtlHours(ttlHoursFrom(createBody) ?? (chk.defaultTtlHours || undefined), chk.ttlMaxHours ?? 0)
-        const { id, secret } = await createShare(String(createBody.sessionID ?? ""), ttlHours, chk.userId ?? null, String(createBody.authLogin ?? ""), String(createBody.authPassword ?? ""), normCustom(createBody.meta), chk.tokenId ?? null, typeof createBody.title === "string" ? createBody.title : "", createBody.paused === true)
-        data.attachId = id
-        data.attachSecret = secret
-        data.attachOwner = chk.userId ?? null
-        data.attachTokenId = chk.tokenId ?? null
-        data.attachTokenKind = chk.tokenKind ?? null
-        for (const early of data.earlySyncs) {
-          // WS sync frames carry `items`; the HTTP apply path takes `data`
-          const r = applySync(id, { secret, ownerId: data.attachOwner, root: false, tokenId: data.attachTokenId, tokenKind: data.attachTokenKind, data: early.items ?? [], status: early.status })
-          send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: (early as Frame).seq })
-        }
-        data.earlySyncs = []
-        data.earlyBytes = 0
-        return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!(frame.create as Record<string, unknown>).authLogin && !!(frame.create as Record<string, unknown>).authPassword })
       }
-      if (frame.attach) {
-        const share = q.share(String((frame.attach as Record<string, unknown>).id ?? ""))
-        if (!share) return send({ op: "init", ok: false, error: "share not found" })
-        // owner-token control: the socket's bearer may own the share even
-        // without the secret; root administers everything
-        const chk = await checkToken(data.token)
-        const ownerId = chk.kind === "user" ? chk.userId : null
-        const root = chk.kind === "root"
-        const tokenId = chk.kind === "user" ? chk.tokenId : null
-        const tokenKind = chk.kind === "user" ? chk.tokenKind : null
-        const gate = writeGate(share, { secret: (frame.attach as Record<string, unknown>).secret, ownerId, root, tokenId, tokenKind })
-        if (gate) return send({ op: "init", ok: false, error: gate })
-        data.attachId = share.id
-        data.attachSecret = String((frame.attach as Record<string, unknown>).secret ?? "")
-        data.attachOwner = ownerId
-        data.attachRoot = root
-        data.attachTokenId = tokenId
-        data.attachTokenKind = tokenKind
-        // attach = the plugin is actively here: cancel finalize, note the
-        // contact, and keep TTL from expiring under a live-but-quiet session
-        db.query("UPDATE shares SET pluginSeen = ?, lastActive = ?, finalizeAt = NULL WHERE id = ?").run(Date.now(), Date.now(), share.id)
-        // resume retroactively applies/updates/clears the read gate (worker parity).
-        // The plugin sends BOTH fields on EVERY attach — only rotate when the
-        // credentials actually CHANGED (an unconditional re-hash logged every
-        // viewer out on each turn-mode reconnect)
-        const attach = frame.attach as Record<string, unknown>
-        if (attach.authLogin !== undefined && attach.authPassword !== undefined) {
-          const wantAuth = attach.authLogin && attach.authPassword
-          let sameAuth = false
-          if (wantAuth && share.auth) {
-            const auth = JSON.parse(share.auth) as { salt: string; loginHash: string; passHash: string }
-            sameAuth = auth.loginHash === await pbkdf2(String(attach.authLogin), auth.salt)
-              && auth.passHash === await pbkdf2(String(attach.authPassword), auth.salt)
-          }
-          if (wantAuth && !sameAuth) {
-            db.query("UPDATE shares SET auth = ?, tokens = ?, attempts = ? WHERE id = ?")
-              .run(await makeAuth(String(attach.authLogin), String(attach.authPassword)), "[]", JSON.stringify({ ips: {}, total: 0, lockUntil: 0 }), share.id)
-            console.log("[attach] auth updated, tokens rotated")
-          } else if (!wantAuth && share.auth) {
-            db.query("UPDATE shares SET auth = NULL WHERE id = ?").run(share.id)
-            console.log("[attach] auth removed (owner action)")
-          }
-        }
-        // explicit per-session TTL override changing mid-life: clamp like
-        // create (server cap + the token's maxTtlDays), then rebase the
-        // sweeper deadline (worker parity)
-        const attachTtlH = ttlHoursFrom(attach)
-        if (attachTtlH !== undefined) {
-          // chk (from /check) already carries the token's maxTtlDays - a
-          // create-check here would burn a daily-create slot
-          const ttlH = clampTtlHours(attachTtlH, chk.kind === "user" ? ((JSON.parse(chk.token.limits).maxTtlHours || 0) || Math.floor((JSON.parse(chk.token.limits).maxTtlDays || 0) * 24)) : 0)
-          db.query("UPDATE shares SET ttlHours = ?, ttlDays = ? WHERE id = ?").run(ttlH, Math.ceil(ttlH / 24), share.id)
-          console.log("[attach] ttl updated to", ttlH, "hours")
-        }
-        const updated = q.share(share.id)!
-        for (const early of data.earlySyncs) {
-          const r = applySync(share.id, { secret: data.attachSecret, ownerId, root, tokenId: data.attachTokenId, tokenKind: data.attachTokenKind, data: early.items ?? [], status: early.status })
-          send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: (early as Frame).seq })
-        }
-        data.earlySyncs = []
-        data.earlyBytes = 0
-        // no `data` payload (worker parity): the plugin backfills from the
-        // host and ignores attach data
-        return send({ op: "init", ok: true, id: share.id, secret: data.attachSecret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused })
-      }
-      return send({ op: "init", ok: false, error: "init needs create|attach" })
+      return pluginInit(ws, data, frame, send)
+    }
+    if (!data.a) {
+      // no handshake on this socket: an init refusal must reach the plugin
+      // as init ok:false, everything else as a nack it can classify
+      return send(frame.op === "sync" ? { op: "nack", ok: false, error: "not attached", seq: frame.seq } : { op: "error", error: "not attached" })
     }
     if (frame.op === "sync") {
-      if (!data.attachId) {
-        // buffer while init is in flight; a huge cap (frames are chunk-
-        // sized client-side) with an error-and-close valve so a burst can
-        // never be silently dropped. A byte budget beside the count
-        // (worker parity): 1000 chunk-sized frames would hold a whole
-        // backfill in memory long before the count trips
-        const frameBytes = String(raw).length
-        if (data.earlySyncs.length < 1000 && data.earlyBytes + frameBytes < 8_000_000) {
-          data.earlySyncs.push(frame)
-          data.earlyBytes += frameBytes
-        } else {
-          send({ op: "error", error: "early-sync buffer full" })
-          try { ws.close(4004, "early-sync overflow") } catch {}
-        }
-        return
-      }
       // WS sync frames carry `items`; the HTTP apply path takes `data`
-      const r = applySync(data.attachId, { secret: data.attachSecret, ownerId: data.attachOwner, root: data.attachRoot, tokenId: data.attachTokenId, tokenKind: data.attachTokenKind, data: frame.items ?? [], status: frame.status })
+      const r = applySync(data.shareId, { ...data.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
       // echo the client frame seq: the plugin clears pending per-chunk
       return send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: frame.seq })
     }
-    if (frame.op === "delete" && data.attachId) {
-      const share = q.share(data.attachId)
-      if (share) {
-        const gate = writeGate(share, { secret: data.attachSecret, ownerId: data.attachOwner, root: data.attachRoot, tokenId: data.attachTokenId, tokenKind: data.attachTokenKind })
-        if (!gate) removeShare(data.attachId)
-      }
-      data.attachId = undefined
-      data.attachSecret = undefined
+    if (frame.op === "delete") {
+      const share = q.share(data.shareId)
+      if (share && !writeGate(share, { ...data.ident, viaSocket: true })) removeShare(data.shareId)
+      data.a = false
       return send({ op: "deleted" })
     }
     send({ op: "error", error: "unknown op" })
-  } catch (e) {
-    send({ op: "error", error: (e as Error)?.message || String(e) })
   }
-}
-
-function controlClose(ws: Bun.WebSocket<WsData>) {
-  const data = ws.data as ControlData
-  if (!data.attachId) return
-  const share = q.share(data.attachId)
-  if (!share || share.status !== "live") return
-  const after = resolvePolicy().finalizeAfterMs
-  if (after <= 0) return
-  db.query("UPDATE shares SET finalizeAt = ? WHERE id = ?").run(Date.now() + after, data.attachId)
+  data.chain = data.chain.then(run).catch((e) => send({ op: "error", error: (e as Error)?.message || String(e) }))
 }
 
 // --- sweeper (TTL + finalize backstop) --------------------------------------------
@@ -2190,6 +2201,8 @@ setInterval(() => {
     for (const r of overdue) {
       const share = q.share(r.id)!
       if (share.paused) continue
+      // an attached plugin socket is alive whatever pluginSeen says
+      if (pluginAttached(r.id)) continue
       if ((share.pluginSeen ?? share.createdAt) + resolvePolicy().finalizeAfterMs > now) continue
       db.query("UPDATE shares SET status = 'interrupted', rev = rev + 1, finalizeAt = NULL WHERE id = ?").run(r.id)
       broadcast(r.id, { op: "frame", status: "interrupted", rev: share.rev + 1, items: [] })
@@ -2231,13 +2244,13 @@ const server = Bun.serve<WsData>({
   port: PORT,
   fetch(req, srv) {
     const url = new URL(req.url)
-    if (url.pathname === "/api/ws") {
-      const token = bearer(req) || url.searchParams.get("token") || ""
-      if (srv.upgrade(req, { data: { kind: "control", token, earlySyncs: [], earlyBytes: 0 } satisfies ControlData })) return
-      return new Response("upgrade failed", { status: 400 })
-    }
     const wm = url.pathname.match(/^\/api\/share\/([0-9a-f]+)\/ws$/)
     if (wm && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      if (url.searchParams.get("role") === "plugin") {
+        // the plugin's socket: no share yet on a create, so no auth precheck
+        if (srv.upgrade(req, { data: { kind: "plugin", shareId: wm[1], token: bearer(req) || url.searchParams.get("token") || "", a: false, ident: { ownerId: null, root: false, tokenId: null, tokenKind: null }, checkedAt: 0, chain: Promise.resolve() } satisfies PluginData })) return
+        return new Response("upgrade failed", { status: 400 })
+      }
       return httpHandler(req).then((res) => {
         if (res.status !== 200) return res
         if (srv.upgrade(req, { data: { kind: "viewer", shareId: wm[1], since: url.searchParams.get("since") ?? undefined, delta: url.searchParams.get("delta") ?? undefined, paged: url.searchParams.get("paged") ?? undefined } satisfies ViewerData })) return
@@ -2248,6 +2261,12 @@ const server = Bun.serve<WsData>({
   },
   websocket: {
     open(ws) {
+      if (ws.data.kind === "plugin") {
+        let set = pluginSockets.get(ws.data.shareId)
+        if (!set) pluginSockets.set(ws.data.shareId, (set = new Set()))
+        set.add(ws)
+        return
+      }
       if (ws.data.kind === "viewer") {
         let set = viewers.get(ws.data.shareId)
         if (!set) viewers.set(ws.data.shareId, (set = new Set()))
@@ -2315,12 +2334,16 @@ const server = Bun.serve<WsData>({
       }
     },
     message(ws, raw) {
-      if (ws.data.kind === "control") return controlMessage(ws, raw)
+      if (ws.data.kind === "plugin") return pluginMessage(ws, raw)
       // viewer sockets are server-push only (parity with the worker)
     },
     close(ws) {
-      if (ws.data.kind === "viewer") viewers.get(ws.data.shareId)?.delete(ws)
-      else controlClose(ws)
+      if (ws.data.kind === "plugin") {
+        pluginSockets.get(ws.data.shareId)?.delete(ws)
+        if (ws.data.a) pluginGone(ws.data.shareId, ws)
+        return
+      }
+      viewers.get(ws.data.shareId)?.delete(ws)
     },
   },
 })

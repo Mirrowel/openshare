@@ -13,7 +13,10 @@
 //   WebSocket (primary):
 //     viewer:  GET /api/share/:id/ws — hibernating; auth cookie checked;
 //              pushes {op:"frame", status, rev, items} after every sync
-//     plugin:  GET /api/ws?token=<CREATE_TOKEN> — one socket per process:
+//     plugin:  GET /api/share/:id/ws?role=plugin[&token=<CREATE_TOKEN>] (or
+//              {op:"auth", token} as the first frame) - one socket per
+//              share, on the share's own object; the plugin mints the id
+//              (32 hex) before connecting:
 //              init create {sessionID, ttlHours? (legacy ttlDays), authLogin?, authPassword?}
 //              init attach {id, secret, authLogin?, authPassword?}
 //                 (attach with empty auth values REMOVES the read gate)
@@ -425,24 +428,19 @@ export default {
         })
       }
 
-      // ---- plugin control socket: forward the upgrade into a fresh DO ----
-      // The token may arrive as an authorization header (preferred — undici
-      // WS can't set headers, so the plugin also uses ?token=) or as the
-      // FIRST frame after open ({op:"auth", token}) when /health advertised
-      // frameAuth; the ControlDO handles both.
-      if (path === "/api/ws") {
-        const token = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? url.searchParams.get("token") ?? ""
-        const fwd = new Request(url.origin + "/control-ws?token=" + encodeURIComponent(token), req)
-        return env.SHARE_CONTROL.get(env.SHARE_CONTROL.newUniqueId()).fetch(fwd)
-      }
-
-      // ---- viewer socket: forward the upgrade into the ShareDO ----
+      // ---- sockets: forward the upgrade into the ShareDO ----
       const wm = path.match(/^\/api\/share\/([0-9a-f]{32})\/ws$/)
       if (wm && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
         // preserve the query (?since= handshake): the URL argument of
         // new Request REPLACES the original URL, so a bare https://do/ws
         // silently dropped since and forced a full first frame
-        return shareStub(env, wm[1]).fetch(new Request(`https://do/ws${url.search}`, req))
+        let search = url.search
+        if (url.searchParams.get("role") === "plugin" && !url.searchParams.has("token")) {
+          // undici's WS cannot set headers, so the bearer rides the query
+          const token = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
+          if (token) search += (search ? "&" : "?") + "token=" + encodeURIComponent(token)
+        }
+        return shareStub(env, wm[1]).fetch(new Request(`https://do/ws${search}`, req))
       }
 
       const am = path.match(/^\/api\/share\/([0-9a-f]{32})\/auth$/)
@@ -720,7 +718,7 @@ async function sha256hex(s) {
 }
 
 // All identity logic lives in the singleton AuthDO; HTTP routes and the
-// ControlDO talk to it through this tiny RPC. Never throws — a failed
+// plugin socket talk to it through this tiny RPC. Never throws — a failed
 // call degrades to a 500 body the caller can surface.
 async function authCall(env, route, body) {
   try {
@@ -837,360 +835,8 @@ async function pbkdf2(value, salt) {
 }
 
 // ---------------------------------------------------------------------------
-// ControlDO — one per plugin socket. Owns create/attach + forwards syncs.
-// ---------------------------------------------------------------------------
-export class ControlDO {
-  constructor(state, env) {
-    this.state = state
-    this.env = env
-    this.attachId = undefined
-    this.attachSecret = undefined
-    this.attachOwner = null
-    this.attachRoot = false
-    this.attachTokenId = null
-    this.attachTokenKind = null
-    this.token = ""
-    this.earlySyncs = [] // syncs that raced init (each webSocketMessage runs concurrently)
-    this.earlyBytes = 0 // byte budget beside the count cap (OOM guard)
-    this.initSeen = false // first exchange (init/attach) authenticates itself; revalidation is for long-lived sockets
-  }
-
-  async fetch(req) {
-    const url = new URL(req.url)
-    if (url.pathname === "/control-ws" && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
-      this.token = url.searchParams.get("token") ?? ""
-      const pair = new WebSocketPair()
-      this.state.acceptWebSocket(pair[1], ["control"])
-      return new Response(null, { status: 101, webSocket: pair[0] })
-    }
-    return new Response("nf", { status: 404 })
-  }
-
-  // Hibernation: workerd evicts this DO between socket messages and
-  // re-creates the class instance, so in-memory attachId does not survive.
-  // Restore it from storage before handling any frame; otherwise a
-  // post-eviction sync lands in "unknown op" and the share stalls on
-  // "live" with data loss mid-session.
-  async restoreAttach() {
-    if (this.attachId !== undefined) return
-    try {
-      const saved = await this.state.storage.get("attach")
-      if (saved) {
-        this.attachId = saved.id
-        this.attachSecret = saved.secret
-        this.attachOwner = saved.ownerId ?? null
-        this.attachRoot = !!saved.root
-        this.attachTokenId = saved.tokenId ?? null
-        this.attachTokenKind = saved.tokenKind ?? null
-      }
-    } catch {}
-  }
-
-  /** AuthDO RPC from inside the socket lifecycle. */
-  async authCall(route, body) {
-    const r = await this.env.AUTH_DO.get(this.env.AUTH_DO.idFromName("singleton")).fetch("https://auth" + route, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body ?? {}),
-    })
-    return r.json()
-  }
-
-  /** Resolve the socket's bearer token to {ownerId, root, tokenId, tokenKind}. */
-  async socketIdentity() {
-    const t = this.token ?? ""
-    if (t && this.env.CREATE_TOKEN && t === this.env.CREATE_TOKEN) return { ownerId: null, root: true }
-    if (!t) return { ownerId: null, root: false }
-    const chk = await this.authCall("/check", { token: t })
-    return chk.kind === "user"
-      ? { ownerId: chk.userId, root: false, tokenId: chk.tokenId, tokenKind: chk.tokenKind === "scoped" ? "scoped" : "full", ttlMaxHours: chk.ttlMaxHours ?? 0 }
-      : { ownerId: null, root: false }
-  }
-
-  /** Credential fields for ShareDO control calls (secret XOR owner XOR root).
-   * tokenId/tokenKind: the write gate lets a SCOPED token touch only the
-   * shares it created; FULL tokens (absent kind) reach all owner shares. */
-  attachBody() {
-    return { secret: this.attachSecret ?? "", ownerId: this.attachOwner ?? null, root: !!this.attachRoot, tokenId: this.attachTokenId, tokenKind: this.attachTokenKind }
-  }
-
-  async saveAttach(id, secret, ownerId = null, root = false, tokenId = null, tokenKind = null) {
-    this.attachId = id
-    this.attachSecret = secret
-    this.attachOwner = ownerId
-    this.attachRoot = root
-    this.attachTokenId = tokenId
-    this.attachTokenKind = tokenKind
-    try {
-      await this.state.storage.put("attach", { id, secret, ownerId, root, tokenId, tokenKind })
-    } catch {}
-  }
-
-  async clearAttach() {
-    this.attachId = undefined
-    this.attachSecret = undefined
-    this.attachOwner = null
-    this.attachRoot = false
-    this.attachTokenId = null
-    this.attachTokenKind = null
-    this.earlySyncs = []
-    this.earlyBytes = 0
-    try {
-      await this.state.storage.delete("attach")
-    } catch {}
-  }
-
-  /** Replay syncs that arrived while init was still talking to the
-   * ShareDO (concurrent webSocketMessage invocations). */
-  async flushEarlySyncs(send) {
-    const queued = this.earlySyncs
-    const queuedBytes = this.earlyBytes
-    this.earlySyncs = []
-    this.earlyBytes = 0
-    for (const frame of queued) {
-      if (this.attachId === undefined) {
-        // init never landed: restore the buffer (bytes included) — the
-        // next flush attempt replays them
-        this.earlySyncs = queued
-        this.earlyBytes = queuedBytes
-        return
-      }
-      try {
-        const r = await this.env.SHARE_DO.get(this.env.SHARE_DO.idFromName(this.attachId)).fetch("https://do/sync", {
-          method: "POST",
-          body: JSON.stringify({ ...this.attachBody(), data: frame.items ?? [], status: frame.status }),
-        })
-        const body = await r.json()
-        send({ op: body.ok ? "ack" : "nack", ...body, seq: frame.seq })
-      } catch {}
-    }
-  }
-
-  async webSocketMessage(ws, message) {
-    const send = (obj) => {
-      try { ws.send(JSON.stringify(obj)) } catch {}
-    }
-    try {
-      await this.restoreAttach()
-      const frame = JSON.parse(message)
-
-      // frame auth: /health advertises frameAuth; a plugin that wants the
-      // token off the query string (proxy logs) opens the socket empty and
-      // sends {op:"auth", token} as the first frame. Query token still
-      // works (backward compat with older plugins).
-      if (frame.op === "auth") {
-        this.token = typeof frame.token === "string" ? frame.token : ""
-        return send({ op: "authed", ok: true })
-      }
-
-      // revocation latency: a revoked/rotated/frozen token would otherwise
-      // keep its authority for the life of an open socket. Re-validate the
-      // bearer every 5 minutes on ESTABLISHED sockets only — the first
-      // exchange (init create/attach) authenticates and answers itself
-      // (e.g. frozen attach replies init ok:false, not a bare error).
-      // LIMIT: this is in-memory state — after a hibernation eviction the
-      // recreated instance has no token to re-check (the stored attach
-      // grant still authorizes writes; freeze still severs via meta.frozen
-      // because the ShareDO gate checks it). Shallow by design: full
-      // post-eviction revalidation would need the token persisted per
-      // socket, which trades one secret-at-rest copy for another.
-      if (this.initSeen && this.token && Date.now() - (this.tokenCheckedAt ?? 0) > 300000) {
-        this.tokenCheckedAt = Date.now()
-        const chk = await this.authCall("/check", { token: this.token })
-        const isRoot = this.token === this.env.CREATE_TOKEN
-        if (!isRoot && chk.kind !== "user") {
-          send({ op: "error", error: "token no longer valid" })
-          try { ws.close(4003, "token invalid") } catch {}
-          return
-        }
-      }
-      if (frame.op === "init") {
-        this.initSeen = true
-        if (frame.create) {
-          // identity: root bootstrap (ownerless), user token (owned,
-          // limits enforced server-side), or anonymous on public servers
-          let ownerId = null
-          let ttlMax = 0
-          let ownerDefault = 0
-          let creatorTokenId = null
-          let creatorTokenKind = null
-          if (!(this.token && this.env.CREATE_TOKEN && this.token === this.env.CREATE_TOKEN)) {
-            const chk = await this.authCall("/create-check", { token: this.token ?? "", ...(frame.create.set ? { set: frame.create.set } : {}) })
-            if (!chk.ok) return send({ op: "init", ok: false, error: chk.error })
-            ownerId = chk.userId ?? null
-            ttlMax = chk.ttlMaxHours ?? 0
-            ownerDefault = chk.defaultTtlHours ?? 0
-            creatorTokenId = chk.tokenId ?? null
-            creatorTokenKind = chk.tokenKind ?? null
-            // B4 Class A: the token's provisioned set overrides the
-            // client's values (hoster policy - the client can still
-            // change them later through the normal owner paths)
-            if (chk.setA) {
-              if (chk.setA.authLogin !== undefined) { frame.create.authLogin = chk.setA.authLogin; frame.create.authPassword = chk.setA.authPassword ?? "" }
-              if (chk.setA.ttlHours !== undefined) frame.create.ttlHours = chk.setA.ttlHours
-              else if (chk.setA.ttlDays !== undefined) frame.create.ttlDays = chk.setA.ttlDays
-            }
-          }
-          const id = randomId()
-          // explicit ttlHours wins (legacy ttlDays converts); otherwise
-          // the owner's stored default, re-clamped against token+server
-          const ttlHours = clampTtlHours(ttlHoursFrom(frame.create) ?? (ownerDefault || undefined), this.env, ttlMax)
-          // free-form labels from the plugin config (B5): string-to-string,
-          // capped, stored under meta.custom and shown in admin listings
-          const custom = {}
-          if (frame.create.meta && typeof frame.create.meta === "object") {
-            let n = 0
-            for (const [mk, mv] of Object.entries(frame.create.meta)) {
-              if (n >= 20) break
-              if (typeof mk === "string" && typeof mv === "string" && mk.length <= 64 && mv.length <= 500) {
-                custom[mk] = mv
-                n++
-              }
-            }
-          }
-          const r = await this.env.SHARE_DO.get(this.env.SHARE_DO.idFromName(id)).fetch("https://do/init", {
-            method: "POST",
-            body: JSON.stringify({
-              id,
-              sessionID: frame.create.sessionID,
-              ttlHours,
-              authLogin: frame.create.authLogin ?? "",
-              authPassword: frame.create.authPassword ?? "",
-              ...(frame.create.title ? { title: String(frame.create.title).slice(0, 300) } : {}),
-              // born paused when the plugin's local tier says so: a live
-              // share would read as an out-of-band unpause at its first probe
-              ...(frame.create.paused === true ? { paused: true } : {}),
-              ownerId,
-              ...(creatorTokenId ? { creatorTokenId } : {}),
-              ...(Object.keys(custom).length ? { custom } : {}),
-            }),
-          })
-          const body = await r.json()
-          if (!body.ok) return send({ op: "init", ok: false, error: body.error })
-          if (ownerId) await this.authCall("/register", { userId: ownerId, shareId: id, sessionID: frame.create.sessionID, ...(creatorTokenId ? { tokenId: creatorTokenId } : {}) })
-          await this.saveAttach(id, body.secret, ownerId, false, creatorTokenId, creatorTokenKind)
-          await this.flushEarlySyncs(send)
-          // auth mirrors what we just sent (the DO builds a gate only
-          // from a full non-empty pair)
-          return send({ op: "init", ok: true, id, secret: body.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword) })
-        }
-        if (frame.attach) {
-          const ident = await this.socketIdentity()
-          // explicit per-session TTL override changing mid-life: clamp it
-          // exactly like create (server cap + the token's maxTtlDays).
-          // ident already resolved the token's limits - no create-check
-          // here (it burns a daily-create slot)
-          let attachTtl
-          const rawHours = ttlHoursFrom(frame.attach)
-          if (rawHours !== undefined) {
-            attachTtl = clampTtlHours(rawHours, this.env, ident.ttlMaxHours ?? 0)
-          }
-          const r = await this.env.SHARE_DO.get(this.env.SHARE_DO.idFromName(frame.attach.id)).fetch("https://do/attach", {
-            method: "POST",
-            body: JSON.stringify({
-              secret: frame.attach.secret ?? "",
-              ownerId: ident.ownerId,
-              root: ident.root,
-              tokenId: ident.tokenId,
-              tokenKind: ident.tokenKind,
-              authLogin: frame.attach.authLogin,
-              authPassword: frame.attach.authPassword,
-              ...(attachTtl ? { ttlHours: attachTtl } : {}),
-            }),
-          })
-        const body = await r.json()
-        if (!body.ok) return send({ op: "init", ok: false, error: body.error })
-        await this.saveAttach(frame.attach.id, frame.attach.secret, ident.ownerId, ident.root, ident.tokenId, ident.tokenKind)
-        await this.flushEarlySyncs(send)
-        return send({
-            op: "init",
-            ok: true,
-            id: frame.attach.id,
-            secret: this.attachSecret,
-            rev: body.rev,
-            status: body.status,
-            // no `data` payload: the only ControlDO client is the plugin,
-            // which backfills from the host and ignores attach data
-            policy: resolvePolicy(this.env),
-            // resolved gate state AFTER the attach applied any update -
-            // the plugin warns when it asked for a gate and none exists
-            auth: body.auth === true,
-            paused: body.paused === true,
-          })
-        }
-        return send({ op: "init", ok: false, error: "init needs create|attach" })
-      }
-
-      if (frame.op === "sync") {
-        if (!this.attachId) {
-          // a sync raced our init (webSocketMessage invocations run
-          // concurrently; the init's ShareDO round-trip is in flight).
-          // Buffer it — the init completion flushes in order. The cap is
-          // high enough that a full backfill burst fits (frames are
-          // chunk-sized client-side); if it ever overflows, error the
-          // socket so the plugin reconnects and replays from its spool
-          // instead of silently dropping the frame. Byte budget beside
-          // the count: 1000 × 512KB frames would OOM a 128MB isolate
-          // long before the count trips (audit N10).
-          const frameBytes = String(message).length
-          if (this.earlySyncs.length < 1000 && this.earlyBytes + frameBytes < 8_000_000) {
-            this.earlySyncs.push(frame)
-            this.earlyBytes += frameBytes
-          } else {
-            send({ op: "error", error: "early-sync buffer full" })
-            try { ws.close(4004, "early-sync overflow") } catch {}
-          }
-          return
-        }
-        const r = await this.env.SHARE_DO.get(this.env.SHARE_DO.idFromName(this.attachId)).fetch("https://do/sync", {
-          method: "POST",
-          body: JSON.stringify({ ...this.attachBody(), data: frame.items ?? [], status: frame.status }),
-        })
-        const body = await r.json()
-        // echo the client frame seq: the plugin tracks pending per-chunk
-        // and clears exactly what was acked (an ack without seq — old
-        // server — keeps the legacy clear-all behavior client-side)
-        return send({ op: body.ok ? "ack" : "nack", ...body, seq: frame.seq })
-      }
-
-      if (frame.op === "delete" && this.attachId) {
-        await this.env.SHARE_DO.get(this.env.SHARE_DO.idFromName(this.attachId)).fetch("https://do/remove", {
-          method: "POST",
-          body: JSON.stringify(this.attachBody()),
-        })
-        await this.clearAttach()
-        return send({ op: "deleted" })
-      }
-
-      send({ op: "error", error: "unknown op" })
-    } catch (e) {
-      send({ op: "error", error: e?.message || String(e) })
-    }
-  }
-
-  async webSocketClose() {
-    // plugin vanished without a delete: arm the finalize clock on the
-    // share (no-op when the socket already settled to completed/error —
-    // graceful exits flush BEFORE closing). Reconnect within the window
-    // cancels it; the sweeper backstops silent deaths.
-    try {
-      await this.restoreAttach()
-      if (this.attachId !== undefined) {
-        await this.env.SHARE_DO.get(this.env.SHARE_DO.idFromName(this.attachId)).fetch("https://do/plugin-gone", { method: "POST" })
-      }
-    } catch {}
-    // This DO is per-socket (newUniqueId per /api/ws) — after the socket
-    // dies nothing can ever address it again, but its storage (including
-    // the attach secret copy) is billed forever. Drop it all; new
-    // connections get fresh DOs by design.
-    try {
-      await this.state.storage.deleteAll()
-    } catch {}
-  }
-}
-
-// ---------------------------------------------------------------------------
-// ShareDO — one per share: items, rev, status, auth, viewer sockets.
+// ShareDO — one per share: items, rev, status, auth, viewer sockets and
+// the plugin's data socket.
 //
 // Item storage is sharded: one storage key per item ("i:<itemKey>", e.g.
 // "i:part/msg_x/prt_y"). The original single-blob layout ("items" key)
@@ -1262,6 +908,379 @@ export class ShareDO {
   constructor(state, env) {
     this.state = state
     this.env = env
+    // plugin-socket frames run one at a time, in arrival order (see enqueue)
+    this.chain = Promise.resolve()
+  }
+
+  /** Run a socket frame after the previous one settled. webSocketMessage
+   * invocations interleave at every await; serialized, the handshake's
+   * AuthDO round-trips finish before the first sync is gated, and a meta
+   * read-modify-write never overlaps another frame. In-memory by design:
+   * an evicted instance has no frames in flight. */
+  enqueue(fn) {
+    const run = this.chain.then(fn, fn)
+    this.chain = run.catch(() => {})
+    return run
+  }
+
+  // ---- plugin socket ------------------------------------------------------
+  // The plugin talks to the share's own object: a sync is one inbound
+  // message (billed 1/20 of a request) instead of a forwarded request,
+  // and an attached socket is the plugin's presence - finalize arms on
+  // its close, so no cadence needs keepalive writes. Per-socket state
+  // rides the hibernation attachment: {token, a: attached, ident,
+  // checkedAt}; an evicted instance still knows who is talking.
+
+  /** A plugin socket's state, or null for a viewer socket: only the
+   * plugin's sockets carry an attachment (getTags() is not exposed by
+   * every runtime; the attachment is). */
+  sockState(ws) {
+    try {
+      const buf = ws.deserializeAttachment()
+      return buf ? JSON.parse(new TextDecoder().decode(buf)) : null
+    } catch {
+      return null
+    }
+  }
+
+  saveState(ws, st) {
+    try { ws.serializeAttachment(new TextEncoder().encode(JSON.stringify(st))) } catch {}
+  }
+
+  /** A plugin socket that completed its handshake. `except` skips the
+   * socket a close event is about (a reconnect racing its predecessor). */
+  pluginAttached(except) {
+    try {
+      for (const ws of this.state.getWebSockets("plugin")) {
+        if (ws !== except && this.sockState(ws)?.a === 1) return true
+      }
+    } catch {}
+    return false
+  }
+
+  /** AuthDO RPC from inside the socket lifecycle. */
+  async authCall(route, body) {
+    const r = await this.env.AUTH_DO.get(this.env.AUTH_DO.idFromName("singleton")).fetch("https://auth" + route, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    })
+    return r.json()
+  }
+
+  /** Resolve a bearer token to the write identity it grants. */
+  async socketIdentity(token) {
+    if (token && this.env.CREATE_TOKEN && token === this.env.CREATE_TOKEN) return { root: true }
+    if (!token) return {}
+    const chk = await this.authCall("/check", { token })
+    return chk.kind === "user"
+      ? { ownerId: chk.userId, tokenId: chk.tokenId, tokenKind: chk.tokenKind === "scoped" ? "scoped" : "full", ttlMaxHours: chk.ttlMaxHours ?? 0 }
+      : {}
+  }
+
+  async webSocketMessage(ws, message) {
+    if (!this.sockState(ws)) return
+    return this.enqueue(() => this.pluginFrame(ws, message))
+  }
+
+  async webSocketClose(ws) {
+    return this.pluginLeft(ws)
+  }
+
+  async webSocketError(ws) {
+    return this.pluginLeft(ws)
+  }
+
+  /** The plugin's socket died without a goodbye (crash, kill, network):
+   * arm the finalize clock. A second attached plugin socket (a reconnect
+   * that raced its predecessor's close) keeps the share live. */
+  pluginLeft(ws) {
+    if (!this.sockState(ws)) return
+    return this.enqueue(async () => {
+      if (this.sockState(ws)?.a !== 1) return
+      if (this.pluginAttached(ws)) return
+      await this.fetch(new Request("https://do/plugin-gone", { method: "POST" }))
+    })
+  }
+
+  async pluginFrame(ws, message) {
+    const send = (obj) => {
+      try { ws.send(JSON.stringify(obj)) } catch {}
+    }
+    let frame
+    try { frame = JSON.parse(message) } catch { return send({ op: "error", error: "bad json" }) }
+    const st = this.sockState(ws)
+    // frame auth: the token rides the socket instead of the query string
+    if (frame.op === "auth") {
+      st.token = typeof frame.token === "string" ? frame.token : ""
+      this.saveState(ws, st)
+      return send({ op: "authed", ok: true })
+    }
+    if (frame.op === "init") {
+      // revocation latency: a revoked/rotated/frozen token would keep its
+      // authority for the life of an open socket. Re-validate the bearer
+      // every 5 minutes on ESTABLISHED sockets only - the first exchange
+      // authenticates and answers itself.
+      if (st.a === 1 && st.token && Date.now() - (st.checkedAt ?? 0) > 300000) {
+        st.checkedAt = Date.now()
+        this.saveState(ws, st)
+        if (st.token !== this.env.CREATE_TOKEN && (await this.authCall("/check", { token: st.token })).kind !== "user") {
+          send({ op: "error", error: "token no longer valid" })
+          try { ws.close(4003, "token invalid") } catch {}
+          return
+        }
+      }
+      return this.pluginInit(ws, st, frame, send)
+    }
+    if (st.a !== 1) {
+      // no handshake on this socket: an init refusal must reach the plugin
+      // as init ok:false, everything else as a nack it can classify
+      return send(frame.op === "sync" ? { op: "nack", ok: false, error: "not attached", seq: frame.seq } : { op: "error", error: "not attached" })
+    }
+    if (frame.op === "sync") {
+      const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
+      // echo the client frame seq: the plugin tracks pending per-chunk
+      // and clears exactly what was acked
+      return send({ op: out.ok ? "ack" : "nack", ...out, seq: frame.seq })
+    }
+    if (frame.op === "delete") {
+      await this.fetch(new Request("https://do/remove", { method: "POST", body: JSON.stringify({ ...st.ident, viaSocket: true }) }))
+      st.a = 0
+      this.saveState(ws, st)
+      return send({ op: "deleted" })
+    }
+    send({ op: "error", error: "unknown op" })
+  }
+
+  async pluginInit(ws, st, frame, send) {
+    if (frame.create) {
+      // the id is the plugin's choice, so a taken id is a collision (or a
+      // takeover attempt): refuse, never re-initialize over stored items
+      if (await this.state.storage.get("meta")) {
+        send({ op: "init", ok: false, error: "share exists" })
+        try { ws.close(4009, "exists") } catch {}
+        return
+      }
+      // identity: root bootstrap (ownerless), user token (owned, limits
+      // enforced server-side), or anonymous on public servers
+      let ident = { ownerId: null }
+      let ttlMax = 0
+      let ownerDefault = 0
+      const root = !!st.token && !!this.env.CREATE_TOKEN && st.token === this.env.CREATE_TOKEN
+      if (!root) {
+        const chk = await this.authCall("/create-check", { token: st.token ?? "", ...(frame.create.set ? { set: frame.create.set } : {}) })
+        if (!chk.ok) return send({ op: "init", ok: false, error: chk.error })
+        ident = { ownerId: chk.userId ?? null, tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
+        ttlMax = chk.ttlMaxHours ?? 0
+        ownerDefault = chk.defaultTtlHours ?? 0
+        // B4 Class A: the token's provisioned set overrides the client's
+        // values (hoster policy - the client can still change them later
+        // through the normal owner paths)
+        if (chk.setA) {
+          if (chk.setA.authLogin !== undefined) { frame.create.authLogin = chk.setA.authLogin; frame.create.authPassword = chk.setA.authPassword ?? "" }
+          if (chk.setA.ttlHours !== undefined) frame.create.ttlHours = chk.setA.ttlHours
+          else if (chk.setA.ttlDays !== undefined) frame.create.ttlDays = chk.setA.ttlDays
+        }
+      }
+      // explicit ttlHours wins (legacy ttlDays converts); otherwise the
+      // owner's stored default, re-clamped against token+server
+      const ttlHours = clampTtlHours(ttlHoursFrom(frame.create) ?? (ownerDefault || undefined), this.env, ttlMax)
+      // free-form labels from the plugin config (B5): string-to-string,
+      // capped, stored under meta.custom and shown in admin listings
+      const custom = {}
+      if (frame.create.meta && typeof frame.create.meta === "object") {
+        let n = 0
+        for (const [mk, mv] of Object.entries(frame.create.meta)) {
+          if (n >= 20) break
+          if (typeof mk === "string" && typeof mv === "string" && mk.length <= 64 && mv.length <= 500) {
+            custom[mk] = mv
+            n++
+          }
+        }
+      }
+      const created = await this.createShare({
+        sessionID: frame.create.sessionID,
+        ttlHours,
+        authLogin: frame.create.authLogin ?? "",
+        authPassword: frame.create.authPassword ?? "",
+        ...(frame.create.title ? { title: String(frame.create.title).slice(0, 300) } : {}),
+        // born paused when the plugin's local tier says so: a live share
+        // would read as an out-of-band unpause at its first probe
+        ...(frame.create.paused === true ? { paused: true } : {}),
+        ownerId: ident.ownerId,
+        ...(ident.tokenId ? { creatorTokenId: ident.tokenId } : {}),
+        ...(Object.keys(custom).length ? { custom } : {}),
+      })
+      if (!created.ok) return send({ op: "init", ok: false, error: created.error })
+      if (ident.ownerId) await this.authCall("/register", { userId: ident.ownerId, shareId: created.id, sessionID: frame.create.sessionID, ...(ident.tokenId ? { tokenId: ident.tokenId } : {}) })
+      Object.assign(st, { a: 1, ident: { ...ident, root }, checkedAt: Date.now() })
+      this.saveState(ws, st)
+      // auth mirrors what we just stored (the DO builds a gate only from
+      // a full non-empty pair)
+      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword) })
+    }
+    if (frame.attach) {
+      const ident = await this.socketIdentity(st.token)
+      // explicit per-session TTL override changing mid-life: clamp it
+      // exactly like create (server cap + the token's max). ident already
+      // resolved the token's limits - no create-check (it burns a
+      // daily-create slot)
+      let attachTtl
+      const rawHours = ttlHoursFrom(frame.attach)
+      if (rawHours !== undefined) attachTtl = clampTtlHours(rawHours, this.env, ident.ttlMaxHours ?? 0)
+      const r = await this.attachShare({
+        secret: frame.attach.secret ?? "",
+        ...(ident.ownerId ? { ownerId: ident.ownerId } : {}),
+        root: !!ident.root,
+        tokenId: ident.tokenId ?? null,
+        tokenKind: ident.tokenKind ?? null,
+        authLogin: frame.attach.authLogin,
+        authPassword: frame.attach.authPassword,
+        ...(attachTtl ? { ttlHours: attachTtl } : {}),
+      })
+      if (!r.ok) return send({ op: "init", ok: false, error: r.error })
+      Object.assign(st, { a: 1, ident: { ownerId: ident.ownerId ?? null, root: !!ident.root, tokenId: ident.tokenId ?? null, tokenKind: ident.tokenKind ?? null }, checkedAt: Date.now() })
+      this.saveState(ws, st)
+      return send({
+        op: "init",
+        ok: true,
+        id: this.state.id.name,
+        secret: frame.attach.secret,
+        rev: r.rev,
+        status: r.status,
+        // no `data` payload: the plugin backfills from the host and
+        // never reads attach data
+        policy: resolvePolicy(this.env),
+        auth: r.auth === true,
+        paused: r.paused === true,
+      })
+    }
+    send({ op: "init", ok: false, error: "init needs create|attach" })
+  }
+
+  /** Create this share's record. Refuses when one exists (the caller
+   * may have minted the id): re-initializing over stored items would hand
+   * a new secret read access to the old content. */
+  async createShare(body) {
+    const id = this.state.id.name
+    if (await this.state.storage.get("meta")) return { ok: false, error: "share exists" }
+    const secret = randomId() + randomId()
+    const now = Date.now()
+    const auth = body.authLogin && body.authPassword ? await this.makeAuth(body.authLogin, body.authPassword) : null
+    await this.state.storage.put("meta", {
+      secret,
+      sessionID: body.sessionID,
+      // sticky custom title: survives session renames once set ("" unset)
+      title: typeof body.title === "string" && body.title ? body.title.slice(0, 300) : undefined,
+      ttlHours: Number(body.ttlHours) > 0 ? Math.floor(Number(body.ttlHours)) : 90 * 24,
+      createdAt: now,
+      lastActive: now,
+      pluginSeen: now,
+      rev: 0,
+      status: "live",
+      ownerId: body.ownerId ?? null,
+      frozen: false,
+      paused: body.paused === true ? true : undefined,
+      auth,
+      // which credential created this share (scoped-authority gate,
+      // per-token listings, bulk freeze-by-token)
+      creatorTokenId: body.creatorTokenId ?? null,
+      // free-form labels from the plugin (B5), shown in admin listings
+      custom: body.custom && typeof body.custom === "object" ? body.custom : {},
+      tokens: [],
+      attempts: { ips: {}, total: 0, lockUntil: 0 },
+    })
+    try {
+      // record rides in KV key METADATA - list() returns it inline, so
+      // the admin shares view needs no per-key get (KV N+1)
+      await this.env.SHARE_INDEX.put(`share:${id}`, "", {
+        metadata: { createdAt: now, sessionID: body.sessionID, ownerId: body.ownerId ?? null, custom: kvCustom(body.custom) },
+      })
+      await this.env.SWEEPER.get(this.env.SWEEPER.idFromName("singleton")).fetch("https://sweeper/arm", { method: "POST" })
+    } catch (e) {
+      // KV write failed: without the index key the share is invisible to
+      // purge AND the TTL sweeper (permanent orphan). Arm our own alarm
+      // to retry the put until it lands (alarm() checks indexRetry).
+      console.log("[init] index error (will retry)", e?.message || e)
+      await this.state.storage.put("indexRetry", { id, sessionID: body.sessionID, ownerId: body.ownerId ?? null, createdAt: now, custom: kvCustom(body.custom) })
+      try {
+        await this.state.storage.setAlarm(Date.now() + 5 * 60000)
+      } catch {}
+    }
+    return { ok: true, id, secret }
+  }
+
+  /** The plugin (re)joining an existing share: authorize, cancel a
+   * pending finalize, apply the read gate and TTL override the attach
+   * carries. One meta write, and only when something actually changed -
+   * the attached socket is the liveness signal, so a plain reconnect
+   * writes nothing. */
+  async attachShare(body) {
+    const meta = await this.state.storage.get("meta")
+    if (!meta) return { ok: false, error: "share not found" }
+    const gate = this.writeGate(meta, body)
+    if (gate) return { ok: false, error: gate }
+    await this.cancelFinalize()
+    // resume retroactively applies/updates/clears the read gate. The
+    // hashing awaits, so the meta read happens AFTER it: a /set-opts
+    // landing in between must not be overwritten by a stale copy.
+    let nextAuth = null
+    let authChanged = false
+    if (body.authLogin !== undefined && body.authPassword !== undefined) {
+      const wantAuth = body.authLogin && body.authPassword
+      const sameAuth = wantAuth && meta.auth
+        && meta.auth.loginHash === await pbkdf2(body.authLogin, meta.auth.salt)
+        && meta.auth.passHash === await pbkdf2(body.authPassword, meta.auth.salt)
+      if (wantAuth && !sameAuth) {
+        nextAuth = await this.makeAuth(body.authLogin, body.authPassword)
+        authChanged = true
+      } else if (!wantAuth && meta.auth) {
+        authChanged = true
+      }
+    }
+    const fresh = (await this.state.storage.get("meta")) ?? meta
+    if (authChanged) {
+      if (nextAuth) {
+        fresh.auth = nextAuth
+        fresh.tokens = [] // credentials changed: viewers re-login
+        fresh.attempts = { ips: {}, total: 0, lockUntil: 0 } // fresh lockout slate
+        console.log("[attach] auth updated, tokens rotated")
+      } else {
+        fresh.auth = null
+        console.log("[attach] auth removed (owner action)")
+      }
+    }
+    // explicit per-session TTL override (clamped by the caller against
+    // server + token caps): rebase the sweeper deadline. Shortening can
+    // legitimately end an old page at once - that is the owner's ask.
+    let ttlChanged = false
+    if (Number.isFinite(Number(body.ttlHours)) && Number(body.ttlHours) > 0 && Math.floor(Number(body.ttlHours)) !== fresh.ttlHours) {
+      fresh.ttlHours = Math.floor(Number(body.ttlHours))
+      ttlChanged = true
+      console.log("[attach] ttl updated to", fresh.ttlHours, "hours")
+    }
+    if (authChanged || ttlChanged) {
+      const now = Date.now()
+      fresh.pluginSeen = now
+      // attach = the plugin is actively here; keep TTL from expiring a
+      // share out from under a live (if quiet) session
+      fresh.lastActive = now
+      await this.state.storage.put("meta", fresh)
+    }
+    // `auth` reports the RESOLVED gate state so the plugin can tell a
+    // half-pair no-op from a live gate (B2: ack-level gate assurance).
+    return {
+      ok: true,
+      rev: fresh.rev ?? 0,
+      status: displayStatus(fresh),
+      sessionID: fresh.sessionID,
+      auth: !!fresh.auth,
+      // the server is the source of truth for the pause gate: the plugin
+      // reconciles its local gate against this at every init-ok (a pause
+      // cleared out-of-band - the osh console, a PATCH - otherwise left
+      // the plugin parked forever, flushing every frame into pending)
+      paused: !!fresh.paused,
+    }
   }
 
   async listPrefix(prefix) {
@@ -1429,6 +1448,14 @@ export class ShareDO {
     const json = (code, body) => new Response(JSON.stringify(body), { status: code, headers: { "content-type": "application/json" } })
 
     if (path === "/ws" && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      if (url.searchParams.get("role") === "plugin") {
+        // the plugin's socket: no meta needed yet (a create lands on an
+        // empty object); the bearer may ride the query or the auth frame
+        const pair = new WebSocketPair()
+        this.saveState(pair[1], { token: url.searchParams.get("token") ?? "", a: 0 })
+        this.state.acceptWebSocket(pair[1], ["plugin"])
+        return new Response(null, { status: 101, webSocket: pair[0] })
+      }
       const meta = await this.state.storage.get("meta")
       if (!meta) return new Response("gone", { status: 404 })
       if (meta.auth) {
@@ -1526,134 +1553,14 @@ export class ShareDO {
     if (path === "/init" && req.method === "POST") {
       const body = await req.json()
       if (!body?.id || !body?.sessionID) return json(400, { ok: false, error: "id and sessionID required" })
-      const secret = randomId() + randomId()
-      const now = Date.now()
-      const auth = body.authLogin && body.authPassword ? await this.makeAuth(body.authLogin, body.authPassword) : null
-      await this.state.storage.put("meta", {
-        secret,
-        sessionID: body.sessionID,
-        // sticky custom title: survives session renames once set ("" unset)
-        title: typeof body.title === "string" && body.title ? body.title.slice(0, 300) : undefined,
-        ttlHours: Number(body.ttlHours) > 0 ? Math.floor(Number(body.ttlHours)) : 90 * 24,
-        createdAt: now,
-        lastActive: now,
-        pluginSeen: now,
-        rev: 0,
-        status: "live",
-        ownerId: body.ownerId ?? null,
-        frozen: false,
-        paused: body.paused === true ? true : undefined,
-        auth,
-        // which credential created this share (scoped-authority gate,
-        // per-token listings, bulk freeze-by-token)
-        creatorTokenId: body.creatorTokenId ?? null,
-        // free-form labels from the plugin (B5), shown in admin listings
-        custom: body.custom && typeof body.custom === "object" ? body.custom : {},
-        tokens: [],
-        attempts: { ips: {}, total: 0, lockUntil: 0 },
-      })
-      try {
-        // record rides in KV key METADATA — list() returns it inline, so
-        // the admin shares view needs no per-key get (KV N+1)
-        await this.env.SHARE_INDEX.put(`share:${body.id}`, "", {
-          metadata: { createdAt: now, sessionID: body.sessionID, ownerId: body.ownerId ?? null, custom: kvCustom(body.custom) },
-        })
-        await this.env.SWEEPER.get(this.env.SWEEPER.idFromName("singleton")).fetch("https://sweeper/arm", { method: "POST" })
-      } catch (e) {
-        // KV write failed: without the index key the share is invisible to
-        // purge AND the TTL sweeper (permanent orphan). Arm our own alarm
-        // to retry the put until it lands (alarm() checks indexRetry).
-        console.log("[init] index error (will retry)", e?.message || e)
-        await this.state.storage.put("indexRetry", { id: body.id, sessionID: body.sessionID, ownerId: body.ownerId ?? null, createdAt: now, custom: kvCustom(body.custom) })
-        try {
-          await this.state.storage.setAlarm(Date.now() + 5 * 60000)
-        } catch {}
-      }
-      return json(200, { ok: true, id: body.id, secret })
+      if (body.id !== this.state.id.name) return json(400, { ok: false, error: "id mismatch" })
+      const created = await this.createShare(body)
+      return json(created.ok ? 200 : 409, created.ok ? { ok: true, id: created.id, secret: created.secret } : created)
     }
 
     if (path === "/attach" && req.method === "POST") {
-      const body = await req.json()
-      const meta = await this.state.storage.get("meta")
-      if (!meta) return json(404, { ok: false, error: "share not found" })
-      const gate = this.writeGate(meta, body)
-      if (gate) return json(403, { ok: false, error: gate })
-
-      // plugin is alive: cancel any pending finalize and note the contact.
-      // ORDER MATTERS: persist pluginSeen BEFORE touching the alarm — some
-      // workerd builds throw on setAlarm(null), and a failure between the
-      // two leaves pluginSeen stale, so the still-armed alarm later marks
-      // healthy shares "interrupted" and every attach-after-drop fails its
-      // init.
-      meta.pluginSeen = Date.now()
-      // attach = the plugin is actively here; keep TTL from expiring a
-      // share out from under a live (if quiet) session
-      meta.lastActive = Date.now()
-      // a pending index-write retry must survive the finalize cancel —
-      // the retry alarm needs to stay armed or the share stays invisible
-      // to purge + TTL sweeps forever
-      const pendingIndexRetry = await this.state.storage.get("indexRetry")
-      const pendingFinalize = await this.state.storage.get("finalizeAt")
-      if (pendingFinalize) {
-        await this.state.storage.delete("finalizeAt")
-        await this.state.storage.put("meta", meta)
-        try {
-          await this.state.storage.setAlarm(null)
-        } catch {
-          // this build rejects null: leave the alarm armed — /finalize's
-          // pluginSeen freshness check makes the stale fire a no-op
-        }
-        if (pendingIndexRetry) {
-          try { await this.state.storage.setAlarm(Date.now() + 5 * 60000) } catch {}
-        }
-      } else {
-        await this.state.storage.put("meta", meta)
-      }
-
-      // resume retroactively applies/updates/clears the read gate
-      if (body.authLogin !== undefined && body.authPassword !== undefined) {
-        const wantAuth = body.authLogin && body.authPassword
-        const sameAuth = wantAuth && meta.auth
-          && meta.auth.loginHash === await pbkdf2(body.authLogin, meta.auth.salt)
-          && meta.auth.passHash === await pbkdf2(body.authPassword, meta.auth.salt)
-        if (wantAuth && !sameAuth) {
-          meta.auth = await this.makeAuth(body.authLogin, body.authPassword)
-          meta.tokens = [] // credentials changed: viewers re-login
-          meta.attempts = { ips: {}, total: 0, lockUntil: 0 } // fresh lockout slate
-          console.log("[attach] auth updated, tokens rotated")
-        } else if (!wantAuth && meta.auth) {
-          meta.auth = null
-          console.log("[attach] auth removed (owner action)")
-        }
-        await this.state.storage.put("meta", meta)
-      }
-
-      // explicit per-session TTL override (clamped by the ControlDO against
-      // server + token caps): rebase the sweeper deadline. Shortening can
-      // legitimately end an old page at once - that is the owner's ask.
-      if (Number.isFinite(Number(body.ttlHours)) && Number(body.ttlHours) > 0) {
-        meta.ttlHours = Math.floor(Number(body.ttlHours))
-        await this.state.storage.put("meta", meta)
-        console.log("[attach] ttl updated to", meta.ttlHours, "hours")
-      }
-
-      // no `data` payload: the plugin backfills from the host and never
-      // reads attach data (full-set transfer per reconnect was pure
-      // waste - Bun already strips it). `auth` reports the RESOLVED gate
-      // state so the plugin can tell a half-pair no-op from a live gate
-      // (B2: ack-level gate assurance).
-      return json(200, {
-        ok: true,
-        rev: meta.rev ?? 0,
-        status: displayStatus(meta),
-        sessionID: meta.sessionID,
-        auth: !!meta.auth,
-        // the server is the source of truth for the pause gate: the plugin
-        // reconciles its local gate against this at every init-ok (a pause
-        // cleared out-of-band - the osh console, a PATCH - otherwise left
-        // the plugin parked forever, flushing every frame into pending)
-        paused: !!meta.paused,
-      })
+      const r = await this.attachShare(await req.json())
+      return json(r.ok ? 200 : r.error === "share not found" ? 404 : 403, r)
     }
 
     // REST opts editor (#13): PATCH /api/share/:id forwards here after
@@ -1710,7 +1617,7 @@ export class ShareDO {
             // (the backstop stood down for the whole pause; without this
             // an unpaused dead share stays "live" forever)
             const after = resolvePolicy(this.env).finalizeAfterMs
-            if (after > 0 && (meta.pluginSeen ?? meta.createdAt ?? 0) + after <= Date.now()) {
+            if (after > 0 && !this.pluginAttached()) {
               const at = Date.now() + after
               await this.state.storage.put("finalizeAt", at)
               const cur = await this.state.storage.getAlarm()
@@ -2006,6 +1913,9 @@ export class ShareDO {
         createdAt: meta.createdAt,
         lastActive: meta.lastActive,
         pluginSeen: meta.pluginSeen,
+        // a plugin socket attached to the object right now (presence;
+        // pluginSeen is the last write)
+        pluginAttached: this.pluginAttached(),
         lastViewerAt: meta.lastViewerAt,
         ownerId: meta.ownerId ?? null,
         creatorTokenId: meta.creatorTokenId ?? null,
@@ -2024,9 +1934,9 @@ export class ShareDO {
     }
 
     if (path === "/plugin-gone" && req.method === "POST") {
-      // ControlDO socket close: the plugin vanished without a goodbye.
+      // the plugin's last socket closed without a goodbye.
       // Arm a DO alarm (survives eviction, unlike timers); the plugin
-      // reconnecting cancels it via /attach. No-op for already-settled
+      // reconnecting cancels it in attachShare. No-op for already-settled
       // shares — graceful exits flush completed/error BEFORE closing.
       const meta = await this.state.storage.get("meta")
       if (!meta) return json(404, { ok: true })
@@ -2045,6 +1955,13 @@ export class ShareDO {
       // called by the alarm and by the sweeper's backstop pass
       const meta = await this.state.storage.get("meta")
       if (!meta) return json(404, { ok: true })
+      // presence outranks the stored clock: a plugin socket attached to
+      // this object is alive whatever pluginSeen says (turn mode and long
+      // unwatched intervals write nothing for hours)
+      if (this.pluginAttached()) {
+        await this.cancelFinalize()
+        return json(200, { ok: true, note: "plugin attached" })
+      }
       await this.state.storage.delete("finalizeAt")
       if (meta.status !== "live") return json(200, { ok: true, note: "settled" })
       // a paused share keeps its last status by design - the backstop
@@ -2127,12 +2044,28 @@ export class ShareDO {
     return json(404, { error: "not found" })
   }
 
+  /** Cancel a pending finalize: drop the marker and, unless an index
+   * write retry still needs the alarm, clear it. */
+  async cancelFinalize() {
+    if (!(await this.state.storage.get("finalizeAt"))) return
+    await this.state.storage.delete("finalizeAt")
+    if (await this.state.storage.get("indexRetry")) return
+    try {
+      await this.state.storage.setAlarm(null)
+    } catch {
+      // this build rejects null: the alarm still fires, and /finalize
+      // sees a plugin attached and stands down
+    }
+  }
+
   /** Write gate: per-share secret, owner token (ownerId resolved by the
-   * caller from a validated user token — never client-asserted), or the
-   * root bootstrap. A frozen owner rejects EVERY path, valid secret
+   * caller from a validated user token — never client-asserted), the
+   * root bootstrap, or an attached plugin socket (its handshake already
+   * passed this gate). A frozen owner rejects EVERY path, valid secret
    * included; viewing is never gated here. Returns "" or an error word. */
   writeGate(meta, body) {
     if (body?.root === true) return ""
+    if (body?.viaSocket) return meta.frozen ? "frozen" : ""
     if (body?.secret && body.secret === meta.secret) return meta.frozen ? "frozen" : ""
     if (body?.ownerId && meta.ownerId && body.ownerId === meta.ownerId) {
       if (meta.frozen) return "frozen"
@@ -2250,10 +2183,7 @@ export class ShareDO {
         }
       }
     }
-    if (privateDirty) {
-      meta.private = priv
-      await this.state.storage.put("meta", meta)
-    }
+    if (privateDirty) meta.private = priv // rides the single meta write below
     for (const it of rest) {
       const key = itemKey(it)
       if (!key) continue
@@ -2385,9 +2315,6 @@ export class ShareDO {
     }
     await this.fetch(new Request("https://do/finalize", { method: "POST" }))
   }
-
-  async webSocketMessage() {}
-  async webSocketClose() {}
 }
 
 const STATUSES = new Set(["live", "completed", "error", "interrupted"])

@@ -63,10 +63,6 @@ name = "SHARE_DO"
 class_name = "ShareDO"
 
 [[durable_objects.bindings]]
-name = "SHARE_CONTROL"
-class_name = "ControlDO"
-
-[[durable_objects.bindings]]
 name = "SWEEPER"
 class_name = "SweeperDO"
 
@@ -85,6 +81,12 @@ new_sqlite_classes = ["ControlDO"]
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["AuthDO"]
+
+# the plugin's socket moved onto the share's own object; the per-socket
+# forwarding object only ever held transient attach state
+[[migrations]]
+tag = "v4"
+deleted_classes = ["ControlDO"]
 
 # Static viewer: the vendored upstream share page (share-viewer/,
 # built with `npm run build` there — 24MB dist incl. shiki grammars +

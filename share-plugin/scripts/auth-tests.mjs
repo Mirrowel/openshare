@@ -4,6 +4,7 @@
 //
 // Run: npm run test:auth
 
+import { randomBytes } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -57,15 +58,17 @@ async function req(url, method, path, { token, body, headers: extra } = {}) {
   return { status: r.status, json, res: r }
 }
 
-/** Open a plugin control socket, send frames, collect replies until an
- * expected op (or timeout). */
+/** A plugin socket on ONE share, send frames, collect replies until an
+ * expected op (or timeout). The socket opens on the id of the first
+ * init frame: a create mints one (the plugin does the same), an attach
+ * uses its own. open() without a socket only arms the session. */
 function wsSession(url, token) {
   let ws
   let waiters = []
   const log = []
-  const open = () =>
+  const connect = (shareId) =>
     new Promise((resolve, reject) => {
-      ws = new WebSocket(`${url}/api/ws?token=${encodeURIComponent(token ?? "")}`)
+      ws = new WebSocket(`${url}/api/share/${shareId}/ws?role=plugin&token=${encodeURIComponent(token ?? "")}`)
       ws.onopen = () => resolve()
       ws.onerror = (e) => reject(new Error("ws error: " + (e?.message ?? "")))
       ws.onmessage = (m) => {
@@ -81,7 +84,19 @@ function wsSession(url, token) {
       }
       setTimeout(() => reject(new Error("ws open timeout")), 10000)
     })
-  const send = (frame) => ws.send(JSON.stringify(frame))
+  const open = () => (ws ? connect() : undefined)
+  const send = (frame) => {
+    const deliver = async () => {
+      if (!ws) {
+        const id = frame.op === "init" && (frame.create ? randomBytes(16).toString("hex") : frame.attach?.id)
+        if (!id) throw new Error("ws: the first frame must be an init")
+        await connect(id)
+      }
+      ws.send(JSON.stringify(frame))
+    }
+    // an open failure surfaces as the waiter's timeout, not a stray rejection
+    deliver().catch(() => {})
+  }
   const wait = (op, ms = 15000) =>
     new Promise((resolve, reject) => {
       const w = { op, resolve }
@@ -91,9 +106,16 @@ function wsSession(url, token) {
       setTimeout(() => reject(new Error(`ws wait timeout: ${op}`)), ms)
     })
   const close = () => { try { ws.close() } catch {} }
+  /** Like wait(), but only a frame that arrives AFTER the call counts
+   * (a second init on one socket must not match the first one's ack). */
+  const waitNext = (op, ms = 15000) =>
+    new Promise((resolve, reject) => {
+      waiters.push({ op, resolve })
+      setTimeout(() => reject(new Error(`ws wait timeout: ${op}`)), ms)
+    })
   const lastInit = async () => log.filter((f) => f.op === "init").at(-1)
   const logOf = (op) => log.filter((f) => f.op === op)
-  return { open, send, wait, close, lastInit, logOf }
+  return { open, send, wait, waitNext, close, lastInit, logOf }
 }
 
 // The HTTP create route requires a hex URL suffix (POST /api/share/<hex>);
@@ -649,14 +671,19 @@ try {
     const SID29 = init29.id ?? ""
     ok("T29 meta create ok", init29.ok === true && !!SID29, JSON.stringify(init29))
     ok("T29a create ack reports no gate (auth:false)", init29.auth === false, JSON.stringify(init29))
-    w.send({ op: "init", create: { sessionID: "ses_meta2", authLogin: "m", authPassword: "g", meta: { k: "v" } } })
-    let init29b = init29
-    for (let i = 0; i < 50 && init29b === init29; i++) {
-      await new Promise((r) => setTimeout(r, 200))
-      init29b = await w.lastInit()
-    }
-    ok("T29b gated create ack reports auth:true", init29b.ok === true && init29b.auth === true, JSON.stringify(init29b))
+    // one socket, one share: a create over an existing share is refused
+    // (the id is the plugin's own mint - never re-initialize over data)
+    const refused = w.waitNext("init")
+    w.send({ op: "init", create: { sessionID: "ses_meta_x", authLogin: "m", authPassword: "g" } })
+    const init29x = await refused
+    ok("T29d a second create on the same socket is refused", init29x.ok === false && /exists/i.test(String(init29x.error)), JSON.stringify(init29x))
     w.close()
+    const w2 = wsSession(W1, CREATE_TOKEN)
+    await w2.open()
+    w2.send({ op: "init", create: { sessionID: "ses_meta2", authLogin: "m", authPassword: "g", meta: { k: "v" } } })
+    const init29b = await w2.wait("init")
+    ok("T29b gated create ack reports auth:true", init29b.ok === true && init29b.auth === true, JSON.stringify(init29b))
+    w2.close()
     const admin = await req(W1, "GET", "/api/admin/shares", { token: CREATE_TOKEN })
     const all = admin.json?.shares ?? []
     const mine = all.find((s) => s.id === SID29)
