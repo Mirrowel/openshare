@@ -324,8 +324,9 @@ MIT — [LICENSE](LICENSE).
 cd share-plugin
 npm install
 npm run build          # dist/ + the single-file ci/openshare.js
-npm run test           # full matrix
-npm run test:quick     # everyday gate
+npm test               # the fast tier (~33s)
+npm run test:quick     # the CI gate (~60s)
+npm run test:full      # everything on wrangler (~115s), before a push
 ```
 
 The suites run the real production path — real `opencode serve` instances, a mock LLM provider, local `wrangler dev` workers, and the Bun backend parity runs. Architecture, suite layout, the release workflow, vendoring, and host-integration notes: [DEVELOPMENT.md](DEVELOPMENT.md).

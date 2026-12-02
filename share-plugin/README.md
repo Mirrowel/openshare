@@ -189,22 +189,30 @@ Releases are automatic (conventional commits). The plugin reports its version in
 npm install
 npm run build         # tsc -> dist/ + bun bundle -> ci/openshare.js (Bun on PATH)
 npm run typecheck
-npm run test          # full matrix via the parallel driver (~2.5 min)
-npm run test:quick     # everyday gate (~90s): parity + manual core + TUI + v2 + auth
+npm test               # the fast tier (~33s): unit, index, paging, auth, v2, manual core — Bun backends only
+npm run test:quick     # the CI gate (~60s): fast + three-variant parity + TUI flows
+npm run test:serve     # the real-host shards on demand (~100s)
+npm run test:full      # everything on wrangler (~115s), the pre-push gate
 ```
 
 Suites (shared machinery in `scripts/suite-lib.mjs`; every run is
 watchdogged, port-swept, and drives real `opencode serve` instances with
 a mock OpenAI-compatible provider — except where noted). The canonical
-suite table — what each covers, including the big/backends scale suites —
-lives in [`../DEVELOPMENT.md`](../DEVELOPMENT.md#test-suites); the
-everyday commands:
+suite table and the tier budgets — what each covers, including the
+big/backends scale suites — lives in
+[`../DEVELOPMENT.md`](../DEVELOPMENT.md#test-suites); the everyday
+commands:
 
-- `test:quick` — the everyday gate: parity + manual core + TUI + v2 + auth.
+- `test` / `test:fast` — the dev loop: everything below that needs no
+  real host beyond manual-core, on the Bun server.
+- `test:quick` — the CI gate: fast + parity + TUI flows.
 - `test:auth` / `test:server-auth` — the identity contract against the
   Cloudflare worker and the Bun backend.
 - `test:cli`, `node scripts/npm-e2e.mjs` — real `opencode run` / the
   published npm package — on demand only.
+- `test:live` — real `opencode run` against the deployed worker with a
+  pinned cheap model (`closedrouter/opencode-go/hy4-flash`); costs real
+  tokens, on demand only.
 
 Layout:
 

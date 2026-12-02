@@ -37,10 +37,20 @@ enforce it: the same auth/enroll suites run against both backends).
 
 ## Test suites
 
-`npm test` (matrix driver, bounded-scheduler parallel, ~2.5 min) / `npm run test:quick` (~90s).
+Tiers, each one bounded-scheduler wave (`scripts/run-matrix.mjs <tier>`; waves measured on the 12-logical-core reference box while otherwise quiet):
+
+| Command | Runs | Wave |
+|---|---|---|
+| `npm test` (= `test:fast`) | the dev loop: unit, index, paging, auth, v2-mock, manual-core. Every backend is the Bun server (no wrangler, no workerd) and at most 4 suites run at once | ~33s |
+| `npm run test:quick` | the CI gate: the fast tier + regression (three-variant parity) + tui-flow, the shared worker on wrangler | ~60s |
+| `npm run test:serve` | the real-host shards on demand: allmode, engine1, engine2, fanout, enroll a/b/public | ~100s |
+| `npm run test:full` | everything on wrangler, the production runtime — the pre-push gate | ~115s |
+
+A wave over its budget (about 30% above the measured figure) fails the run. `OPENSHARE_MATRIX_CONCURRENCY` caps the scheduler window, `OPENSHARE_MATRIX_BACKEND=bun` puts an explicit suite list on the Bun shared worker, `OPENSHARE_SUITE_TIMING=1` prints boot-phase timings, `OSH_MATRIX_BUDGET_S` overrides the budget (0 disables).
 
 | Suite | Covers |
 |---|---|
+| unit | the pure in-process blocks against `dist`: contract tombstone shape, config layering and enums, task-prompt pairing and the system-prompt similarity rule, the backfill page walk (v1/v2 cursors, stall guard), redaction |
 | regression | parity: legacy single file == standalone build == package (== package-dir via file:// URL) |
 | tui-reactivity (`ci:package`) | the compiled TUI dialogs against the real @opentui renderer: menu selection repaints, info-dialog keyboard focus moves and enter activates it, prompt round-trips, size picker applies — catches the "painted once, never repaints" class mock-host flow tests cannot see (family-plugin discipline) |
 | manual (core/allmode/engine shards) | dormancy, flag/backfill, unshare, re-share, read-auth opts, all-mode gating, undo tombstones, completed debounce, turn sockets, finalize, queued-prompt ordering (S13) |
@@ -58,6 +68,10 @@ What runs where: CI (`.github/workflows/ci.yml`) runs the **quick gate** on ever
 
 Suite rules of the road (all learned from live failures):
 
+- **No windows, no detached consoles**: suites and long commands run inline with an explicit timeout. A detached `cmd` shows a console window per run, and a console break once killed a whole matrix mid-flight.
+- **The provider tree is linked, never copied**: opencode installs its own `@opencode-ai/plugin` package (53 MB, 3,668 files) into every fresh config home on the first request. The matrix pre-warms one tree per opencode version (`%TEMP%/opencode/osh-provider-cache/<version>`, waiting for the install to finish) and every `opencode serve` links it with a junction: the first serve of a suite pays ~2.5s instead of ~15s, and a matrix run writes no file trees.
+- **Cheap primitives**: port and process sweeps read `netstat` (~100ms; the PowerShell cmdlets cost 1-2s per call), `opencode serve` is spawned directly (no `cmd.exe` hop), and wrangler runs from the installed package (`node node_modules/wrangler/bin/wrangler.js`, 2.6s to start) instead of `npx` (7.5s).
+- **Mock provider everywhere, one pinned exception**: every suite drives a mock OpenAI-compatible provider. `test:live` is the only real-inference run and pins a cheap model (`closedrouter/opencode-go/hy4-flash`; `OPENSHARE_LIVE_MODEL` overrides).
 - **TUI live-host debugging**: `OPENSHARE_TUI_DEBUG=1` makes every dialog open/settle and every keymap command invocation (plus any throw, with stack) append to `%TEMP%/openshare-tui-debug.log`; unset, it costs one env read. Run opencode with it when a TUI dialog misbehaves live and read the log back.
 - Every spawn gets **all three** XDG homes redirected — config alone is not isolation on opencode ≥1.18 (global plugin merge, machine-wide session DB, instance-lock port bumps).
 - Ports: fast TCP probes gate every sweep; sweeps only run when a port is actually occupied; the matrix driver assigns disjoint port ranges per suite.
