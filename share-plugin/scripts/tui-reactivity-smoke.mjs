@@ -113,6 +113,7 @@ try {
     ["info dialog buttons keep geometry across focus switch", fixture.verifyInfoDialogButtonsKeepGeometry],
     ["prompt input round-trips through keys", fixture.verifyPromptInputRoundTrips],
     ["size picker adjusts live", fixture.verifySizePickerAdjusts],
+    ["v2 sidebar chip claims sidebar.footer and follows the session store", fixture.verifyV2SidebarChip],
   ]
   for (const [name, check] of checks) {
     try {

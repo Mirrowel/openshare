@@ -49,6 +49,10 @@ export type V2TuiContext = {
   app: { version?: string; channel?: string }
   renderer: { root?: unknown }
   client: any
+  /** the host's reactive stores: a read inside a render re-runs on change */
+  data?: {
+    session?: { get(sessionID: string): unknown }
+  }
   keymap: {
     layer(input: () => V2KeymapLayer): void
     mode: { current(): string; push(mode: string): () => void }
@@ -81,6 +85,8 @@ export type V2TuiContext = {
       }): Promise<Value | undefined>
     }
     toast: { show(options: { title?: string; message: string; variant?: string; duration?: number }): void }
+    /** claims a place in the host's slot tree; returns the unregister */
+    slot?<Claim extends { render: (input: any) => unknown }>(claim: Claim): () => void
   }
 }
 
@@ -100,3 +106,13 @@ export type V2ResolvedTheme = {
 }
 
 export type V2TuiSetup = (context: V2TuiContext) => Promise<(() => void) | void> | (() => void) | void
+
+/** Read one token out of a resolved theme by path, undefined when absent. */
+export function pickThemeToken(source: unknown, ...path: Array<string | number>): unknown {
+  let current: unknown = source
+  for (const key of path) {
+    if (!current || typeof current !== "object") return undefined
+    current = (current as Record<string, unknown>)[key]
+  }
+  return current
+}

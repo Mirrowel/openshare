@@ -8,6 +8,7 @@
 
 import type { BoxRenderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
+import { createSignal } from "solid-js"
 import { __testInternals } from "../../dist/tui.js"
 
 type Layer = { commands: Array<{ name: string; run: (ctx?: unknown) => void }>; bindings: Array<{ key: string; cmd: string }> }
@@ -276,4 +277,51 @@ export async function verifySizePickerAdjusts(): Promise<void> {
   } finally {
     app.renderer.destroy()
   }
+}
+
+/** The v2 chip claims `sidebar.footer` and renders the share state from
+ *  the host's session store: nothing for an unshared session, the live /
+ *  dormant lines once a binding exists, and a repaint when the store
+ *  changes. The store read is reactive on the real host; here a signal
+ *  stands in for it. */
+export async function verifyV2SidebarChip(): Promise<void> {
+  let claim: { append?: string; render: (input: { sessionID: string }) => unknown } | undefined
+  let registered = true
+  const [session, setSession] = createSignal<Record<string, unknown> | undefined>(undefined)
+  const context = {
+    data: { session: { get: (sid: string) => (sid === "ses_1" ? session() : undefined) } },
+    theme: { text: { default: "#ffffff", subdued: "#888888", feedback: { success: { default: "#00ff00" }, warning: { default: "#ffff00" }, error: { default: "#ff0000" } } } },
+    ui: {
+      slot: (c: typeof claim) => {
+        claim = c
+        return () => {
+          registered = false
+        }
+      },
+      toast: { show: () => {} },
+    },
+  } as never
+  const dispose = __testInternals.createV2SidebarChip(context)
+  try {
+    if (!claim || claim.append !== "sidebar.footer") throw new Error("no sidebar.footer claim was registered")
+    const app = await mount(() => claim!.render({ sessionID: "ses_1" }))
+    // text chunks stay empty in this headless rig; the character frame is
+    // what the renderer would paint
+    const frame = () => (app.captureCharFrame() as string).split("\n").map((line) => line.trimEnd()).join("\n")
+    if (frame().includes("re:share")) throw new Error(`an unshared session shows a chip: ${JSON.stringify(frame())}`)
+    const binding = {
+      id: "ses_1",
+      metadata: { openshare: { v: 2, enabled: true, servers: { "http://127.0.0.1:9": { id: "abc123", secret: "s", rev: 0, url: "http://127.0.0.1:9/s/abc123" } } } },
+    }
+    setSession(binding)
+    await app.flush()
+    if (!frame().includes("◉ re:share — click to copy link")) throw new Error(`a live share shows no live chip: ${JSON.stringify(frame())}`)
+    setSession(undefined)
+    await app.flush()
+    if (frame().includes("re:share")) throw new Error(`the chip outlived its binding: ${JSON.stringify(frame())}`)
+    app.renderer.destroy()
+  } finally {
+    dispose()
+  }
+  if (registered) throw new Error("dispose did not unregister the claim")
 }

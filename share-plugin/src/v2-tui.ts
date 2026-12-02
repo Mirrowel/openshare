@@ -14,19 +14,11 @@
  */
 
 import { createSignal } from "solid-js"
-import { registerCommands } from "./commands.js"
+import { buildShareCommand, registerCommands } from "./commands.js"
 import type { ClientApi } from "./core.js"
+import { createV2SidebarChip } from "./sidebar-v2.js"
 import type { ShareDialogSelectOption, ShareHostApi, ShareHostKeymapLayer } from "./tui-host.js"
-import type { V2KeymapCommand, V2KeymapLayer, V2TuiContext, V2TuiSetup } from "./v2-types.js"
-
-function pickThemeToken(source: unknown, ...path: Array<string | number>): unknown {
-  let current: unknown = source
-  for (const key of path) {
-    if (!current || typeof current !== "object") return undefined
-    current = (current as Record<string, unknown>)[key]
-  }
-  return current
-}
+import { pickThemeToken, type V2KeymapCommand, type V2KeymapLayer, type V2TuiContext, type V2TuiSetup } from "./v2-types.js"
 
 function buildV2Theme(context: V2TuiContext) {
   // Read theme/mode live inside the getter so mid-session theme switches
@@ -298,17 +290,25 @@ export function buildV2HostApi(context: V2TuiContext): ShareHostApi {
 
 /**
  * v2 TUI plugin setup: registers the share commands (one reactive keymap
- * layer). Session-context wiring (currentSessionID) finalizes in phase 4
- * once the beta's session/route surface is verified.
+ * layer) and the sidebar chip (the host's `sidebar.footer` slot). Session
+ * context (currentSessionID) is not published by the v2 context yet; the
+ * commands resolve the session at run time.
  */
 export function createV2TuiSetup(): V2TuiSetup {
   return async (context: V2TuiContext) => {
     const host = buildV2HostApi(context)
     const sessionID = () => host.currentSessionID?.() ?? undefined
     const unregister = registerCommands(host, sessionID)
+    // the chip gets the live /share command instance so a click on a
+    // gone/dead share opens the share manager instead of copying a dead link
+    const shareCommand = buildShareCommand(host, sessionID)
+    const unregisterChip = context.ui.slot ? createV2SidebarChip(context, { onShareCommand: () => void shareCommand.run({}) }) : () => undefined
     return () => {
       try {
         unregister()
+      } catch {}
+      try {
+        unregisterChip()
       } catch {}
     }
   }

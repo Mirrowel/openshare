@@ -11,6 +11,7 @@ import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { ClientApi } from "./core.js"
 import { registerCommands, buildShareCommand } from "./commands.js"
 import { createSidebarSlot, dbgLog, dbg } from "./sidebar.js"
+import { createV2SidebarChip } from "./sidebar-v2.js"
 import { showAlertMenu, showConfirmMenu, showMenuOnce, showPromptOnce, showSizePickerOnce, toMenuOptions, tuiDebug, MenuDialog, InfoDialog, PromptDialog, SizePickerDialog } from "./dialogs.js"
 import { clampHeightPercent, kvHeightPercentOf, kvWidthOf } from "./ui-prefs.js"
 import type { ShareHostApi } from "./tui-host.js"
@@ -286,11 +287,11 @@ const tui: TuiPlugin = async (api) => {
   const sessionID = () => host.currentSessionID?.() ?? undefined
   const unregister = registerCommands(host, sessionID)
 
-  // sidebar chip (v1 slots; the v2 context has no slot registry). The
-  // slots registry has no unregister API — registration lives for the
-  // process lifetime. The chip gets the live /share command instance so a
-  // click on a gone/dead share opens the share manager (verify + modal)
-  // instead of copying a dead link.
+  // sidebar chip (v1 slots; the v2 host claims its `sidebar.footer` slot
+  // instead, see sidebar-v2.tsx). The slots registry has no unregister
+  // API - registration lives for the process lifetime. The chip gets the
+  // live /share command instance so a click on a gone/dead share opens
+  // the share manager (verify + modal) instead of copying a dead link.
   try {
     const shareCommand = buildShareCommand(host, sessionID)
     const slot = createSidebarSlot(api, { onShareCommand: () => void shareCommand.run({}) })
@@ -320,4 +321,4 @@ export default { id: "openshare", tui, setup: createV2TuiSetup() }
 // Test hooks for the in-process reactivity rig (scripts/tui-reactivity-smoke.mjs):
 // the real compiled dialogs driven against the real @opentui renderer, the way
 // the family plugins verify theirs. Nothing here runs in production paths.
-export const __testInternals = { MenuDialog, InfoDialog, PromptDialog, SizePickerDialog }
+export const __testInternals = { MenuDialog, InfoDialog, PromptDialog, SizePickerDialog, createV2SidebarChip }

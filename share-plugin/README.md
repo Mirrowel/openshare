@@ -169,8 +169,8 @@ queue, spool or wire:
   capped-height preview). Danger rows red, dirty rows green, inherited
   tier values dim, `[i]` panes paged (`## sections`, 1-9 jump),
   messages wrap in real bodies (no clipped one-liners).
-- Sidebar chip (v1 hosts — the v2 TUI context has no slot registry yet) —
-  share status next to the session title (`·N` when the session streams
+- Sidebar chip (v1: the `sidebar_title` slot; v2: the `sidebar.footer`
+  slot) — share status next to the session title (`·N` when the session streams
   to several servers); click copies the link. A share whose page died
   server-side renders `⊘ gone` — clicking opens the share manager, which
   verifies every bound server, auto-clears dead entries and offers
@@ -225,6 +225,8 @@ src/
   dialogs.tsx      MenuDialog/InfoDialog/PromptDialog + the sizing core (75% budget)
   ui-prefs.ts      menu size prefs (host kv store)
   sidebar.tsx      sidebar_title slot chip (v1, box-rooted)
+  sidebar-v2.tsx   the same chip on the v2 host (sidebar.footer slot)
+  chip-state.ts    chip state shared by both hosts (status, gone probe, copy)
   tui-host.ts      host facade interface
   v2-server.ts     v2 setup: event mapping + client adapter + v2->v1 conversion
   v2-tui.ts        v2 TUI adapter (dialogs, keymap, kv)
