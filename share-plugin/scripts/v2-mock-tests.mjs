@@ -468,6 +468,14 @@ try {
     const p = await r.json()
     return (p.data ?? []).some((m) => m.type === "message" && (m.data?.content ?? []).some((c) => c?.type === "text" && c?.text === "outage growth")) ? p : false
   }, "M2: restarted remote caught up", 60000)
+  // the replay's tail can still be landing after the content check above
+  // (session item, request items): B2 settles BEFORE the opt-out, or a
+  // late pre-opt-out frame reads as a post-opt-out write
+  const revB2AtOptOut = await waitFor(async () => {
+    const a = (await (await httpGet(`${B2_URL}/api/share/${shareB2}/data`)).json()).rev
+    await sleepAsync(700)
+    return (await (await httpGet(`${B2_URL}/api/share/${shareB2}/data`)).json()).rev === a ? a : false
+  }, "M2: restarted remote settled", 20000)
   const w1Now = await (await httpGet(`${WORKER_URL}/api/share/${shareW1}/data`)).json()
   check("M2: outage spool replays on reconnect (parity, no dupe churn)",
     JSON.stringify(caughtUp.data.map((i) => i.type)) === JSON.stringify(w1Now.data.map((i) => i.type)),
@@ -485,7 +493,6 @@ try {
   currentBinding.servers[B2_URL] = { ...currentBinding.servers[B2_URL], optedOut: true }
   mock2.store.sessions.get(mock2.SID).metadata = { openshare: currentBinding }
   mock2.emit(mock2.event("session.metadata.updated", { metadata: { openshare: currentBinding } }))
-  const revB2AtOptOut = caughtUp.rev
   mock2.store.messages.set(mock2.SID, [mock2.userMessage(), mock2.assistantMessage("post opt-out growth")])
   mock2.emit(mock2.event("session.text.ended"))
   await waitFor(async () => {

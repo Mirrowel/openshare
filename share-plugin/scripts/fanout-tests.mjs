@@ -208,19 +208,22 @@ try {
   serve = serve2
 
   // ---- F3: mid-session server join via settings-home write -----------------
-  // (the TUI's "Set active" writes the settings home; the engine's 5s
-  // target refresh picks it up, creates the remote, and the fan-out
-  // backfill mirrors the FULL history — the 0/2/500-message requirement)
+  // (the TUI's "Set active" writes the settings home; the engine re-resolves
+  // its targets - throttled to 5s - when a bound session enqueues its next
+  // item, creates the remote, and the fan-out backfill mirrors the FULL
+  // history — the 0/2/500-message requirement)
   const before2 = (await adminList(W2_URL, "/api/admin/shares")).shares ?? []
   check("F3: no NEW share on server2 yet (only F1's leftover)", before2.length === 1, String(before2.length))
 
   // activate server2 through the settings home (exactly what the TUI does)
   const homeCfg = join(serve3sandbox, "xdg", "opencode", "openshare.config.json")
   writeFileSync(homeCfg, JSON.stringify({ servers: { [W2_URL]: { token: CREATE_TOKEN, active: true } } }, null, 2))
-  // deterministic signal: the engine logs its fan-out adoption to stderr
-  // (target refresh is throttled to ~5s; poll instead of sleeping past it)
-  await waitFor(() => (serve.output().includes("fan-out set grew") ? true : undefined), "F3: engine adopted server2", 30000)
+  // Adoption is event-driven: there is no timer, so the next turn is what
+  // carries the join (a quiet session re-sends nothing: a turn-end session
+  // update that only bumps time.updated is deduped). The engine logs its
+  // fan-out adoption to stderr - the deterministic signal.
   await promptSession(serve, lateSid, "late join turn two")
+  check("F3: engine adopted server2", serve.output().includes("fan-out set grew"))
   await waitFor(async () => {
     const shares = (await adminList(W2_URL, "/api/admin/shares")).shares ?? []
     return shares.some((s) => s.sessionID === lateSid) ? shares : undefined

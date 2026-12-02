@@ -48,10 +48,12 @@ const watchdog = setTimeout(() => {
 }, WATCHDOG_MS)
 
 const failures = []
+const t0 = Date.now()
 const check = (label, ok, detail) => {
-  if (ok) console.log(`PASS ${label}`)
+  const at = `[+${((Date.now() - t0) / 1000).toFixed(1)}s]`
+  if (ok) console.log(`PASS ${label} ${at}`)
   else {
-    console.log(`FAIL ${label}${detail ? `: ${detail}` : ""}`)
+    console.log(`FAIL ${label}${detail ? `: ${detail}` : ""} ${at}`)
     failures.push(label)
   }
 }

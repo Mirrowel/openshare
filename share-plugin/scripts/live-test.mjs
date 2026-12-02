@@ -1,10 +1,13 @@
-// Open(code)Share LIVE test — no mocks: real `opencode run`, the machine's
-// default model, the real deployed worker, real tools (glob/read/grep/bash/
-// edit/task), and the config read from the opencode config folder
+// Open(code)Share LIVE test — no mocks: real `opencode run`, a PINNED cheap
+// model, the real deployed worker, real tools (glob/read/grep/bash/edit/
+// task), and the config read from the opencode config folder
 // (~/.config/opencode/openshare.config.json).
 //
 //   Phase A: CI single-file bundle via OPENCODE_CONFIG (one-file config)
 //   Phase B: the proper package via a PROJECT merge config (plugin entry)
+//
+// The model is pinned, never the machine default: this run costs real
+// tokens. OPENSHARE_LIVE_MODEL overrides the pin.
 //
 // Run: npm run test:live   (not part of `npm run test` — costs real tokens)
 
@@ -18,6 +21,7 @@ import { sleep, waitFor, httpGet, carriesBinding } from "./suite-lib.mjs"
 const CI_BUNDLE = fileURLToPath(new URL("../ci/openshare.js", import.meta.url)).replace(/\\/g, "/")
 const PKG_DIR = fileURLToPath(new URL("..", import.meta.url)).replace(/\\/g, "/")
 const LIVE_CFG = join(process.env.USERPROFILE ?? process.env.HOME ?? ".", ".config", "opencode", "openshare.config.json")
+const LIVE_MODEL = process.env.OPENSHARE_LIVE_MODEL ?? "closedrouter/opencode-go/hy4-flash"
 
 const WATCHDOG_MS = 20 * 60 * 1000
 const watchdog = setTimeout(() => {
@@ -38,6 +42,7 @@ const live = JSON.parse(readFileSync(LIVE_CFG, "utf8"))
 const WORKER = live.workerUrl
 if (!WORKER || !live.createToken) throw new Error(`live config missing workerUrl/createToken: ${LIVE_CFG}`)
 console.log(`worker: ${WORKER} (config: ${LIVE_CFG})`)
+console.log(`model: ${LIVE_MODEL}`)
 
 const TOOL_PROMPT = [
   "Use your tools on this repo, in order:",
@@ -88,12 +93,15 @@ function runOpencode(args, cwd, extraEnv = {}) {
 }
 
 async function verifyShare(label, shareId, expectSubagent) {
+  // contract v2: parts are embedded in message content; tool parts are
+  // content entries of type "tool" on an assistant message
+  const toolNames = (parsed) => [...new Set((parsed.data ?? []).flatMap((i) => (i.type === "message" && Array.isArray(i.data?.content) ? i.data.content : [])).filter((c) => c?.type === "tool").map((c) => c.name))]
   const body = await waitFor(async () => {
     const r = await httpGet(`${WORKER}/api/share/${shareId}/data`, { timeoutMs: 15000 })
     if (!r.ok) throw new Error(`${r.status}`)
     const parsed = await r.json()
     const types = (parsed.data ?? []).map((i) => i.type)
-    return parsed.status === "completed" && types.includes("session") && types.includes("message") && types.includes("part") ? parsed : undefined
+    return parsed.status === "completed" && types.includes("session") && types.includes("message") && toolNames(parsed).includes("bash") ? parsed : undefined
   }, `${label}: share complete on the live worker`, 180000)
   const items = body.data
   const types = items.map((i) => i.type)
@@ -101,7 +109,7 @@ async function verifyShare(label, shareId, expectSubagent) {
   check(`${label}: model item present`, types.includes("model"))
   check(`${label}: session_diff present`, types.includes("session_diff"))
 
-  const tools = [...new Set(items.filter((i) => i.type === "part" && i.data?.type === "tool").map((i) => i.data.tool))]
+  const tools = toolNames(body)
   console.log(`  tool parts: ${tools.join(",")}`)
   check(`${label}: bash tool ran`, tools.includes("bash"))
   check(`${label}: read tool ran`, tools.includes("read") || tools.includes("glob") || tools.includes("grep"))
@@ -127,6 +135,7 @@ async function phaseA(root) {
       {
         $schema: "https://opencode.ai/config.json",
         plugin: [CI_BUNDLE],
+        model: LIVE_MODEL,
         permission: { edit: "allow", bash: "allow" },
       },
       null,
@@ -163,6 +172,7 @@ async function phaseB(root) {
       {
         $schema: "https://opencode.ai/config.json",
         plugin: [`file:///${PKG_DIR.replace(/\\/g, "/")}`],
+        model: LIVE_MODEL,
         permission: { edit: "allow", bash: "allow" },
       },
       null,
