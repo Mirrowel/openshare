@@ -427,8 +427,20 @@ title/version/model.
    frame of a share carries every session's index (up to 20 000 tuples;
    the rest load on demand). `since=<rev>` on a paged share answers only
    the items touched since, tombstones included, with no index. An
-   unpaged `/data` on a share whose messages exceed `MAX_CACHE_JSON`
-   (8 MB) is refused with 413: update the viewer,
+    unpaged `/data` on a share whose messages exceed `MAX_CACHE_JSON`
+    (8 MB) is refused with 413: update the viewer,
+
+   **Request-capture items** ride the skeleton: `system_prompt`
+   (`data = {id, text, created, model?, agent?}`, one per change of a
+   session's prompt) and `tools` (`data = {id, tools: [{name,
+   description, input}], created, source}`), keyed
+   `<type>/<sessionID>/<id>`, tombstoned by the same key. The prompt's
+   text gets the same path rewriting as tool inputs (the session's working
+   folder and home directory, in either slash form, become `.`/relative
+   and `~`, matched only at a name boundary so a sibling folder sharing
+   the prefix is left alone); the facts come per session from its
+   `pmeta` entry, so a share whose session item carries no inline
+   directory is rewritten too.
 
   `GET /api/share/:id/snapshot` and `GET /s/:id/snapshot` (ONE
   self-contained HTML file: the viewer, every chunk it can reach and the
