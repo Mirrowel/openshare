@@ -441,6 +441,33 @@ try {
   const okJ = g({ rows: 4000, rate30: 1.04 * r, rate6: 1.04 * r }) === 1 && g({ rows: 4000, rate30: 1.06 * r, rate6: 1.06 * r }) > 1
   console.log(`${okJ ? "PASS" : "FAIL"} pace: the margin absorbs a 4% overshoot, not a 6% one`)
   if (!okJ) failures.push("pace: margin")
+  // --- requests: hints slow first, and never speed back up within a day ---
+  // The request budget is spent mostly by hints (two messages a second
+  // while a share is watched). A stage reached holds for the day: a
+  // slowed stream reads as falling demand, and a controller easing on
+  // that would swing.
+  const { hintMsFor, REQ_BUDGET_PER_DAY, REQ_STAGES, paceAdvice } = await import(new URL("../../tools/pace.mjs", import.meta.url))
+  const fair10 = REQ_BUDGET_PER_DAY / 10
+  const [s1, s2] = REQ_STAGES
+  const okR1 = hintMsFor(0, fair10) === 0 && hintMsFor(fair10 * s1[0] - 1, fair10) === 0 && hintMsFor(Math.ceil(fair10 * s1[0]), fair10) === s1[1] && hintMsFor(Math.ceil(fair10 * s2[0]), fair10) === s2[1]
+  console.log(`${okR1 ? "PASS" : "FAIL"} requests: hints step at 60% and 85% of the fair share`)
+  if (!okR1) failures.push("requests: stages")
+  const okR2 = hintMsFor(10, fair10, s1[1]) === s1[1] && hintMsFor(10, fair10, s2[1]) === s2[1] && hintMsFor(10, 0) === s2[1]
+  console.log(`${okR2 ? "PASS" : "FAIL"} requests: a stage holds for the day, and no fair share sits at the top stage`)
+  if (!okR2) failures.push("requests: ratchet")
+  const okR3 = paceAdvice(1, s1[1]).hintMs === s1[1] && paceAdvice(1).hintMs === 0 && paceAdvice(1).hintMaxMs === s2[1]
+  console.log(`${okR3 ? "PASS" : "FAIL"} requests: the advice carries the hint floor and the ceiling is the top stage`)
+  if (!okR3) failures.push("requests: advice")
+  // ten shares watched and streaming nonstop: 2 hints a second is 360
+  // billed requests an hour (8,640 a day, the whole fair share of ten),
+  // so the first stage lands early in the afternoon and the second in
+  // the evening; at the top stage the stream costs a quarter of its
+  // unpaced rate for the rest of the day
+  const perHour = 2 * 3600 * 0.05
+  const hoursTo = (frac) => (frac * fair10) / perHour
+  const okR4 = hoursTo(s1[0]) > 13 && hoursTo(s1[0]) < 14 && hoursTo(s2[0]) > 18 && hoursTo(s2[0]) < 20 && s1[1] === 2 * 500 && s2[1] === 4 * 500
+  console.log(`${okR4 ? "PASS" : "FAIL"} requests: a nonstop watched share reaches the stages at ${hoursTo(s1[0]).toFixed(1)}h and ${hoursTo(s2[0]).toFixed(1)}h`)
+  if (!okR4) failures.push("requests: worst case")
   // a base past the ceiling is the user's own cadence: never sped up
   const okK = paced(300000, { factor: 1, liveMaxMs: 120000 }, "liveMaxMs") === 300000 && paced(300000, { factor: 12, liveMaxMs: 120000 }, "liveMaxMs") === 300000
   console.log(`${okK ? "PASS" : "FAIL"} pace: a base past the ceiling keeps its own cadence`)

@@ -193,7 +193,7 @@ async function serveOgIndex(req, env, url) {
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
-import { ROW_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair } from "../tools/pace.mjs"
+import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
 
 /** The governor's tick: how often the sweeper re-counts the day's active
  * shares (one alarm row each) and how long a share trusts the count. */
@@ -935,6 +935,15 @@ export class ShareDO {
     this.samples = []
     this.norm = 0
     this.advice = undefined
+    // billed requests since the last write that carried the count out
+    // (tools/pace.mjs REQ_BUDGET_PER_DAY): an incoming WebSocket message
+    // is a twentieth, anything else that reaches this object or that it
+    // calls is one
+    this.reqCount = 0
+  }
+
+  countReq(weight) {
+    this.reqCount += weight
   }
 
   /** Run a socket frame after the previous one settled. webSocketMessage
@@ -1005,9 +1014,12 @@ export class ShareDO {
     if (meta.govDay !== day) {
       meta.govDay = day
       meta.govRows = 0
+      meta.govReqs = 0
+      meta.govHintMs = 0
     }
     if (!(now - (meta.govRegAt ?? 0) < ACTIVITY_TTL_MS)) {
       meta.govRegAt = now
+      this.countReq(1)
       try {
         await this.env.SWEEPER.get(this.env.SWEEPER.idFromName("singleton")).fetch("https://sweeper/note-active", { method: "POST", body: this.state.id.name })
         this.advice = undefined
@@ -1023,7 +1035,8 @@ export class ShareDO {
       this.advice = { n, at: now }
     }
     const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
-    return { day, now, rows: meta.govRows ?? 0, fair: budget / this.advice.n }
+    const reqBudget = Math.max(1, Number(this.env.DAILY_REQ_BUDGET) || REQ_BUDGET_PER_DAY)
+    return { day, now, rows: meta.govRows ?? 0, fair: budget / this.advice.n, reqFair: reqBudget / this.advice.n }
   }
 
   /** The governor's write side, after the apply's rows are known: the
@@ -1050,7 +1063,7 @@ export class ShareDO {
     meta.govF = this.factor
     meta.govNorm = this.norm
     meta.govAt = ctx.now
-    return paceAdvice(this.factor)
+    return paceAdvice(this.factor, meta.govHintMs ?? 0)
   }
 
   /** The governor's numbers for the TUI's server line, sent only to an
@@ -1075,8 +1088,9 @@ export class ShareDO {
       this.advice = { n, at: now }
     }
     const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
-    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget }
-    return { factor: state.factor, gov }
+    const reqBudget = Math.max(1, Number(this.env.DAILY_REQ_BUDGET) || REQ_BUDGET_PER_DAY)
+    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget, reqs: Math.round(meta.govReqs ?? 0) }
+    return { factor: state.factor, gov, hintMs: hintMsFor(meta.govReqs ?? 0, reqBudget / this.advice.n, meta.govHintMs ?? 0) }
   }
 
 
@@ -1105,6 +1119,7 @@ export class ShareDO {
 
   /** AuthDO RPC from inside the socket lifecycle. */
   async authCall(route, body) {
+    this.countReq(1)
     const r = await this.env.AUTH_DO.get(this.env.AUTH_DO.idFromName("singleton")).fetch("https://auth" + route, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1124,6 +1139,7 @@ export class ShareDO {
   }
 
   async webSocketMessage(ws, message) {
+    this.countReq(0.05)
     if (!this.sockState(ws)) return
     return this.enqueue(() =>
       this.pluginFrame(ws, message).catch((e) => {
@@ -1387,7 +1403,7 @@ export class ShareDO {
         paused: r.paused === true,
         viewers: this.viewerCount(),
         joins: this.viewerJoins ?? 0,
-        pace: paceAdvice(hs.factor),
+        pace: paceAdvice(hs.factor, hs.hintMs),
         ...(ident.root ? { gov: hs.gov } : {}),
       })
     }
@@ -1688,6 +1704,8 @@ export class ShareDO {
   async fetch(req) {
     const url = new URL(req.url)
     const path = url.pathname
+    // the object's own internal calls (https://do/...) are not requests
+    if (url.hostname !== "do") this.countReq(1)
     const json = (code, body) => new Response(JSON.stringify(body), { status: code, headers: { "content-type": "application/json" } })
 
     if (path === "/ws" && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
@@ -2594,7 +2612,8 @@ export class ShareDO {
     // what the plugin reads from every ack (pause state, viewers, pace).
     if (!puts.size && !hardDels.length && !indexWrites && !statusChanged && !summariesDirty && !privChanged) {
       this.setGate(meta)
-      return [200, { ok: true, rev: meta.rev ?? 0, noop: true, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), ...(body.root ? { gov: this.govInfo(gov, meta) } : {}) }]
+      const hintMs = hintMsFor((meta.govReqs ?? 0) + this.reqCount, gov.reqFair, meta.govHintMs ?? 0)
+      return [200, { ok: true, rev: meta.rev ?? 0, noop: true, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor, hintMs), ...(body.root ? { gov: this.govInfo(gov, meta) } : {}) }]
     }
     meta.rev = rev
     meta.lastActive = Date.now()
@@ -2602,9 +2621,13 @@ export class ShareDO {
     if (statusChanged) meta.status = body.status
     this.setGate(meta)
     if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
-    // the governor's counter rides this very write; its state (factor,
-    // demand sample) leaves on it for whichever instance wakes next
+    // the governor's counters ride this very write; its state (factor,
+    // demand sample, the request count and the hint stage it ratcheted)
+    // leaves on it for whichever instance wakes next
     meta.govRows = gov.rows + rowWrites
+    meta.govReqs = (meta.govReqs ?? 0) + this.reqCount
+    this.reqCount = 0
+    meta.govHintMs = hintMsFor(meta.govReqs, gov.reqFair, meta.govHintMs ?? 0)
     const pace = this.governUpdate(gov, rowWrites, meta)
     this.govCtxRows = meta.govRows
     await this.state.storage.put("meta", meta)
@@ -2618,7 +2641,7 @@ export class ShareDO {
 
   /** The governor's numbers for a root-token ack. */
   govInfo(gov, meta) {
-    return { rows: Math.round(meta.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY) }
+    return { rows: Math.round(meta.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((meta.govReqs ?? 0) + this.reqCount) }
   }
 
   /** One-time session summaries for shares created before summaries were
@@ -2665,6 +2688,7 @@ export class ShareDO {
 
   // finalize alarm: plugin gone without goodbye past the window
   async alarm() {
+    this.countReq(1)
     // index-write retry (a failed KV index put at /init would otherwise
     // orphan the share from purge + TTL sweeps) — then finalize backstop;
     // both may be pending, so NO early return after the retry

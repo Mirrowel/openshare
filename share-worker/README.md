@@ -49,6 +49,7 @@ The worker owns the connection rules; the plugin clamps itself into these on con
 | `DEBOUNCE_MIN_MS` / `DEBOUNCE_MAX_MS` | `1000` / `3600000` | Allowed client sync interval (the clamp window, for the live and the unwatched cadence alike). |
 | `COMPLETED_DELAY_MAX_MS` | `60000` | Allowed client completed-delay. |
 | `DAILY_ROW_BUDGET` | `70000` | Rows a day the shares together may write (the free tier's 100k less room for the auth object, the sweeper and expiring shares). Each share counts its own rows; see [Write governor](#write-governor). |
+| `DAILY_REQ_BUDGET` | `80000` | Billed requests a day the shares together may cause (an incoming socket message bills a twentieth of one). Hints slow first; see [Write governor](#write-governor). |
 
 Share statuses: `live`, `completed`, `error` (terminal turn failure -
 recovered retries are forgiven), `interrupted` (server-side only: plugin
@@ -112,11 +113,21 @@ registrations and the row deletes of expiring shares):
   6-minute windows; when it passes what the remaining fair share allows
   for the rest of the day, every ack tells the plugin a factor to
   stretch its intervals by, inside ceilings (live 120s, unwatched 900s,
-  hints 1s). It brakes at once and eases at most a quarter per sample;
+  hints 2s). It brakes at once and eases at most a quarter per sample;
 - past its fair share with 20% slack, a frame carrying items is refused
   with a retry time (30 min) and writes nothing: the plugin holds those
   chunks spooled and keeps live hints flowing; a status-only frame
   always lands.
+
+Requests are the other wall (100k a day free, and a Durable Object
+request bills for each twentieth of an incoming socket message). Each
+share counts its billed requests the same way under
+`DAILY_REQ_BUDGET` (default 80k: page loads, auth checks and the
+sweeper keep the rest). Hints are the bulk of a watched share's traffic,
+so they slow first: past 60% of the fair share the hint interval steps
+to 1s, past 85% to 2s, and a stage holds for the day (a slowed stream
+must not read as falling demand). Persistence follows the row factor
+alone.
 
 KV writes (1k/day free) are one per share create and one per change of
 the active-share count. On public servers the global anonymous-create

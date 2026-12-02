@@ -280,10 +280,12 @@ type Message = { info?: Record<string, unknown>; parts?: Record<string, unknown>
 /** Server-authoritative socket policy (WS init ack + /health). */
 /** The server's write governor advice for one share (tools/pace.mjs): the
  * plugin stretches its own base intervals by `factor`, inside the
- * server's ceilings. Factor 1 = no advice. */
-type Pace = { factor: number; liveMaxMs: number; unwatchedMaxMs: number; hintMaxMs: number }
+ * server's ceilings; `hintMs` is the floor the server's REQUEST budget
+ * puts under the hint interval (0 = none), so hints slow first and
+ * persistence follows only the row factor. Factor 1 = no advice. */
+type Pace = { factor: number; liveMaxMs: number; unwatchedMaxMs: number; hintMaxMs: number; hintMs: number }
 
-const NO_PACE: Pace = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity }
+const NO_PACE: Pace = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity, hintMs: 0 }
 
 type ServerPolicy = {
   mode: "persistent" | "turn"
@@ -809,8 +811,9 @@ export function createEngine(deps: EngineDeps): Engine {
       liveMaxMs: num(p.liveMaxMs, prev.liveMaxMs),
       unwatchedMaxMs: num(p.unwatchedMaxMs, prev.unwatchedMaxMs),
       hintMaxMs: num(p.hintMaxMs, prev.hintMaxMs),
+      hintMs: num(p.hintMs, 0),
     }
-    if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs) return
+    if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs && next.hintMs === prev.hintMs) return
     policyMap.set(r.url, { ...policyOf(r.url), pace: next })
     if (debugEvents) log(`pace ${r.url.slice(0, 24)}: x${prev.factor} -> x${next.factor}`)
     syncHintTimer(st)
@@ -3163,8 +3166,9 @@ export function createEngine(deps: EngineDeps): Engine {
    * timer is the one per-session cost of live mode, and it stops with the
    * last viewer. */
   const syncHintTimer = (st: SessionState) => {
-    // the interval follows the slowest advice among the watched remotes
-    const wantMs = Math.max(...[...st.remotes.values()].filter((r) => r.watched).map((r) => paced(cfg.hintMs, r, "hintMaxMs")))
+    // the interval follows the slowest advice among the watched remotes;
+    // the request budget's floor applies to hints alone
+    const wantMs = Math.max(...[...st.remotes.values()].filter((r) => r.watched).map((r) => Math.max(policyOf(r.url).pace.hintMs, paced(cfg.hintMs, r, "hintMaxMs"))))
     const want = cfg.hints && st.hintOn && [...st.remotes.values()].some((r) => r.watched) && !st.closed
     if (want && st.hintTimer && st.hintMs !== wantMs) {
       clearInterval(st.hintTimer)

@@ -52,6 +52,11 @@ MAX_TTL_HOURS = "2160"
 #                          object, the sweeper and expiring shares - each
 #                          share counts its own rows and is paced, then
 #                          refused past its fair share with 20% slack)
+#   DAILY_REQ_BUDGET: billed requests a day the shares together may cause
+#                          (80000; an incoming plugin socket message bills
+#                          a twentieth of one, and hints are the bulk of
+#                          it - past 60% / 85% of a share's fair share its
+#                          hint interval steps to 1s / 2s for the day)
 # SOCKET_POLICY = "auto"
 # TURN_GRACE_MS = "120000"
 # IDLE_DROP_MS = "600000"

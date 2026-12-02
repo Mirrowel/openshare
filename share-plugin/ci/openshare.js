@@ -1198,7 +1198,7 @@ function activeRules(userPatterns) {
 }
 
 // src/core.ts
-var NO_PACE = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity };
+var NO_PACE = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity, hintMs: 0 };
 var DEFAULT_POLICY = {
   mode: "persistent",
   turnGraceMs: 120000,
@@ -1569,12 +1569,13 @@ function createEngine(deps) {
     };
     const prev = policyOf(r.url).pace;
     const next = {
-      factor: Math.max(1, num(p.factor, prev.factor)),
-      liveMaxMs: num(p.liveMaxMs, prev.liveMaxMs),
-      unwatchedMaxMs: num(p.unwatchedMaxMs, prev.unwatchedMaxMs),
-      hintMaxMs: num(p.hintMaxMs, prev.hintMaxMs)
+      factor: Math.max(1, num2(p.factor, prev.factor)),
+      liveMaxMs: num2(p.liveMaxMs, prev.liveMaxMs),
+      unwatchedMaxMs: num2(p.unwatchedMaxMs, prev.unwatchedMaxMs),
+      hintMaxMs: num2(p.hintMaxMs, prev.hintMaxMs),
+      hintMs: num2(p.hintMs, 0)
     };
-    if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs)
+    if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs && next.hintMs === prev.hintMs)
       return;
     policyMap.set(r.url, { ...policyOf(r.url), pace: next });
     if (debugEvents)
@@ -3419,7 +3420,7 @@ function createEngine(deps) {
     }
   };
   const syncHintTimer = (st) => {
-    const wantMs = Math.max(...[...st.remotes.values()].filter((r) => r.watched).map((r) => paced(cfg.hintMs, r, "hintMaxMs")));
+    const wantMs = Math.max(...[...st.remotes.values()].filter((r) => r.watched).map((r) => Math.max(policyOf(r.url).pace.hintMs, paced(cfg.hintMs, r, "hintMaxMs"))));
     const want = cfg.hints && st.hintOn && [...st.remotes.values()].some((r) => r.watched) && !st.closed;
     if (want && st.hintTimer && st.hintMs !== wantMs) {
       clearInterval(st.hintTimer);

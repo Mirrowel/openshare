@@ -42,11 +42,45 @@ export const PACE_RELEASE_STEP = 0.25
  * intervals through the factor inside these). */
 export const PACE_LIVE_MAX_MS = 120_000
 export const PACE_UNWATCHED_MAX_MS = 900_000
-export const PACE_HINT_MAX_MS = 1000
+export const PACE_HINT_MAX_MS = 2000
 /** The largest factor worth naming: the live ceiling over its base, so a
  * spent day sits at the ceilings without inflating the demand measure
  * (which multiplies rows by the factor in force). */
 export const PACE_FACTOR_MAX = 12
+
+/** Billed Durable Object requests a day the shares together may cause:
+ * the free 100k less room for viewer page loads, auth checks and the
+ * sweeper. An incoming WebSocket message bills a twentieth of a request;
+ * outgoing messages are free. Hints are the bulk of a watched share's
+ * traffic (two messages a second while it streams), so the request
+ * budget is what bounds them. */
+export const REQ_BUDGET_PER_DAY = 80_000
+/** Hint slowdown stages by the share's spent fraction of its fair share
+ * of the request budget: hints slow FIRST, persistence follows only on
+ * the row factor. A ratchet: a stage, once reached, holds for the day,
+ * because a slowed stream reads as falling demand and a controller that
+ * eased on it would swing (slow, measure less, speed up, slow again). */
+export const REQ_STAGES = [
+  [0.6, 1000],
+  [0.85, 2000],
+]
+
+/**
+ * The slowest hint interval the share's request spend calls for today.
+ *
+ * `reqs` is the share's billed request count for the current day, `fair`
+ * its fair share of `REQ_BUDGET_PER_DAY`, `prevMs` the stage already
+ * reached today (0 for none). Returns the stage's interval, never below
+ * `prevMs`; a share past every stage, or without a fair share, sits at
+ * the top one until the day resets.
+ */
+export function hintMsFor(reqs, fair, prevMs = 0) {
+  if (!(fair > 0)) return Math.max(prevMs, REQ_STAGES[REQ_STAGES.length - 1][1])
+  const spent = reqs / fair
+  let ms = 0
+  for (const [frac, hint] of REQ_STAGES) if (spent >= frac) ms = hint
+  return Math.max(prevMs, ms)
+}
 
 /**
  * Next pace factor from a share's own numbers.
@@ -133,16 +167,18 @@ export function overFair(rows, fair, hasItems) {
 }
 
 /**
- * The advice a plugin acts on for one share: the factor and the ceilings
- * it applies to its own base intervals. The plugin stretches whichever
- * interval its remotes are on.
+ * The advice a plugin acts on for one share: the factor, the ceilings it
+ * applies to its own base intervals, and `hintMs`, the floor the request
+ * budget puts under the hint interval (0 = none). The plugin stretches
+ * whichever interval its remotes are on.
  */
-export function paceAdvice(factor) {
+export function paceAdvice(factor, hintMs = 0) {
   return {
     factor,
     liveMaxMs: PACE_LIVE_MAX_MS,
     unwatchedMaxMs: PACE_UNWATCHED_MAX_MS,
     hintMaxMs: PACE_HINT_MAX_MS,
+    hintMs,
   }
 }
 
