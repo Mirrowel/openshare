@@ -138,6 +138,16 @@ type RemoteState = {
   /** the server's daily write quota is exhausted: park until it resets */
   quotaRemote?: boolean
   quotaTimer: ReturnType<typeof setTimeout> | null
+  /** live hints: running frame number per persisted rev, and a viewer
+   * that joined while the share was live waits on a whole-item snapshot */
+  hseq: number
+  snapshotNext: boolean
+  /** the emission this remote last received; behind hintEmits = it missed
+   * hints while its flush was in flight */
+  hintSeen: number
+  /** the server's viewer-attach counter (a rewinding viewer rejoins
+   * without changing the count; the counter still moves) */
+  joins: number
   /** the id a CREATE will open its socket on (minted client-side: one
    * socket per share, on the share's own object, so the id precedes the
    * connection); dropped when the server refuses it as taken */
@@ -210,6 +220,22 @@ type SessionState = {
   paused: boolean
   /** the "frames queued under pause" line printed once per pause */
   pausedParkLogged: boolean
+  /** Live hints (never persisted): message items changed since the last
+   * persist, their content as of the last hint, and the deltas not yet
+   * sent. Active only while a remote is watched (hintOn). */
+  hintOn: boolean
+  hintTimer: ReturnType<typeof setInterval> | null
+  hintItems: Map<string, unknown>
+  hintDirty: Set<string>
+  hintByMsg: Map<string, string>
+  hintBase: Map<string, string>
+  /** v1 token deltas landed since the last hint tick, by message: the
+   * merged parts grow per token, the message is normalized (and passes
+   * the trust pass) once per tick, not per token. */
+  hintDelta: Map<string, string>
+  /** counts hint emissions: a remote that missed one (its flush was in
+   * flight) gets a snapshot when its ack arrives */
+  hintEmits: number
   /** when the owner's own settings last set the pause gate (applyOpts):
    * the server reconcile stands down for PAUSE_LOCAL_GRACE_MS after it */
   pausedChangedAt: number
@@ -683,6 +709,10 @@ export function createEngine(deps: EngineDeps): Engine {
         lastFlushAt: 0,
         forceNext: false,
         quotaTimer: null,
+    hseq: 0,
+    snapshotNext: false,
+    hintSeen: 0,
+    joins: 0,
       }
       st.remotes.set(url, r)
     }
@@ -803,6 +833,14 @@ export function createEngine(deps: EngineDeps): Engine {
      * pending+spool but no frame is sent until the flag clears */
     paused: false,
     pausedParkLogged: false,
+    hintOn: false,
+    hintTimer: null,
+    hintItems: new Map(),
+    hintDirty: new Set(),
+    hintByMsg: new Map(),
+    hintBase: new Map(),
+    hintDelta: new Map(),
+    hintEmits: 0,
     pausedChangedAt: 0,
     parkedProbe: null,
     activated: false,
@@ -1890,8 +1928,18 @@ export function createEngine(deps: EngineDeps): Engine {
    * on an unwatched share brings it current at once (the next scheduled
    * flush pulled forward, nothing extra); the last one leaving ends live
    * mode only after a grace, so a reload never swings the cadence. */
-  const setViewers = (st: SessionState, r: RemoteState, n: number) => {
+  /** The server's viewer announcement. `joins` is its viewer-attach
+   * counter: a viewer that rewinds (closes and re-wires) rejoins without
+   * moving the count, and it still needs its snapshot. Without the
+   * counter (an older server) a rising count stands in for a join. */
+  const setViewers = (st: SessionState, r: RemoteState, n: number, joins?: number) => {
     const count = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0
+    const joined = typeof joins === "number" ? joins > r.joins : count > r.viewers
+    if (typeof joins === "number") r.joins = joins
+    // the server announces on every attach and every socket event: a count
+    // that did not move and nobody joining changes nothing (no snapshot,
+    // no flush, no timer)
+    if (count === r.viewers && !joined) return
     r.viewers = count
     if (count > 0) {
       if (r.unwatchTimer) {
@@ -1903,6 +1951,8 @@ export function createEngine(deps: EngineDeps): Engine {
       if (!wasWatched) {
         cancelHold(r)
         r.forceNext = true
+        st.hintOn = cfg.hints
+        syncHintTimer(st)
         if (st.queue.size) {
           chain = chain
             .then(() => {
@@ -1914,6 +1964,10 @@ export function createEngine(deps: EngineDeps): Engine {
           chain = chain.then(() => sendUnsent(r)).catch((e) => logError("viewer flush error", (e as Error)?.message || e))
         }
         if (st.queue.size) scheduleFlush(st)
+      } else if (joined) {
+        // another viewer joined a share that is already live: the next
+        // hint carries everything changed since the last persist, whole
+        r.snapshotNext = true
       }
       return
     }
@@ -1923,6 +1977,8 @@ export function createEngine(deps: EngineDeps): Engine {
       r.watched = false
       if (debugEvents) log(`viewers: 0 on ${r.url.slice(0, 24)} - unwatched cadence`)
       if (st.closed) return
+      st.hintOn = cfg.hints && [...st.remotes.values()].some((x) => x.watched)
+      syncHintTimer(st)
       // anything the live interval would have sent soon keeps its place:
       // the hold timer takes over from the last flush
       if (st.queue.size) scheduleFlush(st)
@@ -1953,7 +2009,7 @@ export function createEngine(deps: EngineDeps): Engine {
 
   const handleFrame = async (st: SessionState, r: RemoteState, frame: Record<string, unknown>) => {
     if (frame.op === "viewers") {
-      setViewers(st, r, Number(frame.n))
+      setViewers(st, r, Number(frame.n), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
       return
     }
     if (frame.op === "authed") {
@@ -2098,7 +2154,11 @@ export function createEngine(deps: EngineDeps): Engine {
       // is the only place a long-running engine learns of an out-of-band
       // unpause.
       reconcilePause(st, r, frame.paused, "init-ok")
-      if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers))
+      if (frame.viewers !== undefined) {
+        // the handshake restates the counters: a reconnect, not a viewer join
+        if (typeof frame.joins === "number") r.joins = Number(frame.joins)
+        setViewers(st, r, Number(frame.viewers))
+      }
       // the ack carries the RESOLVED ttl: surface a server/token clamp to
       // the binding once, and a successful handshake clears any stale
       // refusal reason the TUI may be showing
@@ -2187,7 +2247,7 @@ export function createEngine(deps: EngineDeps): Engine {
         return
       }
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
-      if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers))
+      if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
       // a write landed: the share is writable again
       r.pausedRemote = false
       // a second acked sync also proves the socket stable — release the
@@ -2205,6 +2265,9 @@ export function createEngine(deps: EngineDeps): Engine {
       } else {
         r.pending = []
       }
+      // hints went out while this remote had a frame in flight: its
+      // viewers missed them, so the next emission is a whole-item snapshot
+      if (!r.pending.length && r.hintSeen !== st.hintEmits) r.snapshotNext = true
       // a steady-state socket learns an out-of-band pause change here and
       // nowhere else (it never re-inits). AFTER the seq retirement: the
       // reconcile may drain pending, and the chunk this ack just applied
@@ -2301,6 +2364,16 @@ export function createEngine(deps: EngineDeps): Engine {
     stampsPass(st)
     const items = Array.from(st.queue.values())
     st.queue.clear()
+    // a message the hint stream grew past its queued snapshot (v1 token
+    // deltas) persists as grown: the viewer's live text never shrinks at
+    // a flush, and a flush mid-turn carries the text as written so far
+    for (let i = 0; i < items.length; i++) {
+      const o = items[i] as { type?: string; data?: { id?: string } }
+      if (o?.type !== "message" || typeof o.data?.id !== "string") continue
+      const grown = st.hintItems.get(st.hintByMsg.get(o.data.id) ?? "")
+      if (grown && grown !== o) items[i] = grown
+    }
+    hintRebase(st, items)
     const statusChanged = st.status !== st.lastSentStatus
     if (!items.length && !statusChanged) {
       if (debugEvents) log(`flush skip (no items, status ${st.status}==${st.lastSentStatus})`)
@@ -2641,6 +2714,30 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
+  /** The trust pass every item crosses before ANY transport (persisted
+   * frames and live hints alike): redaction on UNGATED shares only (a
+   * gated share is private from casual observers already; the server
+   * owner sees content either way until encryption lands). The light
+   * path transform applies regardless. Zero-copy when nothing matches. */
+  const redactEntry = (st: SessionState, entry: ItemEntry): ItemEntry => {
+    // per-server auth tiers can diverge: one ungated destination means
+    // the content leaves redacted (every-remote-gated to skip). Before
+    // any remote exists the tiers alone decide.
+    const gated = st.remotes.size
+      ? [...st.remotes.values()].every((r) => resolvedFor(st, r).auth !== undefined)
+      : resolvedFor(st).auth !== undefined
+    const pass = redactItem(entry.item, { rules: redactionRules, home: homeDir, enabled: !gated })
+    if (pass.hits.length) {
+      const led = redactionLedger.get(st.sid) ?? { count: 0, samples: [] as RedactionHit[] }
+      led.count += pass.hits.length
+      for (const hit of pass.hits) {
+        if (led.samples.length < 5 && !led.samples.some((x) => x.kind === hit.kind)) led.samples.push(hit)
+      }
+      redactionLedger.set(st.sid, led)
+    }
+    return pass.item !== entry.item ? { ...entry, item: pass.item as typeof entry.item } : entry
+  }
+
   const enqueue = (st: SessionState, entry: ItemEntry | undefined) => {
     if (!st || !entry) return
     // a task/subagent call names the child it spawned: that is the ONLY
@@ -2671,28 +2768,8 @@ export function createEngine(deps: EngineDeps): Engine {
       return
     }
     if (h) st.sentHash.set(entry.key, h)
-    // Wave 3 trust pass: redaction on UNGATED shares only (a gated share
-    // is private from casual observers already; the server owner sees
-    // content either way until encryption lands). The light path
-    // transform applies regardless. Zero-copy when nothing matches.
-    {
-      // per-server auth tiers can diverge: one ungated destination means
-      // the content leaves redacted (every-remote-gated to skip). Before
-      // any remote exists the tiers alone decide.
-      const gated = st.remotes.size
-        ? [...st.remotes.values()].every((r) => resolvedFor(st, r).auth !== undefined)
-        : resolvedFor(st).auth !== undefined
-      const pass = redactItem(entry.item, { rules: redactionRules, home: homeDir, enabled: !gated })
-      if (pass.item !== entry.item) entry = { ...entry, item: pass.item as typeof entry.item }
-      if (pass.hits.length) {
-        const led = redactionLedger.get(st.sid) ?? { count: 0, samples: [] as RedactionHit[] }
-        led.count += pass.hits.length
-        for (const hit of pass.hits) {
-          if (led.samples.length < 5 && !led.samples.some((x) => x.kind === hit.kind)) led.samples.push(hit)
-        }
-        redactionLedger.set(st.sid, led)
-      }
-    }
+    entry = redactEntry(st, entry)
+    trackHint(st, entry)
     st.queue.set(entry.key, entry.item)
     indexMessage(entry)
     if (debugEvents) log(`enqueue sid=${st.sid.slice(0, 18)} ${entry.item.type} queue=${st.queue.size}`)
@@ -2701,6 +2778,233 @@ export function createEngine(deps: EngineDeps): Engine {
     scheduleFlush(st)
   }
 
+  // ---- live hints ----------------------------------------------------------
+  // Never persisted, never acked: while a viewer has the share open, what
+  // changed since the previous hint travels as small as it can. A part
+  // that only grew in its text travels as the suffix; a new or otherwise
+  // changed part travels alone (by content index: v1 text parts carry no
+  // id after normalization); anything else (a new message, a finished
+  // one, a non-message item) travels whole. Every hint names the persisted
+  // rev it extends and the base it was cut from: a viewer applies it only
+  // while it holds that rev, and a suffix only onto exactly the text it
+  // continues. A remote whose flush is in flight receives no hint (its
+  // viewers do not hold the base yet); once its ack lands it either
+  // continues from the flushed content or, if hints went out meanwhile,
+  // gets a whole-item snapshot.
+  //
+  // Recipients hold exactly the persisted rev (no frame in flight), so
+  // the base every diff is cut from is "the last flush" for all of them.
+
+  /** Hint frame byte cap: one inbound socket message, parseable in one
+   * go on the server's per-invocation CPU budget. */
+  const HINT_BYTES = 64 * 1024
+  /** The relay drops hint frames past 300k: an entry that could never
+   * arrive is persisted instead of hinted. */
+  const HINT_ENTRY_MAX = 256 * 1024
+
+  const trackHint = (st: SessionState, entry: ItemEntry | undefined) => {
+    if (!entry || entry.item.type !== "message" || !st.hintOn) return
+    st.hintItems.set(entry.key, entry.item)
+    st.hintDirty.add(entry.key)
+    const mid = (entry.item.data as { id?: unknown } | undefined)?.id
+    if (typeof mid === "string") st.hintByMsg.set(mid, entry.key)
+  }
+
+  /** v1 token delta: the part's text grows in place. The merged part
+   * always grows (a flush mid-turn then persists the text as written so
+   * far, not the last whole-part update); the hint side only notes the
+   * message, which the next tick normalizes once instead of per token. */
+  const ingestDelta = (st: SessionState, sid: string, p: Record<string, unknown>) => {
+    const messageID = typeof p.messageID === "string" ? p.messageID : ""
+    const partID = typeof p.partID === "string" ? p.partID : ""
+    const e = st.merged.get(messageID)
+    const part = e?.parts.get(partID)
+    const delta = typeof p.delta === "string" ? p.delta : ""
+    if (!e?.info || !part || !delta || p.field !== "text" || typeof part.text !== "string") return
+    part.text += delta
+    if (st.hintOn) st.hintDelta.set(messageID, sid)
+  }
+
+  /** Bring the delta-grown messages up to date in the hint stream (one
+   * normalization and trust pass per tick and message). */
+  const rebuildHinted = (st: SessionState) => {
+    if (!st.hintDelta.size) return
+    const due = [...st.hintDelta]
+    st.hintDelta.clear()
+    for (const [mid, sid] of due) {
+      const e = st.merged.get(mid)
+      if (!e?.info) continue
+      const res = normalizeV1Message(e.info, [...e.parts.values()])
+      if (!res || !("message" in res)) continue
+      const entry = itemFor("message", res.message as Record<string, unknown>, sid)
+      if (entry) trackHint(st, redactEntry(st, entry))
+    }
+  }
+
+  /** What moved between two versions of one message: per-part upserts and
+   * text suffixes, or null when the change is not part-level (a field
+   * outside the part list, parts removed, reordered or replaced: send it
+   * whole). Parts are addressed by content index; an id, when the part has
+   * one, must agree with the viewer's at that index. */
+  const hintDiff = (base: Record<string, unknown>, cur: Record<string, unknown>, sid: string): { parts: unknown[]; appends: unknown[] } | null => {
+    const mid = (cur.data as { id?: unknown } | undefined)?.id
+    const bd = base.data as { content?: unknown } | undefined
+    const cd = cur.data as { content?: unknown } | undefined
+    if (typeof mid !== "string" || !Array.isArray(bd?.content) || !Array.isArray(cd?.content)) return null
+    const bc = bd.content as Record<string, unknown>[]
+    const cc = cd.content as Record<string, unknown>[]
+    if (bc.length > cc.length) return null
+    const strip = (o: Record<string, unknown>) => JSON.stringify({ ...o, data: { ...(o.data as Record<string, unknown>), content: undefined } })
+    if (strip(base) !== strip(cur)) return null
+    const parts: unknown[] = []
+    const appends: unknown[] = []
+    for (let i = 0; i < cc.length; i++) {
+      const cp = cc[i]
+      const bp = bc[i]
+      if (bp === undefined) {
+        parts.push({ m: mid, i, s: sid, p: cp })
+        continue
+      }
+      if (bp?.id !== undefined && bp.id !== cp?.id) return null
+      if (JSON.stringify(cp) === JSON.stringify(bp)) continue
+      const bt = bp?.text
+      const ct = cp?.text
+      const grew = typeof bt === "string" && typeof ct === "string" && ct.length > bt.length && ct.startsWith(bt)
+      if (grew) {
+        const { text: _ct, ...crest } = cp
+        const { text: _bt, ...brest } = bp
+        if (JSON.stringify(crest) === JSON.stringify(brest)) {
+          // `at` = the text length this suffix continues from
+          appends.push({ m: mid, i, ...(cp.id !== undefined ? { p: cp.id } : {}), f: "text", t: ct.slice(bt.length), at: bt.length })
+          continue
+        }
+      }
+      parts.push({ m: mid, i, s: sid, p: cp })
+    }
+    return { parts, appends }
+  }
+
+  /** Remotes whose viewers hold exactly the persisted rev: watched, a
+   * viewer actually attached (the unwatch grace keeps the cadence, not the
+   * hints), nothing in flight, and writable. */
+  const hintRecipients = (st: SessionState) =>
+    st.paused ? [] : [...st.remotes.values()].filter((r) => r.watched && r.viewers > 0 && r.wsReady && !r.pending.length && !r.pausedRemote && !r.frozenRemote && !r.quotaRemote)
+
+  const emitHints = (st: SessionState) => {
+    if (st.closed) return
+    const live = hintRecipients(st)
+    if (!live.length) return
+    rebuildHinted(st)
+    // a viewer joined a share that was already live (or a remote's ack
+    // landed after hints went out): everything tracked goes out whole
+    // (idempotent for the viewers that already hold it)
+    const snapshot = live.some((r) => r.snapshotNext)
+    const entries: string[] = []
+    let tooBig = false
+    for (const key of snapshot ? [...st.hintItems.keys()] : [...st.hintDirty]) {
+      const cur = st.hintItems.get(key)
+      if (!cur) continue
+      const json = JSON.stringify(cur)
+      const base = st.hintBase.get(key)
+      if (base === json) continue
+      const diff = base === undefined || snapshot ? null : hintDiff(JSON.parse(base), cur as Record<string, unknown>, (cur as { sessionID?: string }).sessionID ?? "")
+      if (!diff) {
+        if (json.length > HINT_ENTRY_MAX) {
+          tooBig = true
+          continue
+        }
+        entries.push(JSON.stringify({ i: cur }))
+      } else {
+        const pack = [...diff.parts.map((p) => JSON.stringify({ p })), ...diff.appends.map((a) => JSON.stringify({ a }))]
+        if (pack.some((e) => e.length > HINT_ENTRY_MAX)) {
+          tooBig = true
+          continue
+        }
+        entries.push(...pack)
+      }
+      st.hintBase.set(key, json)
+    }
+    st.hintDirty.clear()
+    for (const r of live) r.snapshotNext = false
+    if (tooBig) {
+      // what cannot be hinted is persisted: the flush re-bases every
+      // viewer on it, and the ack re-opens the hint stream past it
+      for (const r of live) r.forceNext = true
+      chain = chain.then(() => flush(st)).catch((e) => logError("hint overflow flush error", (e as Error)?.message || e))
+      if (!entries.length) return
+    }
+    if (!entries.length) {
+      if (!snapshot) return
+      // nothing changed since the last persist: an empty snapshot still
+      // opens the newcomer's stream
+      for (const r of live) wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${(r.hseq += 1)},"snapshot":true,"e":[]}`)
+      st.hintEmits++
+      for (const r of live) r.hintSeen = st.hintEmits
+      return
+    }
+    const frames: string[][] = []
+    let pack: string[] = []
+    let size = 0
+    for (const e of entries) {
+      if (size + e.length > HINT_BYTES && pack.length) {
+        frames.push(pack)
+        pack = []
+        size = 0
+      }
+      pack.push(e)
+      size += e.length + 1
+    }
+    if (pack.length) frames.push(pack)
+    if (debugEvents) log(`hints: ${entries.length} entries in ${frames.length} frame(s)${snapshot ? " (snapshot)" : ""}`)
+    st.hintEmits++
+    for (const r of live) {
+      r.hintSeen = st.hintEmits
+      for (const f of frames) {
+        r.hseq += 1
+        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq}${snapshot ? ',"snapshot":true' : ""},"e":[${f.join(",")}]}`)
+      }
+    }
+  }
+
+  /** Hints flow only while someone watches and the user wants them: the
+   * timer is the one per-session cost of live mode, and it stops with the
+   * last viewer. */
+  const syncHintTimer = (st: SessionState) => {
+    const want = cfg.hints && st.hintOn && [...st.remotes.values()].some((r) => r.watched) && !st.closed
+    if (want && !st.hintTimer) {
+      st.hintTimer = setInterval(() => emitHints(st), cfg.hintMs)
+    } else if (!want && st.hintTimer) {
+      clearInterval(st.hintTimer)
+      st.hintTimer = null
+      // nobody is listening: the stream re-bases on the next flush
+      st.hintItems.clear()
+      st.hintDirty.clear()
+      st.hintByMsg.clear()
+      st.hintBase.clear()
+      st.hintDelta.clear()
+    }
+  }
+
+  /** A persist re-bases the hint stream: what it wrote is the viewers'
+   * new truth. A message the hints grew past its queued snapshot rides
+   * the frame as grown (frameFrom substitutes it), so the viewer's text
+   * never shrinks at a flush; one that moved on since stays tracked and
+   * diffs from the flushed content. */
+  const hintRebase = (st: SessionState, items: unknown[]) => {
+    for (const it of items) {
+      const o = it as { type?: string; data?: { id?: string } }
+      if (o?.type !== "message" || typeof o.data?.id !== "string") continue
+      const key = st.hintByMsg.get(o.data.id)
+      if (!key) continue
+      if (st.hintItems.get(key) === it) {
+        st.hintItems.delete(key)
+        st.hintDirty.delete(key)
+        st.hintBase.delete(key)
+      } else {
+        st.hintBase.set(key, JSON.stringify(it))
+      }
+    }
+  }
   // Wave 3 preflight counts: the module-level accessor delegates here
   statsProvider = (sid: string) => {
     const st = sessions.get(sid)
@@ -3401,6 +3705,10 @@ export function createEngine(deps: EngineDeps): Engine {
     st.activated = false
     if (st.timer) clearTimeout(st.timer)
     disarmParkedProbe(st)
+    if (st.hintTimer) {
+      clearInterval(st.hintTimer)
+      st.hintTimer = null
+    }
     if (st.metaTimer) clearTimeout(st.metaTimer)
     if (st.completedTimer) {
       clearTimeout(st.completedTimer)
@@ -4012,6 +4320,10 @@ export function createEngine(deps: EngineDeps): Engine {
           const part = p.part as PartInfo
           if (part?.state?.status === "error") st.badSignal = true
           ingestPart(st, sid, part as Record<string, unknown>)
+        } else if (t === "message.part.delta") {
+          const st = stFor(sid)
+          if (!st || !st.activated || st.closed) return
+          ingestDelta(st, sid, p)
         } else if (t === "session.diff") {
           const st = stFor(sid)
           if (!st || !st.activated || st.closed) return
@@ -4091,6 +4403,10 @@ export function createEngine(deps: EngineDeps): Engine {
           if (st.timer) clearTimeout(st.timer)
           st.timer = null
           disarmParkedProbe(st)
+          if (st.hintTimer) {
+            clearInterval(st.hintTimer)
+            st.hintTimer = null
+          }
           for (const r of st.remotes.values()) {
             if (r.initTimer) {
               clearTimeout(r.initTimer)

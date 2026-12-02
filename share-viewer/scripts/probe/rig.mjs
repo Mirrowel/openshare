@@ -228,6 +228,16 @@ const server = http.createServer(async (req, res) => {
       push()
       return json(res, 200, { ok: true, rev: st.rev })
     }
+    if (p === "/__hint" && req.method === "POST") {
+      // push a live hint (ephemeral frame, never stored) to every viewer
+      // socket: body { e: entries, rev?, hseq?, snapshot? }
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")
+      const msg = { v: 2, op: "hint", rev: typeof body.rev === "number" ? body.rev : st.rev, hseq: body.hseq, e: body.e ?? [], ...(body.snapshot ? { snapshot: true } : {}) }
+      for (const s of sockets) try { s.write(frame(msg)) } catch {}
+      return json(res, 200, { ok: true, sockets: sockets.size, rev: st.rev })
+    }
     if (p === "/__snapshot" && req.method === "POST") {
       // the probe's stand-in for the browser's "save download": the page
       // posts the built snapshot here and the probe opens it from disk

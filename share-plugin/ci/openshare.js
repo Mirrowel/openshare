@@ -57,6 +57,8 @@ var DEFAULTS = {
   syncMode: BUNDLE_SYNC_MODE,
   debounceMs: 1e4,
   unwatchedDebounceMs: 240000,
+  hints: true,
+  hintMs: 500,
   completedDelayMs: 5000,
   modelLabel: "$Provider/$Model",
   ttlHours: 90 * 24,
@@ -113,6 +115,8 @@ function configSourceMap(pluginDir, env = process.env) {
     createToken: env.OPENSHARE_CREATE_TOKEN,
     debounceMs: env.OPENSHARE_DEBOUNCE_MS,
     unwatchedDebounceMs: env.OPENSHARE_UNWATCHED_DEBOUNCE_MS,
+    hints: env.OPENSHARE_HINTS,
+    hintMs: env.OPENSHARE_HINT_MS,
     syncMode: env.OPENSHARE_SYNC_MODE,
     completedDelayMs: env.OPENSHARE_COMPLETED_DELAY_MS,
     modelLabel: env.OPENSHARE_MODEL_LABEL,
@@ -432,6 +436,13 @@ function loadConfig(pluginDir, options) {
     cfg.unwatchedDebounceMs = num(env.OPENSHARE_UNWATCHED_DEBOUNCE_MS, cfg.unwatchedDebounceMs);
   if (env.OPENSHARE_SYNC_MODE === "live" || env.OPENSHARE_SYNC_MODE === "turn")
     cfg.syncMode = env.OPENSHARE_SYNC_MODE;
+  if (env.OPENSHARE_HINTS !== undefined)
+    cfg.hints = !/^(0|off|false|no)$/i.test(env.OPENSHARE_HINTS.trim());
+  if (env.OPENSHARE_HINT_MS)
+    cfg.hintMs = num(env.OPENSHARE_HINT_MS, cfg.hintMs);
+  if (typeof cfg.hints !== "boolean")
+    cfg.hints = !/^(0|off|false|no)$/i.test(String(cfg.hints).trim());
+  cfg.hintMs = Math.max(250, Math.floor(cfg.hintMs));
   if (cfg.syncMode !== "turn")
     cfg.syncMode = "live";
   if (env.OPENSHARE_COMPLETED_DELAY_MS !== undefined)
@@ -1475,7 +1486,11 @@ function createEngine(deps) {
         holdTimer: null,
         lastFlushAt: 0,
         forceNext: false,
-        quotaTimer: null
+        quotaTimer: null,
+        hseq: 0,
+        snapshotNext: false,
+        hintSeen: 0,
+        joins: 0
       };
       st.remotes.set(url, r);
     }
@@ -1570,6 +1585,14 @@ function createEngine(deps) {
     opts: undefined,
     paused: false,
     pausedParkLogged: false,
+    hintOn: false,
+    hintTimer: null,
+    hintItems: new Map,
+    hintDirty: new Set,
+    hintByMsg: new Map,
+    hintBase: new Map,
+    hintDelta: new Map,
+    hintEmits: 0,
     pausedChangedAt: 0,
     parkedProbe: null,
     activated: false,
@@ -2418,8 +2441,13 @@ function createEngine(deps) {
     if (wasPaused && !st.paused && via === "ack")
       drainRemotes(st);
   };
-  const setViewers = (st, r, n) => {
+  const setViewers = (st, r, n, joins) => {
     const count = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+    const joined = typeof joins === "number" ? joins > r.joins : count > r.viewers;
+    if (typeof joins === "number")
+      r.joins = joins;
+    if (count === r.viewers && !joined)
+      return;
     r.viewers = count;
     if (count > 0) {
       if (r.unwatchTimer) {
@@ -2431,6 +2459,8 @@ function createEngine(deps) {
       if (!wasWatched) {
         cancelHold(r);
         r.forceNext = true;
+        st.hintOn = cfg.hints;
+        syncHintTimer(st);
         if (st.queue.size) {
           chain = chain.then(() => {
             flush(st);
@@ -2440,6 +2470,8 @@ function createEngine(deps) {
         }
         if (st.queue.size)
           scheduleFlush(st);
+      } else if (joined) {
+        r.snapshotNext = true;
       }
       return;
     }
@@ -2452,6 +2484,8 @@ function createEngine(deps) {
         log(`viewers: 0 on ${r.url.slice(0, 24)} - unwatched cadence`);
       if (st.closed)
         return;
+      st.hintOn = cfg.hints && [...st.remotes.values()].some((x) => x.watched);
+      syncHintTimer(st);
       if (st.queue.size)
         scheduleFlush(st);
       else
@@ -2480,7 +2514,7 @@ function createEngine(deps) {
   };
   const handleFrame = async (st, r, frame) => {
     if (frame.op === "viewers") {
-      setViewers(st, r, Number(frame.n));
+      setViewers(st, r, Number(frame.n), typeof frame.joins === "number" ? Number(frame.joins) : undefined);
       return;
     }
     if (frame.op === "authed") {
@@ -2587,8 +2621,11 @@ function createEngine(deps) {
       r.intentionalClose = false;
       touch(st);
       reconcilePause(st, r, frame.paused, "init-ok");
-      if (frame.viewers !== undefined)
+      if (frame.viewers !== undefined) {
+        if (typeof frame.joins === "number")
+          r.joins = Number(frame.joins);
         setViewers(st, r, Number(frame.viewers));
+      }
       const ackTtl = typeof frame.ttlHours === "number" ? frame.ttlHours : typeof frame.ttlDays === "number" ? frame.ttlDays * 24 : undefined;
       if (typeof ackTtl === "number") {
         const wanted = ttlFor(st, r);
@@ -2651,7 +2688,7 @@ function createEngine(deps) {
       }
       r.ackedRev = frame.rev ?? r.ackedRev;
       if (frame.viewers !== undefined)
-        setViewers(st, r, Number(frame.viewers));
+        setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined);
       r.pausedRemote = false;
       if (r.backoffResetTimer) {
         clearTimeout(r.backoffResetTimer);
@@ -2663,6 +2700,8 @@ function createEngine(deps) {
       } else {
         r.pending = [];
       }
+      if (!r.pending.length && r.hintSeen !== st.hintEmits)
+        r.snapshotNext = true;
       reconcilePause(st, r, frame.paused, "ack");
       scheduleSpoolSave(st, r);
       scheduleBindingWrite(st);
@@ -2725,6 +2764,15 @@ function createEngine(deps) {
     stampsPass(st);
     const items = Array.from(st.queue.values());
     st.queue.clear();
+    for (let i = 0;i < items.length; i++) {
+      const o = items[i];
+      if (o?.type !== "message" || typeof o.data?.id !== "string")
+        continue;
+      const grown = st.hintItems.get(st.hintByMsg.get(o.data.id) ?? "");
+      if (grown && grown !== o)
+        items[i] = grown;
+    }
+    hintRebase(st, items);
     const statusChanged = st.status !== st.lastSentStatus;
     if (!items.length && !statusChanged) {
       if (debugEvents)
@@ -3000,6 +3048,20 @@ function createEngine(deps) {
       log("task child backfill failed:", e?.message || e);
     }
   };
+  const redactEntry = (st, entry) => {
+    const gated = st.remotes.size ? [...st.remotes.values()].every((r) => resolvedFor(st, r).auth !== undefined) : resolvedFor(st).auth !== undefined;
+    const pass = redactItem(entry.item, { rules: redactionRules, home: homeDir, enabled: !gated });
+    if (pass.hits.length) {
+      const led = redactionLedger.get(st.sid) ?? { count: 0, samples: [] };
+      led.count += pass.hits.length;
+      for (const hit of pass.hits) {
+        if (led.samples.length < 5 && !led.samples.some((x) => x.kind === hit.kind))
+          led.samples.push(hit);
+      }
+      redactionLedger.set(st.sid, led);
+    }
+    return pass.item !== entry.item ? { ...entry, item: pass.item } : entry;
+  };
   const enqueue = (st, entry) => {
     if (!st || !entry)
       return;
@@ -3020,21 +3082,8 @@ function createEngine(deps) {
     }
     if (h)
       st.sentHash.set(entry.key, h);
-    {
-      const gated = st.remotes.size ? [...st.remotes.values()].every((r) => resolvedFor(st, r).auth !== undefined) : resolvedFor(st).auth !== undefined;
-      const pass = redactItem(entry.item, { rules: redactionRules, home: homeDir, enabled: !gated });
-      if (pass.item !== entry.item)
-        entry = { ...entry, item: pass.item };
-      if (pass.hits.length) {
-        const led = redactionLedger.get(st.sid) ?? { count: 0, samples: [] };
-        led.count += pass.hits.length;
-        for (const hit of pass.hits) {
-          if (led.samples.length < 5 && !led.samples.some((x) => x.kind === hit.kind))
-            led.samples.push(hit);
-        }
-        redactionLedger.set(st.sid, led);
-      }
-    }
+    entry = redactEntry(st, entry);
+    trackHint(st, entry);
     st.queue.set(entry.key, entry.item);
     indexMessage(entry);
     if (debugEvents)
@@ -3042,6 +3091,199 @@ function createEngine(deps) {
     touch(st);
     ensureConnected(st);
     scheduleFlush(st);
+  };
+  const HINT_BYTES = 64 * 1024;
+  const HINT_ENTRY_MAX = 256 * 1024;
+  const trackHint = (st, entry) => {
+    if (!entry || entry.item.type !== "message" || !st.hintOn)
+      return;
+    st.hintItems.set(entry.key, entry.item);
+    st.hintDirty.add(entry.key);
+    const mid = entry.item.data?.id;
+    if (typeof mid === "string")
+      st.hintByMsg.set(mid, entry.key);
+  };
+  const ingestDelta = (st, sid, p) => {
+    const messageID2 = typeof p.messageID === "string" ? p.messageID : "";
+    const partID = typeof p.partID === "string" ? p.partID : "";
+    const e = st.merged.get(messageID2);
+    const part = e?.parts.get(partID);
+    const delta = typeof p.delta === "string" ? p.delta : "";
+    if (!e?.info || !part || !delta || p.field !== "text" || typeof part.text !== "string")
+      return;
+    part.text += delta;
+    if (st.hintOn)
+      st.hintDelta.set(messageID2, sid);
+  };
+  const rebuildHinted = (st) => {
+    if (!st.hintDelta.size)
+      return;
+    const due = [...st.hintDelta];
+    st.hintDelta.clear();
+    for (const [mid, sid] of due) {
+      const e = st.merged.get(mid);
+      if (!e?.info)
+        continue;
+      const res = normalizeV1Message(e.info, [...e.parts.values()]);
+      if (!res || !("message" in res))
+        continue;
+      const entry = itemFor("message", res.message, sid);
+      if (entry)
+        trackHint(st, redactEntry(st, entry));
+    }
+  };
+  const hintDiff = (base, cur, sid) => {
+    const mid = cur.data?.id;
+    const bd = base.data;
+    const cd = cur.data;
+    if (typeof mid !== "string" || !Array.isArray(bd?.content) || !Array.isArray(cd?.content))
+      return null;
+    const bc = bd.content;
+    const cc = cd.content;
+    if (bc.length > cc.length)
+      return null;
+    const strip = (o) => JSON.stringify({ ...o, data: { ...o.data, content: undefined } });
+    if (strip(base) !== strip(cur))
+      return null;
+    const parts = [];
+    const appends = [];
+    for (let i = 0;i < cc.length; i++) {
+      const cp = cc[i];
+      const bp = bc[i];
+      if (bp === undefined) {
+        parts.push({ m: mid, i, s: sid, p: cp });
+        continue;
+      }
+      if (bp?.id !== undefined && bp.id !== cp?.id)
+        return null;
+      if (JSON.stringify(cp) === JSON.stringify(bp))
+        continue;
+      const bt = bp?.text;
+      const ct = cp?.text;
+      const grew = typeof bt === "string" && typeof ct === "string" && ct.length > bt.length && ct.startsWith(bt);
+      if (grew) {
+        const { text: _ct, ...crest } = cp;
+        const { text: _bt, ...brest } = bp;
+        if (JSON.stringify(crest) === JSON.stringify(brest)) {
+          appends.push({ m: mid, i, ...cp.id !== undefined ? { p: cp.id } : {}, f: "text", t: ct.slice(bt.length), at: bt.length });
+          continue;
+        }
+      }
+      parts.push({ m: mid, i, s: sid, p: cp });
+    }
+    return { parts, appends };
+  };
+  const hintRecipients = (st) => st.paused ? [] : [...st.remotes.values()].filter((r) => r.watched && r.viewers > 0 && r.wsReady && !r.pending.length && !r.pausedRemote && !r.frozenRemote && !r.quotaRemote);
+  const emitHints = (st) => {
+    if (st.closed)
+      return;
+    const live = hintRecipients(st);
+    if (!live.length)
+      return;
+    rebuildHinted(st);
+    const snapshot = live.some((r) => r.snapshotNext);
+    const entries = [];
+    let tooBig = false;
+    for (const key of snapshot ? [...st.hintItems.keys()] : [...st.hintDirty]) {
+      const cur = st.hintItems.get(key);
+      if (!cur)
+        continue;
+      const json = JSON.stringify(cur);
+      const base = st.hintBase.get(key);
+      if (base === json)
+        continue;
+      const diff = base === undefined || snapshot ? null : hintDiff(JSON.parse(base), cur, cur.sessionID ?? "");
+      if (!diff) {
+        if (json.length > HINT_ENTRY_MAX) {
+          tooBig = true;
+          continue;
+        }
+        entries.push(JSON.stringify({ i: cur }));
+      } else {
+        const pack2 = [...diff.parts.map((p) => JSON.stringify({ p })), ...diff.appends.map((a) => JSON.stringify({ a }))];
+        if (pack2.some((e) => e.length > HINT_ENTRY_MAX)) {
+          tooBig = true;
+          continue;
+        }
+        entries.push(...pack2);
+      }
+      st.hintBase.set(key, json);
+    }
+    st.hintDirty.clear();
+    for (const r of live)
+      r.snapshotNext = false;
+    if (tooBig) {
+      for (const r of live)
+        r.forceNext = true;
+      chain = chain.then(() => flush(st)).catch((e) => logError("hint overflow flush error", e?.message || e));
+      if (!entries.length)
+        return;
+    }
+    if (!entries.length) {
+      if (!snapshot)
+        return;
+      for (const r of live)
+        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq += 1},"snapshot":true,"e":[]}`);
+      st.hintEmits++;
+      for (const r of live)
+        r.hintSeen = st.hintEmits;
+      return;
+    }
+    const frames = [];
+    let pack = [];
+    let size = 0;
+    for (const e of entries) {
+      if (size + e.length > HINT_BYTES && pack.length) {
+        frames.push(pack);
+        pack = [];
+        size = 0;
+      }
+      pack.push(e);
+      size += e.length + 1;
+    }
+    if (pack.length)
+      frames.push(pack);
+    if (debugEvents)
+      log(`hints: ${entries.length} entries in ${frames.length} frame(s)${snapshot ? " (snapshot)" : ""}`);
+    st.hintEmits++;
+    for (const r of live) {
+      r.hintSeen = st.hintEmits;
+      for (const f of frames) {
+        r.hseq += 1;
+        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq}${snapshot ? ',"snapshot":true' : ""},"e":[${f.join(",")}]}`);
+      }
+    }
+  };
+  const syncHintTimer = (st) => {
+    const want = cfg.hints && st.hintOn && [...st.remotes.values()].some((r) => r.watched) && !st.closed;
+    if (want && !st.hintTimer) {
+      st.hintTimer = setInterval(() => emitHints(st), cfg.hintMs);
+    } else if (!want && st.hintTimer) {
+      clearInterval(st.hintTimer);
+      st.hintTimer = null;
+      st.hintItems.clear();
+      st.hintDirty.clear();
+      st.hintByMsg.clear();
+      st.hintBase.clear();
+      st.hintDelta.clear();
+    }
+  };
+  const hintRebase = (st, items) => {
+    for (const it of items) {
+      const o = it;
+      if (o?.type !== "message" || typeof o.data?.id !== "string")
+        continue;
+      const key = st.hintByMsg.get(o.data.id);
+      if (!key)
+        continue;
+      if (st.hintItems.get(key) === it) {
+        st.hintItems.delete(key);
+        st.hintDirty.delete(key);
+        st.hintBase.delete(key);
+      } else {
+        st.hintBase.set(key, JSON.stringify(it));
+      }
+    }
   };
   statsProvider = (sid) => {
     const st = sessions.get(sid);
@@ -3650,6 +3892,10 @@ function createEngine(deps) {
     if (st.timer)
       clearTimeout(st.timer);
     disarmParkedProbe(st);
+    if (st.hintTimer) {
+      clearInterval(st.hintTimer);
+      st.hintTimer = null;
+    }
     if (st.metaTimer)
       clearTimeout(st.metaTimer);
     if (st.completedTimer) {
@@ -4139,6 +4385,11 @@ function createEngine(deps) {
           if (part?.state?.status === "error")
             st.badSignal = true;
           ingestPart(st, sid, part);
+        } else if (t === "message.part.delta") {
+          const st = stFor(sid);
+          if (!st || !st.activated || st.closed)
+            return;
+          ingestDelta(st, sid, p);
         } else if (t === "session.diff") {
           const st = stFor(sid);
           if (!st || !st.activated || st.closed)
@@ -4213,6 +4464,10 @@ function createEngine(deps) {
             clearTimeout(st.timer);
           st.timer = null;
           disarmParkedProbe(st);
+          if (st.hintTimer) {
+            clearInterval(st.hintTimer);
+            st.hintTimer = null;
+          }
           for (const r of st.remotes.values()) {
             if (r.initTimer) {
               clearTimeout(r.initTimer);

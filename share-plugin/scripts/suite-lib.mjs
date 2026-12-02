@@ -210,6 +210,7 @@ function startMockLLM() {
           if (text.includes("RETRY_ONCE")) marker = "RETRY_ONCE"
           if (text.includes("FAIL_HARD")) marker = "FAIL_HARD"
           if (text.includes("SLOW_TURN")) marker = "SLOW_TURN"
+          if (text.includes("STREAM_TURN")) marker = "STREAM_TURN"
         } catch {}
         if (marker === "FAIL_HARD") {
           // 400, NOT 500: opencode retries 5xx with its own backoff
@@ -246,6 +247,24 @@ function startMockLLM() {
             res.write("data: [DONE]\n\n")
             res.end()
           }, 2500)
+          return
+        }
+        if (marker === "STREAM_TURN") {
+          // a steady run of small chunks (~4s): the turn keeps producing
+          // part deltas between any two persists (S18 live hints)
+          let i = 0
+          const t = setInterval(() => {
+            i++
+            res.write(chunk({ content: i === 6 ? "key AKIAABCDEFGHIJKLMNOP " : `chunk${i} ` }))
+            if (i === 16) {
+              clearInterval(t)
+              res.write(chunk({}, "stop"))
+              res.write("data: [DONE]\n\n")
+              res.end()
+            }
+          }, 250)
+          // the client hung up mid-stream: stop writing to a dead socket
+          res.on("close", () => clearInterval(t))
           return
         }
         res.write(chunk({ content: "suite reply: parity check complete" }))

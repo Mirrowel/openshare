@@ -534,6 +534,71 @@ check("poll-live", async () => {
   ok("poll-live", !!gone, "the undone prompt leaves by polling", `${await navCount()}`)
 }, [NOWS])
 
+// Live hints: ephemeral frames extend the persisted rev without a write.
+// A whole entry lands a message, an append grows its text, a part entry
+// adds a tool card mid-turn; a gap in the sequence closes the stream until
+// the next snapshot (the plugin sends one on every viewer join).
+check("hint-live", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  const hint = (body) => fetch(`http://127.0.0.1:${LIVE}/__hint`, { method: "POST", body: JSON.stringify(body) }).then((r) => r.json())
+  const body = () => js(`(document.body.innerText || '').replace(/\\s+/g, ' ')`)
+  const shown = async () => (await body()).match(/HINTMARK[^.]{0,40}/)?.[0] ?? "(not shown)"
+  const textPart = (text) => ({ type: "text", id: "prt_hint_text", text })
+  const msg = (content) => ({ type: "message", sessionID: "ses_probe_root", data: { id: "msg_hint_1", type: "assistant", modelID: "md_probe", time: { created: 99_000_000 }, content } })
+  await hint({ hseq: 1, e: [{ i: msg([textPart("HINTMARK")]) }] })
+  const landed = await waitFor(async () => /HINTMARK/.test(await body()), 8000, 200)
+  ok("hint-live", !!landed, "a whole-entry hint lands its message", await shown())
+  await hint({ hseq: 2, e: [{ a: { m: "msg_hint_1", p: "prt_hint_text", f: "text", t: " world", at: 8 } }] })
+  const grew = await waitFor(async () => /HINTMARK world/.test(await body()), 8000, 200)
+  ok("hint-live", !!grew, "an append entry grows the text", await shown())
+  await js("(() => { window.__errs = []; const oe = console.error; console.error = (...a) => { window.__errs.push(a.map((x) => (x && x.stack) || String(x)).join(' ')); oe(...a) }; return 1 })()")
+  const tool = { type: "tool", id: "prt_hint_tool", callID: "call_hint", name: "bash", state: { status: "running", input: { cmd: "ls" }, time: { start: 0 }, metadata: {}, content: [{ type: "text", text: "PARTIALTOOL" }] } }
+  await hint({ hseq: 3, e: [{ p: { m: "msg_hint_1", p: tool } }] })
+  const tooled = await waitFor(async () => (await partRow("prt_hint_tool")) !== null, 8000, 200)
+  const errs = await js("(window.__errs || []).join(' | ').slice(0, 1500)")
+  ok("hint-live", !!tooled, "a part entry adds the tool card mid-turn", errs || JSON.stringify(await partRow("prt_hint_tool")))
+  // a suffix cut from the wrong place (a hint lost around a persist) is
+  // refused and the stream re-attaches rather than skipping a chunk...
+  await hint({ hseq: 4, e: [{ a: { m: "msg_hint_1", p: "prt_hint_text", f: "text", t: " WRONG", at: 5 } }] })
+  await sleep(1200)
+  const afterWrong = await body()
+  ok("hint-live", !/WRONG/.test(afterWrong) && /HINTMARK world/.test(afterWrong), "a suffix from the wrong offset is refused", await shown())
+  // ...until a snapshot re-opens it
+  await hint({ hseq: 5, snapshot: true, e: [{ i: msg([textPart("HINTMARK world"), tool]) }] })
+  await hint({ hseq: 6, e: [{ a: { m: "msg_hint_1", p: "prt_hint_text", f: "text", t: " SNAP", at: 14 } }] })
+  const snapped = await waitFor(async () => /HINTMARK world SNAP/.test(await body()), 8000, 200)
+  ok("hint-live", !!snapped, "a snapshot re-opens the stream", await shown())
+  // a gap in the sequence number closes the stream the same way
+  await hint({ hseq: 9, e: [{ a: { m: "msg_hint_1", p: "prt_hint_text", f: "text", t: " GAP", at: 19 } }] })
+  await sleep(1200)
+  const afterGap = await body()
+  ok("hint-live", !/GAP/.test(afterGap) && /HINTMARK world SNAP/.test(afterGap), "a gap closes the stream: the append behind it waits", await shown())
+  await hint({ hseq: 10, snapshot: true, e: [{ i: msg([textPart("HINTMARK world SNAP")]) }] })
+  await hint({ hseq: 11, e: [{ a: { m: "msg_hint_1", p: "prt_hint_text", f: "text", t: " END", at: 19 } }] })
+  const resumed = await waitFor(async () => /HINTMARK world SNAP END/.test(await body()), 8000, 200)
+  ok("hint-live", !!resumed, "the stream resumes after its snapshot", await shown())
+  // one frame, two entries for the same message (by content index): the
+  // part upsert and the text suffix both land, each building on the last
+  const tool2 = { ...tool, id: "prt_hint_tool2", callID: "call_hint2", state: { ...tool.state, input: { cmd: "pwd" } } }
+  await hint({ hseq: 12, e: [{ p: { m: "msg_hint_1", i: 1, s: "ses_probe_root", p: tool2 } }, { a: { m: "msg_hint_1", i: 0, f: "text", t: " MULTI", at: 23 } }] })
+  const both = await waitFor(async () => (await partRow("prt_hint_tool2")) !== null && /HINTMARK world SNAP END MULTI/.test(await body()), 8000, 200)
+  ok("hint-live", !!both, "a part upsert and a text suffix for one message both land in one frame", await shown())
+  // a part that is not the one the entry names at that index (a reorder
+  // behind a lost frame) is refused and the stream re-attaches...
+  await hint({ hseq: 13, e: [{ p: { m: "msg_hint_1", i: 0, s: "ses_probe_root", p: { type: "text", id: "prt_other", text: "REORDERED" } } }] })
+  await sleep(1200)
+  const afterReorder = await body()
+  ok("hint-live", !/REORDERED/.test(afterReorder) && /HINTMARK world SNAP END MULTI/.test(afterReorder), "a part that is not at its named index is refused", await shown())
+  // ...and a snapshot re-opens it
+  await hint({ hseq: 14, snapshot: true, e: [{ i: msg([textPart("HINTMARK world SNAP END MULTI"), tool2]) }] })
+  await hint({ hseq: 15, e: [{ a: { m: "msg_hint_1", i: 0, f: "text", t: " OK", at: 29 } }] })
+  const final = await waitFor(async () => /HINTMARK world SNAP END MULTI OK/.test(await body()), 8000, 200)
+  ok("hint-live", !!final, "the stream resumes after the refused part", await shown())
+  ok("hint-live", (await geom())?.ov === 0, "no overlapping rows")
+})
+
 // `paused` is a status the page shows; nothing animates.
 check("paused", async () => {
   await resetRig(PAUSED)
@@ -794,7 +859,7 @@ check("turninfo", async () => {
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "poll-live", "paused", "conversation", "narrow", "snapshot", "turninfo"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "poll-live", "paused", "conversation", "narrow", "snapshot", "turninfo"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

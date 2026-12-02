@@ -93,6 +93,13 @@ export type ShareConfig = {
   debounceMs: number
   /** Persistence interval while no viewer has the share open. */
   unwatchedDebounceMs: number
+  /** Live hints: while a viewer has the share open, what changed since the
+   * last hint rides the socket every hintMs as ephemeral frames (never
+   * stored, never acked), so the page reads live while the persisted
+   * cadence stays sparse. Off = viewers see the page at the persisted
+   * cadence only. */
+  hints: boolean
+  hintMs: number
   completedDelayMs: number
   modelLabel: string
   /** Default share lifetime in HOURS (Wave 3; default 2160 = 90d).
@@ -145,6 +152,8 @@ export const DEFAULTS: ShareConfig = {
   syncMode: BUNDLE_SYNC_MODE,
   debounceMs: 10000,
   unwatchedDebounceMs: 240000,
+  hints: true,
+  hintMs: 500,
   // opencode's idle IS authoritative turn end (busy is held through steps,
   // tool runs and permission waits), so the flip needs only enough grace
   // to cover an automation's gap before the next prompt. Uniform across
@@ -264,6 +273,8 @@ export function configSourceMap(pluginDir: string, env: NodeJS.ProcessEnv = proc
     createToken: env.OPENSHARE_CREATE_TOKEN,
     debounceMs: env.OPENSHARE_DEBOUNCE_MS,
     unwatchedDebounceMs: env.OPENSHARE_UNWATCHED_DEBOUNCE_MS,
+    hints: env.OPENSHARE_HINTS,
+    hintMs: env.OPENSHARE_HINT_MS,
     syncMode: env.OPENSHARE_SYNC_MODE,
     completedDelayMs: env.OPENSHARE_COMPLETED_DELAY_MS,
     modelLabel: env.OPENSHARE_MODEL_LABEL,
@@ -648,6 +659,10 @@ export function loadConfig(pluginDir: string, options?: Record<string, unknown>)
   if (env.OPENSHARE_DEBOUNCE_MS) cfg.debounceMs = num(env.OPENSHARE_DEBOUNCE_MS, cfg.debounceMs)
   if (env.OPENSHARE_UNWATCHED_DEBOUNCE_MS) cfg.unwatchedDebounceMs = num(env.OPENSHARE_UNWATCHED_DEBOUNCE_MS, cfg.unwatchedDebounceMs)
   if (env.OPENSHARE_SYNC_MODE === "live" || env.OPENSHARE_SYNC_MODE === "turn") cfg.syncMode = env.OPENSHARE_SYNC_MODE
+  if (env.OPENSHARE_HINTS !== undefined) cfg.hints = !/^(0|off|false|no)$/i.test(env.OPENSHARE_HINTS.trim())
+  if (env.OPENSHARE_HINT_MS) cfg.hintMs = num(env.OPENSHARE_HINT_MS, cfg.hintMs)
+  if (typeof cfg.hints !== "boolean") cfg.hints = !/^(0|off|false|no)$/i.test(String(cfg.hints).trim())
+  cfg.hintMs = Math.max(250, Math.floor(cfg.hintMs))
   // the enum may arrive from any layer as a wrong value: back to the bundle default
   if (cfg.syncMode !== "turn") cfg.syncMode = "live"
   if (env.OPENSHARE_COMPLETED_DELAY_MS !== undefined) cfg.completedDelayMs = num(env.OPENSHARE_COMPLETED_DELAY_MS, cfg.completedDelayMs)

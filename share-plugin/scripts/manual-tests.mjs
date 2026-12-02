@@ -1063,6 +1063,64 @@ try {
       await stopServe(s17Serve)
     }
   }
+
+  // S18: live hints. While a viewer has the share open, the turn's content
+  // reaches the viewer socket as ephemeral hint frames (op:"hint"); every
+  // hint extends the persisted rev it was cut from (nothing is written for
+  // it), and the turn-end flush lands the turn for good. A viewer joining
+  // mid-turn gets the text streamed BEFORE the join (the merged parts grow
+  // with the stream), and a secret the model prints mid-stream is redacted
+  // in hints exactly as it is in the persisted frame.
+  {
+    const s18Sandbox = join(suiteDir, "hints")
+    const s18Project = join(s18Sandbox, "project")
+    mkdirSync(s18Project, { recursive: true })
+    const s18UrlFile = join(s18Sandbox, "share-url.txt")
+    // a 20s interval on both cadences: nothing mid-turn can be a persist
+    const s18Serve = await startServe({ name: "hints", path: PKG }, s18Sandbox, s18Project, { OPENSHARE_URL_FILE: s18UrlFile, OPENSHARE_DEBOUNCE_MS: "20000", OPENSHARE_UNWATCHED_DEBOUNCE_MS: "20000", OPENSHARE_HINT_MS: "300" }, SERVE_PORT + 9)
+    try {
+      const sid = await createAndPrompt(s18Serve, "hints baseline")
+      const url = (await waitFor(() => readUrlFile(s18UrlFile), "S18: share created")).trim().split("\n").at(-1)
+      const id = url.split("/").pop()
+      const p = promptSession(s18Serve, sid, "stream one STREAM_TURN")
+      p.catch(() => {}) // awaited below; a failure before that must not be an unhandled rejection
+      await sleep(1300) // ~5 chunks streamed with nobody watching
+      const viewer = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${id}/ws?paged=1`)
+      const hints = []
+      const frames = []
+      const textOf = (e) => (e.i ? (e.i.data?.content ?? []).map((c) => c?.text ?? "").join("") : e.p ? e.p.p?.text ?? "" : e.a?.t ?? "")
+      viewer.onmessage = (m) => {
+        const f = JSON.parse(m.data)
+        if (f.op === "hint") hints.push(f)
+        else if (f.op === "frame") frames.push(f)
+      }
+      await new Promise((resolve, reject) => {
+        viewer.onopen = () => resolve(undefined)
+        viewer.onerror = () => reject(new Error("S18 viewer ws failed"))
+        setTimeout(() => reject(new Error("S18 viewer open timeout")), 8000)
+      })
+      // the join flush lands the turn so far: the pre-join chunks ride it
+      const joined = await waitFor(() => (frames.some((f) => (f.items ?? []).some((i) => i.type === "message" && i.data?.type === "assistant" && (i.data?.content ?? []).some((c) => c?.text?.includes("chunk1")))) ? frames : undefined), "S18: the join flush carries the pre-join text", 15000)
+      const rev0 = joined.at(-1).rev
+      const before = (await (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()).rev
+      check("S18: a viewer joining mid-turn lands the text streamed before the join", rev0 > 0 && before === rev0, `rev ${rev0}`)
+      await waitFor(() => (hints.length >= 3 ? hints : undefined), "S18: hints while the turn runs", 30000)
+      const grown = hints.map((h) => h.e.map(textOf).join(""))
+      const midRev = (await (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()).rev
+      const all = grown.join("")
+      check("S18: a watched turn streams hints to the viewer", hints.length >= 3, `${hints.length} hints`)
+      check("S18: the hints carry the turn's text as it grows", all.includes("chunk") && grown.at(-1).length > 0, `${grown.filter((t) => t).length} text-bearing hints, ${all.length} chars`)
+      const frameRevs = frames.map((f) => f.rev)
+      check("S18: every hint extends a rev the viewer was persisted, none moved it", hints.every((h) => frameRevs.includes(h.rev)) && hints.some((h) => h.rev === rev0) && midRev >= rev0, `hint revs ${[...new Set(hints.map((h) => h.rev))].join(",")} frame revs ${[...new Set(frameRevs)].join(",")}`)
+      check("S18: a secret printed mid-stream is redacted in the hints", !JSON.stringify(hints).includes("AKIA") && JSON.stringify(hints).includes("redacted"), JSON.stringify(hints).match(/redacted[^"]{0,30}/)?.[0] ?? "(no redaction marker seen)")
+      viewer.close()
+      await p
+      const done = await waitForShareData(id, (p) => (p.status === "completed" && p.data.filter((i) => i.type === "message" && i.data?.type === "assistant" && (i.data?.content ?? []).some((c) => c?.type === "text" && c?.text)).length >= 2 ? p : undefined), "S18: turn-end flush")
+      check("S18: the turn lands for good at its end, redacted the same way", done.rev > rev0 && !JSON.stringify(done).includes("AKIA") && JSON.stringify(done).includes("redacted"), `rev ${rev0} -> ${done.rev}`)
+    } finally {
+      await stopServe(s18Serve)
+    }
+  }
   } // end engineB
   } // end engine shard
 } catch (error) {

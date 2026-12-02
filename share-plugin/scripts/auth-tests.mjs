@@ -595,7 +595,7 @@ try {
     const init43 = await w.wait("init")
     w.send({ op: "sync", seq: 1, items: [{ type: "session", data: { id: "ses_t43", title: "t43" } }], status: "live" })
     const ack43 = await w.wait("ack")
-    ok("T43 init-ok and ack carry the viewer count", init43.viewers === 0 && ack43.viewers === 0, JSON.stringify([init43.viewers, ack43.viewers]))
+    ok("T43 init-ok and ack carry the viewer count and join counter", init43.viewers === 0 && ack43.viewers === 0 && init43.joins === 0 && ack43.joins === 0, JSON.stringify([init43.viewers, ack43.viewers, init43.joins, ack43.joins]))
     const first = w.waitNext("viewers")
     const v = new WebSocket(`${W1.replace("http", "ws")}/api/share/${init43.id}/ws?paged=1`)
     await new Promise((resolve, reject) => {
@@ -607,7 +607,36 @@ try {
     const last = w.waitNext("viewers")
     v.close()
     const seen0 = await last
-    ok("T43b a viewer arriving pushes viewers:1, leaving pushes viewers:0", seen1.n === 1 && seen0.n === 0, JSON.stringify([seen1, seen0]))
+    ok("T43b a viewer arriving pushes viewers:1, leaving pushes viewers:0", seen1.n === 1 && seen0.n === 0 && seen1.joins === 1 && seen0.joins === 1, JSON.stringify([seen1, seen0]))
+    // hints: relayed to the viewer, never stored, no rev for them; a hint
+    // with no viewer attached is a no-op
+    const second = w.waitNext("viewers")
+    const hv = new WebSocket(`${W1.replace("http", "ws")}/api/share/${init43.id}/ws?paged=1`)
+    const got = []
+    hv.onmessage = (m) => got.push(JSON.parse(m.data))
+    await new Promise((resolve, reject) => {
+      hv.onopen = () => resolve(undefined)
+      hv.onerror = () => reject(new Error("viewer ws failed"))
+      setTimeout(() => reject(new Error("viewer open timeout")), 8000)
+    })
+    const seen2 = await second
+    ok("T43f a re-attached viewer moves the join counter while the count returns to 1", seen2.n === 1 && seen2.joins === 2, JSON.stringify(seen2))
+    await new Promise((r) => setTimeout(r, 300))
+    const bootRev = got.filter((f) => f.op === "frame").at(-1)?.rev ?? 0
+    const hinted = { type: "message", sessionID: "ses_t43", data: { id: "msg_t43h", type: "assistant", time: { created: 1 }, content: [{ type: "text", id: "prt_t43h", text: "HINTED" }] } }
+    const toolPart = { type: "tool", id: "prt_t43t", callID: "call_t43", name: "read", state: { status: "completed", input: { path: "src/a.ts" }, time: { start: 0, end: 5 }, content: [] } }
+    w.send({ op: "hint", rev: bootRev, hseq: 1, e: [{ i: hinted }, { p: { m: "msg_t43h", i: 1, s: "ses_t43", p: toolPart } }] })
+    await new Promise((r) => setTimeout(r, 400))
+    const h = got.find((f) => f.op === "hint")
+    ok("T43c a hint reaches the share's viewers, parts by content index", !!h && h.rev === bootRev && h.hseq === 1 && h.e?.[0]?.i?.data?.id === "msg_t43h" && h.e?.[1]?.p?.i === 1 && h.e?.[1]?.p?.p?.name === "read" && h.e?.[1]?.p?.p?.state?.input?.path === "src/a.ts", JSON.stringify(h).slice(0, 220))
+    const stored = await req(W1, "GET", `/api/share/${init43.id}/data`)
+    ok("T43d the hinted content is not stored and the rev did not move", !JSON.stringify(stored.json).includes("msg_t43h") && stored.json?.rev === bootRev, `rev ${bootRev} -> ${stored.json?.rev}`)
+    hv.close()
+    await w.waitNext("viewers")
+    w.send({ op: "hint", rev: bootRev, hseq: 2, e: [{ i: hinted }] })
+    await new Promise((r) => setTimeout(r, 300))
+    const still = await req(W1, "GET", `/api/share/${init43.id}/data`)
+    ok("T43e a hint while the viewer is gone is a no-op", still.json?.rev === bootRev && !JSON.stringify(still.json).includes("msg_t43h"), `rev ${still.json?.rev}`)
     w.close()
     await req(W1, "DELETE", `/api/share/${init43.id}`, { token: CREATE_TOKEN })
   }

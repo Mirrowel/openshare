@@ -656,7 +656,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   // "still paused?": answer as a read - no rev bump, no row write, no
   // plugin-contact stamp, no broadcast (worker parity)
   if (!(body.data ?? []).length && !body.status) {
-    return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true, viewers: viewerCount(shareId) } }
+    return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
   }
   const rev = share.rev + 1
   const batch: unknown[] = []
@@ -762,7 +762,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   broadcast(shareId, { op: "frame", status: displayStatus(updated), rev, items: redactItems(batch, privateFacts(share)) })
   // `paused` rides every ack (worker parity): a steady-state socket never
   // re-inits, so an out-of-band unpause would go unnoticed until reconnect
-  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused, viewers: viewerCount(shareId) } }
+  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
 }
 
 /** The embedded data island of an offline snapshot: ONE shape for both
@@ -902,8 +902,33 @@ async function validViewerToken(share: ShareRow, token: string): Promise<boolean
 
 // viewer sockets: in-memory subscribers (reconnect + refetch on restart)
 const viewers = new Map<string, Set<Bun.WebSocket>>()
-/** Viewers with a share open right now (worker parity). */
-const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1).length
+/** Viewers with a share open right now (worker parity): open sockets,
+ * plus a polling reader whose last tick was within 15s. */
+const pollSeenAt = new Map<string, number>()
+/** Viewer-attach counters per share (worker parity): a viewer that
+ * re-wires leaves the count unchanged, and still needs its hint snapshot. */
+const viewerJoins = new Map<string, number>()
+const pollTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1).length + (Date.now() - (pollSeenAt.get(shareId) ?? 0) < 15000 ? 1 : 0)
+/** A polling viewer's tick: the cadence follows readers however they read. */
+function notePoll(shareId: string) {
+  const was = viewerCount(shareId)
+  pollSeenAt.set(shareId, Date.now())
+  if (viewerCount(shareId) !== was) notifyViewers(shareId)
+  // a poller that stopped polling is a viewer that left (worker parity):
+  // the count is re-checked once after its presence would have expired
+  if (!pollTimers.has(shareId)) {
+    pollTimers.set(shareId, setTimeout(() => {
+      pollTimers.delete(shareId)
+      if (Date.now() - (pollSeenAt.get(shareId) ?? 0) >= 15000) notifyViewers(shareId)
+    }, 16000))
+  }
+}
+/** Drop a poller's presence records once they expire (the map would
+ * otherwise hold one entry per share ever polled). */
+function prunePollPresence(now: number) {
+  for (const [id, at] of pollSeenAt) if (now - at >= 150_000 && !pollTimers.has(id)) pollSeenAt.delete(id)
+}
 /** Tell the plugin how many viewers are open (worker parity): it sets
  * the cadence and brings an unwatched share current when the first one
  * arrives. */
@@ -911,7 +936,7 @@ function notifyViewers(shareId: string) {
   const n = viewerCount(shareId)
   for (const ws of pluginSockets.get(shareId) ?? []) {
     if (!(ws.data as PluginData).a || ws.readyState !== 1) continue
-    try { ws.send(JSON.stringify({ op: "viewers", n })) } catch {}
+    try { ws.send(JSON.stringify({ op: "viewers", n, joins: viewerJoins.get(shareId) ?? 0 })) } catch {}
   }
 }
 function broadcast(shareId: string, frame: unknown) {
@@ -1181,6 +1206,7 @@ async function httpHandler(req: Request): Promise<Response> {
       return json(401, { authRequired: true })
     }
     const params = new URL(req.url).searchParams
+    if (params.has("since")) notePoll(share.id)
     // `since` handshake (worker parity): unchanged rev answers an empty
     // set; a changed rev answers only the items touched since — a
     // polling viewer stops re-transferring the whole share every 5s.
@@ -1193,6 +1219,10 @@ async function httpHandler(req: Request): Promise<Response> {
         if (since === share.rev) {
           return json(200, { v: 2, data: [], status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
         }
+        // worker parity: a share past the single-response ceiling answers a
+        // delta poll with 413 (the scan would read every row per tick); its
+        // stream rides the socket
+        if (messageBytes(share) > MAX_CACHE_JSON) return json(413, { error: "share exceeds the single-response limit", paged: true })
         const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
         return json(200, { v: 2, data: delta.map((r) => JSON.parse(r.item)), status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
       }
@@ -1460,6 +1490,8 @@ function removeShare(id: string) {
   // the message index is derived data: it dies with the share's rows
   db.query("DELETE FROM msg_index WHERE shareId = ?").run(id)
   db.query("DELETE FROM msg_index_meta WHERE shareId = ?").run(id)
+  pollSeenAt.delete(id)
+  viewerJoins.delete(id)
   const cached = dataCache.get(id)
   if (cached) {
     dataCacheBytes -= cached.bytes
@@ -2116,7 +2148,7 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     data.a = true
     data.ident = { ownerId: chk.userId ?? null, root: !!CREATE_TOKEN && data.token === CREATE_TOKEN, tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
     data.checkedAt = Date.now()
-    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword, viewers: viewerCount(data.shareId) })
+    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword, viewers: viewerCount(data.shareId), joins: viewerJoins.get(data.shareId) ?? 0 })
   }
   if (frame.attach) {
     const attach = frame.attach as Record<string, unknown>
@@ -2177,7 +2209,7 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     const updated = q.share(share.id)!
     // no `data` payload (worker parity): the plugin backfills from the
     // host and ignores attach data
-    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused, viewers: viewerCount(share.id) })
+    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused, viewers: viewerCount(share.id), joins: viewerJoins.get(share.id) ?? 0 })
   }
   send({ op: "init", ok: false, error: "init needs create|attach" })
 }
@@ -2212,6 +2244,33 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
       // no handshake on this socket: an init refusal must reach the plugin
       // as init ok:false, everything else as a nack it can classify
       return send(frame.op === "sync" ? { op: "nack", ok: false, error: "not attached", seq: frame.seq } : { op: "error", error: "not attached" })
+    }
+    if (frame.op === "hint") {
+      // ephemeral live frame (worker parity): relayed to the viewers, never stored.
+      // Whole items and parts pass the same masking the persisted frame gets
+      // (tool paths, patch headers, session facts); a text suffix rides
+      // as-is: assistant text is never rewritten at serve time, and a
+      // rewritten prefix would break its offset
+      const share = q.share(data.shareId)
+      if (!share || share.paused || share.frozen || String(raw).length > 300000) return
+      const facts = JSON.parse(share.private || "{}") as Record<string, unknown>
+      const e = []
+      for (const en of Array.isArray(frame.e) ? frame.e : []) {
+        if (en?.i && typeof en.i === "object") {
+          e.push({ i: redactItems([en.i], facts)[0] })
+        } else if (en?.p && typeof en.p.p === "object" && typeof en.p.m === "string") {
+          const wrapped = redactItems([{ type: "message", sessionID: en.p.s, data: { id: en.p.m, content: [en.p.p] } }], facts)[0] as { data: { content: unknown[] } }
+          e.push({ p: { ...en.p, p: wrapped.data.content[0] } })
+        } else {
+          e.push(en)
+        }
+      }
+      const wire = JSON.stringify({ v: 2, op: "hint", rev: frame.rev, hseq: frame.hseq, e, ...(frame.snapshot === true ? { snapshot: true } : {}) })
+      for (const v of viewers.get(share.id) ?? []) {
+        if (v.readyState !== 1) continue
+        try { v.send(wire) } catch {}
+      }
+      return
     }
     if (frame.op === "sync") {
       // WS sync frames carry `items`; the HTTP apply path takes `data`
@@ -2248,6 +2307,7 @@ function pluginLeft(ws: Bun.WebSocket<WsData>) {
 setInterval(() => {
   try {
     const now = Date.now()
+    prunePollPresence(now)
     // finalize: plugin gone without goodbye. A paused share keeps its
     // last status by design - never flip it to interrupted.
     const overdue = db.query("SELECT id, paused FROM shares WHERE status = 'live' AND finalizeAt IS NOT NULL AND finalizeAt < ?").all(now) as Array<{ id: string; paused: number }>
@@ -2335,6 +2395,7 @@ const server = Bun.serve<WsData>({
         let set = viewers.get(ws.data.shareId)
         if (!set) viewers.set(ws.data.shareId, (set = new Set()))
         set.add(ws)
+        viewerJoins.set(ws.data.shareId, (viewerJoins.get(ws.data.shareId) ?? 0) + 1)
         notifyViewers(ws.data.shareId)
         const share = q.share(ws.data.shareId)
         if (share) {

@@ -297,7 +297,7 @@ export function useShareSource(): Source {
 }
 
 function liveSource(ctx: any): Source {
-  const { shareID, sub, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
+  const { shareID, sub, items, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
   const { setIndex, setCursors, setLoading, cursors, loading, index } = ctx
   let stopped = false
   // set when the server refused the stream for this share (an old server
@@ -521,7 +521,15 @@ function liveSource(ctx: any): Source {
 
   const wire = () => {
     if (needsAuth() || wsRefused) return
+    // a re-wire (a rewind) supersedes a pending retry: two live sockets
+    // would double-apply every frame
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer)
+      wsRetryTimer = undefined
+    }
+    wsEverOpened = false
     firstFrame = true // a fresh socket's first frame arrives per the since handshake below
+    let sock: WebSocket
     try {
       // local http workers (bun server, wrangler dev) speak plain ws://
       const proto = location.protocol === "https:" ? "wss" : "ws"
@@ -532,14 +540,25 @@ function liveSource(ctx: any): Source {
       // ever load) or a rewound server gets the full frame.
       const r = typeof rev === "function" ? rev() : 0
       const since = Number.isFinite(r) && r > 0 ? `?since=${r}&delta=1&paged=1` : "?paged=1"
-      ws = new WebSocket(`${proto}://${location.host}/api/share/${shareID}/ws${since}`)
+      sock = new WebSocket(`${proto}://${location.host}/api/share/${shareID}/ws${since}`)
+      ws = sock
     } catch {
       startPolling()
       return
     }
+    // a fresh socket re-bases the hint stream: nothing applies until a
+    // snapshot (the plugin sends one on every viewer join) or a frame
+    hintsOpen = false
+    lastHseq = undefined
     ws.addEventListener("message", (ev) => {
+      // a superseded socket's trailing messages belong to the old stream
+      if (ws !== sock) return
       let frame: any
       try { frame = JSON.parse(ev.data) } catch { return }
+      if (frame.op === "hint") {
+        applyHint(frame)
+        return
+      }
       if (frame.op !== "frame") return
       lastFrameAt = Date.now()
       const isFirst = firstFrame
@@ -565,6 +584,9 @@ function liveSource(ctx: any): Source {
       if (frame.private) ctx.setPriv?.(frame.private)
       if (typeof frame.title === "string") ctx.setShareTitle?.(frame.title)
       setRev(frame.rev ?? 0)
+      // the frame is the new truth: hints extend it from here
+      hintsOpen = true
+      lastHseq = undefined
       if (frame.status === "gone") {
         setStatus("gone")
         stopped = true
@@ -574,18 +596,139 @@ function liveSource(ctx: any): Source {
       setStatus(frame.status ?? "live")
     })
     ws.addEventListener("open", () => {
+      wsEverOpened = true
       if (pollTimer) { clearInterval(pollTimer); pollTimer = undefined }
     })
     ws.addEventListener("close", () => {
-      if (stopped || wsRefused) return
-      startPolling()
+      // superseded sockets (the hint gap re-wire) stay dead
+      if (stopped || wsRefused || ws !== sock) return
+      // a dropped socket polls slowly until the re-wire (5s here was 17k
+      // requests a day per viewer on a flaky link); a server with no
+      // socket at all keeps the 5s poll as its only live path
+      startPolling(wsEverOpened ? 15000 : 5000)
       wsRetryTimer = setTimeout(wire, 15000)
     })
   }
 
-  const startPolling = () => {
+  // Live hints: ephemeral frames the plugin streams while someone watches
+  // (never persisted; see the plugin's emitHints). Each names the persisted
+  // rev it extends and is numbered per rev. A whole entry upserts by key
+  // (idempotent); a part entry replaces or appends one part of a loaded
+  // message, by content index; an append entry grows that part's text by
+  // its suffix, only onto exactly the text it was cut from (`at`). The
+  // stream opens on a snapshot (sent whenever a viewer joins) or on a
+  // frame. A gap in the sequence, a part that is not where the entry says,
+  // or a suffix from the wrong offset means a hint was lost: the socket is
+  // closed and re-wired, and the re-attach brings a fresh snapshot, so a
+  // missed hint can never leave a half-grown text behind.
+  let hintsOpen = false
+  let lastHseq: number | undefined
+  /** the current socket completed its handshake: its close is a drop
+   * (slow poll), not a server without sockets (the poll is the stream) */
+  let wsEverOpened = false
+  const applyHint = (frame: any) => {
+    if (stopped) return
+    // extends a frame this viewer does not hold (older hints are already
+    // persisted; a newer one cannot arrive before its frame on the socket)
+    if (typeof frame.rev !== "number" || frame.rev !== rev()) return
+    if (frame.snapshot === true) hintsOpen = true
+    if (!hintsOpen) return
+    const seq = typeof frame.hseq === "number" ? frame.hseq : undefined
+    // a lost hint can only be repaired by a fresh base: close the socket and
+    // re-attach (the join brings a snapshot from the plugin)
+    const rewind = () => {
+      hintsOpen = false
+      lastHseq = undefined
+      try { ws?.close() } catch {}
+      wire()
+    }
+    if (seq !== undefined && lastHseq !== undefined && seq !== lastHseq + 1) {
+      rewind()
+      return
+    }
+    if (seq !== undefined) lastHseq = seq
+    const entries: any[] = Array.isArray(frame.e) ? frame.e : []
+    if (!entries.length) return
+    lastFrameAt = Date.now()
+    const cur = items()
+    // entries apply in order onto working copies of their messages: one
+    // frame may carry a part upsert and a text suffix for the same message,
+    // and the second must build on the first
+    const work = new Map<string, any>()
+    const load = (mid: unknown): any | undefined => {
+      if (typeof mid !== "string") return undefined
+      if (work.has(mid)) return work.get(mid)
+      for (const it of cur.values()) {
+        if (it?.type === "message" && it.data?.id === mid) return it
+      }
+      return undefined
+    }
+    const contentOf = (msg: any) => (Array.isArray(msg?.data?.content) ? msg.data.content : null)
+    const withContent = (msg: any, mid: string, content: any[]) => {
+      const next = { ...msg, data: { ...msg.data, content } }
+      work.set(mid, next)
+    }
+    let lost = false
+    for (const en of entries) {
+      if (en?.i && typeof en.i === "object") {
+        const mid = en.i?.data?.id
+        if (typeof mid === "string") work.set(mid, en.i)
+        else work.set(`new:${work.size}`, en.i)
+        continue
+      }
+      const isPart = !!en?.p && typeof en.p.m === "string" && en.p.p && typeof en.p.p === "object"
+      const isAppend = !!en?.a && typeof en.a.m === "string" && typeof en.a.t === "string"
+      if (!isPart && !isAppend) continue
+      const mid: string = isPart ? en.p.m : en.a.m
+      const msg = load(mid)
+      const content = contentOf(msg)
+      if (!content) continue
+      const idx: number = isPart ? en.p.i : en.a.i
+      const id: string | undefined = isPart ? en.p.p?.id : en.a.p
+      // by index when the entry carries one; an id-only part entry (an
+      // older plugin) lands at its id's place, or is appended as new
+      const byId = content.findIndex((p: any) => p?.id === id)
+      const at = typeof idx === "number" ? idx : byId >= 0 ? byId : content.length
+      // the entry names a place this message does not have, or a part that
+      // is not the one it was cut from (a reorder, a replaced part)
+      if (!Number.isInteger(at) || at < 0 || at > content.length || (at === content.length && isAppend)) {
+        lost = true
+        break
+      }
+      if (at < content.length && id !== undefined && content[at]?.id !== undefined && content[at].id !== id) {
+        lost = true
+        break
+      }
+      if (isPart) {
+        const part = en.p.p
+        const next = at < content.length ? content.map((p: any, i: number) => (i === at ? part : p)) : [...content, part]
+        withContent(msg, mid, next)
+        continue
+      }
+      const part = content[at]
+      // a suffix only ever continues exactly the text it was cut from:
+      // anything else means a hint was lost around a persist (its rev
+      // moved under it), which only a fresh base repairs
+      if (!part || en.a.f !== "text" || typeof part.text !== "string" || typeof en.a.at !== "number" || part.text.length !== en.a.at) {
+        lost = true
+        break
+      }
+      const grown = { ...part, text: part.text + en.a.t }
+      withContent(msg, mid, content.map((p: any, i: number) => (i === at ? grown : p)))
+    }
+    if (lost) {
+      rewind()
+      return
+    }
+    if (!work.size) return
+    const out = [...work.values()]
+    indexDelta(out)
+    merge(out)
+  }
+
+  const startPolling = (ms = 5000) => {
     if (pollTimer) return
-    pollTimer = setInterval(tick, 5000)
+    pollTimer = setInterval(tick, ms)
   }
   const cleanup = () => {
     if (pollTimer) clearInterval(pollTimer)
@@ -617,6 +760,16 @@ function liveSource(ctx: any): Source {
         setError("not found")
         stopped = true
         cleanup()
+        return
+      }
+      // a share past the single-response ceiling answers a delta poll with
+      // 413 (the scan would read every row per tick): its stream rides the
+      // socket, which re-wires on its own timer
+      if (res.status === 413) {
+        if (pollTimer) {
+          clearInterval(pollTimer)
+          pollTimer = undefined
+        }
         return
       }
       const body = await res.json()

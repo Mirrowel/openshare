@@ -918,6 +918,10 @@ export class ShareDO {
     this.env = env
     // plugin-socket frames run one at a time, in arrival order (see enqueue)
     this.chain = Promise.resolve()
+    // write-gate state for the hint relay (see gateOpen)
+    this.gate = undefined
+    this.viewerJoins = 0
+    this.pollTimer = undefined
   }
 
   /** Run a socket frame after the previous one settled. webSocketMessage
@@ -953,6 +957,20 @@ export class ShareDO {
 
   saveState(ws, st) {
     try { ws.serializeAttachment(new TextEncoder().encode(JSON.stringify(st))) } catch {}
+  }
+
+  /** Write-gate state for the hint relay, from memory: every write path
+   * that can change it refreshes the copy, and an instance reads storage
+   * for it once (a read per hint would outspend the rows the hints save).
+   * The private facts ride along so a hint relays through the same path
+   * masking the persisted frame gets, at no read. */
+  setGate(meta) {
+    this.gate = { paused: !!meta?.paused, frozen: !!meta?.frozen, facts: meta?.private }
+  }
+
+  async gateOpen() {
+    if (!this.gate) this.setGate(await this.state.storage.get("meta"))
+    return !this.gate.paused && !this.gate.frozen
   }
 
   /** A plugin socket that completed its handshake. `except` skips the
@@ -1018,25 +1036,45 @@ export class ShareDO {
     return this.pluginLeft(ws)
   }
 
-  /** Viewers with the share open right now. */
+  /** Viewers with the share open right now: open sockets, plus a polling
+   * reader (no socket) whose last tick was within 15s. */
   viewerCount() {
+    let n = 0
     try {
-      return this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1).length
-    } catch {
-      return 0
+      n = this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1).length
+    } catch {}
+    return n + (Date.now() - (this.pollSeenAt ?? 0) < 15000 ? 1 : 0)
+  }
+
+  /** A polling viewer's tick: the cadence follows readers however they
+   * read (a socket the server refused must not leave the share unwatched). */
+  notePoll() {
+    const was = this.viewerCount()
+    this.pollSeenAt = Date.now()
+    if (this.viewerCount() !== was) this.notifyViewers()
+    // a poller that stopped polling is a viewer that left: nobody tells us
+    // when a socket-less reader closes its tab, so the count is re-checked
+    // once after its presence would have expired
+    if (!this.pollTimer) {
+      this.pollTimer = setTimeout(() => {
+        this.pollTimer = undefined
+        if (Date.now() - (this.pollSeenAt ?? 0) >= 15000) this.notifyViewers()
+      }, 16000)
     }
   }
 
   /** Tell the plugin how many viewers are open: it sets the cadence
    * (live while watched, sparse otherwise) and brings an unwatched share
-   * current the moment the first viewer arrives. */
+   * current the moment the first viewer arrives. `joins` counts viewer
+   * attaches on this object: a viewer that re-wires (closes and reopens)
+   * leaves the count unchanged and still needs its hint snapshot. */
   notifyViewers() {
     const n = this.viewerCount()
     let frame
     try {
       for (const ws of this.state.getWebSockets("plugin")) {
         if (this.sockState(ws)?.a !== 1 || ws.readyState !== 1) continue
-        frame ??= JSON.stringify({ op: "viewers", n })
+        frame ??= JSON.stringify({ op: "viewers", n, joins: this.viewerJoins ?? 0 })
         ws.send(frame)
       }
     } catch {}
@@ -1065,6 +1103,9 @@ export class ShareDO {
       try { ws.send(JSON.stringify(obj)) } catch {}
     }
     let frame
+    // size before parse: a frame the relay would drop anyway must not burn
+    // the invocation's CPU on its parse
+    if (String(message).length > 1_000_000) return send({ op: "error", error: "payload too large" })
     try { frame = JSON.parse(message) } catch { return send({ op: "error", error: "bad json" }) }
     const st = this.sockState(ws)
     // frame auth: the token rides the socket instead of the query string
@@ -1092,6 +1133,34 @@ export class ShareDO {
       // no handshake on this socket: an init refusal must reach the plugin
       // as init ok:false, everything else as a nack it can classify
       return send(frame.op === "sync" ? { op: "nack", ok: false, error: "not attached", seq: frame.seq } : { op: "error", error: "not attached" })
+    }
+    if (frame.op === "hint") {
+      // ephemeral live frame: relayed to the viewers, never stored. The
+      // write gate is read from memory - a storage read per hint would
+      // cost more rows than the hints save
+      if (!(await this.gateOpen()) || String(message).length > 300000) return
+      // whole items and parts pass the same masking the persisted frame
+      // gets (tool paths, patch headers, session facts), from the cached
+      // facts; a text suffix rides as-is: assistant text is never
+      // rewritten at serve time, and a rewritten prefix would break its offset
+      const facts = this.gate.facts
+      const e = []
+      for (const en of Array.isArray(frame.e) ? frame.e : []) {
+        if (en?.i && typeof en.i === "object") {
+          e.push({ i: redactItems([en.i], facts)[0] })
+        } else if (en?.p && typeof en.p.p === "object" && typeof en.p.m === "string") {
+          const wrapped = redactItems([{ type: "message", sessionID: en.p.s, data: { id: en.p.m, content: [en.p.p] } }], facts)[0]
+          e.push({ p: { ...en.p, p: wrapped.data.content[0] } })
+        } else {
+          e.push(en)
+        }
+      }
+      const s = JSON.stringify({ v: 2, op: "hint", rev: frame.rev, hseq: frame.hseq, e, ...(frame.snapshot === true ? { snapshot: true } : {}) })
+      for (const ws of this.state.getWebSockets("viewer")) {
+        if (ws.readyState !== 1) continue
+        try { ws.send(s) } catch {}
+      }
+      return
     }
     if (frame.op === "sync") {
       const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
@@ -1178,7 +1247,7 @@ export class ShareDO {
       this.saveState(ws, st)
       // auth mirrors what we just stored (the DO builds a gate only from
       // a full non-empty pair)
-      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount() })
+      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 })
     }
     if (frame.attach) {
       const ident = await this.socketIdentity(st.token)
@@ -1223,6 +1292,7 @@ export class ShareDO {
         auth: r.auth === true,
         paused: r.paused === true,
         viewers: this.viewerCount(),
+        joins: this.viewerJoins ?? 0,
       })
     }
     send({ op: "init", ok: false, error: "init needs create|attach" })
@@ -1338,6 +1408,7 @@ export class ShareDO {
     // share out from under a live (if quiet) session, and keep the
     // presence-staleness check (stalePresence) honest across quiet turns
     fresh.lastActive = now
+    this.setGate(fresh)
     await this.state.storage.put("meta", fresh)
     // `auth` reports the RESOLVED gate state so the plugin can tell a
     // half-pair no-op from a live gate (B2: ack-level gate assurance).
@@ -1540,6 +1611,7 @@ export class ShareDO {
       }
       const pair = new WebSocketPair()
       this.state.acceptWebSocket(pair[1], ["viewer"])
+      this.viewerJoins = (this.viewerJoins ?? 0) + 1
       this.notifyViewers()
       // viewer liveness for the private meta surface; write-throttled to
       // once a minute so reconnect storms cannot churn storage
@@ -1709,6 +1781,7 @@ export class ShareDO {
           }
         }
       }
+      this.setGate(live)
       await this.state.storage.put("meta", live)
       // keep the KV index record honest when labels changed
       if (body.custom !== undefined) {
@@ -1811,11 +1884,16 @@ export class ShareDO {
       // fresh share's rev 0)
       const sinceRaw = url.searchParams.get("since")
       if (sinceRaw !== null) {
+        this.notePoll()
         const since = Number(sinceRaw)
         if (Number.isFinite(since)) {
           if (since === (meta.rev ?? 0)) {
             return json(200, { v: 2, data: [], status: displayStatus(meta), rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
           }
+          // the delta scan reads every row of the share: on a share past
+          // the single-response ceiling that is a quota hazard per poll,
+          // so a polling reader waits for its socket instead
+          if ((await this.wholeShareBytes(meta.sessionID)) > MAX_CACHE_JSON) return json(413, { error: "share exceeds the single-response limit", paged: true })
           return json(200, { v: 2, data: redactItems(await this.itemsSince(since), meta.private), status: displayStatus(meta), rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
         }
       }
@@ -2098,6 +2176,7 @@ export class ShareDO {
       const meta = await this.state.storage.get("meta")
       if (!meta) return json(404, { ok: true })
       meta.frozen = !!body.frozen
+      this.setGate(meta)
       await this.state.storage.put("meta", meta)
       console.log("[set-frozen]", this.state.id.name, body.frozen ? "frozen" : "unfrozen")
       return json(200, { ok: true })
@@ -2123,6 +2202,7 @@ export class ShareDO {
       if (!meta) return json(404, { ok: false })
       meta.ownerId = body.ownerId ?? body.userId ?? null
       meta.frozen = false
+      this.setGate(meta)
       await this.state.storage.put("meta", meta)
       try {
         await this.env.SHARE_INDEX.put(`share:${this.state.id.name}`, "", { metadata: { createdAt: meta.createdAt, sessionID: meta.sessionID, ownerId: meta.ownerId, custom: kvCustom(meta.custom) } })
@@ -2227,7 +2307,7 @@ export class ShareDO {
     // write a row, count as plugin contact (that would keep a parked+dead
     // share alive forever) or rebroadcast - the probe repeats every 30s
     if (!(body.data ?? []).length && !body.status) {
-      return [200, { ok: true, rev: meta.rev ?? 0, status: displayStatus(meta), paused: !!meta.paused, probe: true, viewers: this.viewerCount() }]
+      return [200, { ok: true, rev: meta.rev ?? 0, status: displayStatus(meta), paused: !!meta.paused, probe: true, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
     }
     const rev = (meta.rev ?? 0) + 1
     // One op per key: first-arrival position, last-arrival action, so the
@@ -2356,6 +2436,7 @@ export class ShareDO {
     meta.lastActive = Date.now()
     meta.pluginSeen = Date.now()
     if (body.status && STATUSES.has(body.status)) meta.status = body.status
+    this.setGate(meta)
     if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
     await this.state.storage.put("meta", meta)
     const batch = [...ops.values()].map((op) => op.it)
@@ -2363,7 +2444,7 @@ export class ShareDO {
     // `paused` rides every ack: a steady-state socket never re-inits, so
     // an out-of-band unpause (the osh console, a PATCH) would otherwise
     // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount() }]
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
   }
 
   /** One-time session summaries for shares created before summaries were
