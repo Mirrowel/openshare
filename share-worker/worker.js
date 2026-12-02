@@ -778,7 +778,8 @@ async function httpCreate(env, json, body, ownerId, ttlMax, ownerDefault = 0, to
 //   FINALIZE_AFTER_MS      plugin gone without goodbye this long -> the
 //                          share settles to "interrupted" (default 300000)
 //   DEBOUNCE_MIN_MS / DEBOUNCE_MAX_MS    allowed client sync interval
-//                          (default 1000 / 60000)
+//                          (default 1000 / 3600000; the window covers the
+//                          unwatched cadence as well as the live one)
 //   COMPLETED_DELAY_MAX_MS allowed client completed-delay (default 60000)
 // ---------------------------------------------------------------------------
 function resolvePolicy(env) {
@@ -799,7 +800,10 @@ function resolvePolicy(env) {
     idleDropMs: num(env.IDLE_DROP_MS, 600000),
     finalizeAfterMs: num(env.FINALIZE_AFTER_MS, 300000),
     debounceMinMs: min,
-    debounceMaxMs: Math.max(num(env.DEBOUNCE_MAX_MS, 60000), min),
+    // the window covers the unwatched cadence too (a share nobody reads
+    // persists every few minutes; the governor may stretch that to an
+    // hour), so the ceiling is an hour, not a minute
+    debounceMaxMs: Math.max(num(env.DEBOUNCE_MAX_MS, 3600000), min),
     completedDelayMaxMs: num(env.COMPLETED_DELAY_MAX_MS, 60000),
   }
 }
@@ -1010,7 +1014,32 @@ export class ShareDO {
     // compatibility date): without it the socket lingers CLOSING and the
     // peer sees 1006 instead of the code the server chose
     try { ws.close(code, reason) } catch {}
+    if (!this.sockState(ws)) return this.notifyViewers()
     return this.pluginLeft(ws)
+  }
+
+  /** Viewers with the share open right now. */
+  viewerCount() {
+    try {
+      return this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1).length
+    } catch {
+      return 0
+    }
+  }
+
+  /** Tell the plugin how many viewers are open: it sets the cadence
+   * (live while watched, sparse otherwise) and brings an unwatched share
+   * current the moment the first viewer arrives. */
+  notifyViewers() {
+    const n = this.viewerCount()
+    let frame
+    try {
+      for (const ws of this.state.getWebSockets("plugin")) {
+        if (this.sockState(ws)?.a !== 1 || ws.readyState !== 1) continue
+        frame ??= JSON.stringify({ op: "viewers", n })
+        ws.send(frame)
+      }
+    } catch {}
   }
 
   async webSocketError(ws) {
@@ -1149,7 +1178,7 @@ export class ShareDO {
       this.saveState(ws, st)
       // auth mirrors what we just stored (the DO builds a gate only from
       // a full non-empty pair)
-      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword) })
+      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount() })
     }
     if (frame.attach) {
       const ident = await this.socketIdentity(st.token)
@@ -1193,6 +1222,7 @@ export class ShareDO {
         policy: resolvePolicy(this.env),
         auth: r.auth === true,
         paused: r.paused === true,
+        viewers: this.viewerCount(),
       })
     }
     send({ op: "init", ok: false, error: "init needs create|attach" })
@@ -1510,6 +1540,7 @@ export class ShareDO {
       }
       const pair = new WebSocketPair()
       this.state.acceptWebSocket(pair[1], ["viewer"])
+      this.notifyViewers()
       // viewer liveness for the private meta surface; write-throttled to
       // once a minute so reconnect storms cannot churn storage
       const nowMs = Date.now()
@@ -2167,7 +2198,21 @@ export class ShareDO {
     return true
   }
 
+  /** The daily row quota, once exhausted, fails every write until it
+   * resets at 00:00 UTC: answer a nack the plugin parks on, instead of a
+   * storage error that reads as a dead socket and reconnect-loops all
+   * night. A partial write is safe: nothing was acknowledged, and the
+   * replay upserts by key. */
   async apply(body) {
+    try {
+      return await this.applyInner(body)
+    } catch (e) {
+      if (/exceeded|quota|daily limit/i.test(String(e?.message || e))) return [429, { ok: false, error: "quota exceeded", quota: true }]
+      throw e
+    }
+  }
+
+  async applyInner(body) {
     const meta = await this.state.storage.get("meta")
     if (!meta) return [404, { ok: false, error: "share not found" }]
     const gate = this.writeGate(meta, body)
@@ -2182,7 +2227,7 @@ export class ShareDO {
     // write a row, count as plugin contact (that would keep a parked+dead
     // share alive forever) or rebroadcast - the probe repeats every 30s
     if (!(body.data ?? []).length && !body.status) {
-      return [200, { ok: true, rev: meta.rev ?? 0, status: displayStatus(meta), paused: !!meta.paused, probe: true }]
+      return [200, { ok: true, rev: meta.rev ?? 0, status: displayStatus(meta), paused: !!meta.paused, probe: true, viewers: this.viewerCount() }]
     }
     const rev = (meta.rev ?? 0) + 1
     // One op per key: first-arrival position, last-arrival action, so the
@@ -2318,7 +2363,7 @@ export class ShareDO {
     // `paused` rides every ack: a steady-state socket never re-inits, so
     // an out-of-band unpause (the osh console, a PATCH) would otherwise
     // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused }]
+    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount() }]
   }
 
   /** One-time session summaries for shares created before summaries were

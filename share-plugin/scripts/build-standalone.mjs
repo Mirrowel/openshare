@@ -19,6 +19,8 @@ const result = await build({
   format: "esm",
   outdir: here("../.standalone-out"),
   minify: false,
+  // a CI run has no live viewer: persist a turn once, at its end
+  define: { __OPENSHARE_BUNDLE_SYNC_MODE__: '"turn"' },
 })
 
 if (!result.success) {

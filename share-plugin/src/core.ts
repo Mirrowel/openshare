@@ -121,6 +121,23 @@ type RemoteState = {
   initWasAttach: boolean
   /** an attach in flight is an opts re-sync, not a (re)connect */
   resync?: boolean
+  /** viewers the server reports on this share (ack/init/viewers frames) */
+  viewers: number
+  /** live mode: a viewer has the share open (held through a 10s grace
+   * after the last one leaves, so a reconnecting viewer never flips the
+   * cadence). Persistence rides debounceMs; unwatched rides
+   * unwatchedDebounceMs, or nothing at all in turn mode. */
+  watched: boolean
+  unwatchTimer: ReturnType<typeof setTimeout> | null
+  /** chunks built for a remote whose interval has not elapsed yet: sent
+   * by this timer, or by the next flush that finds the remote due */
+  holdTimer: ReturnType<typeof setTimeout> | null
+  lastFlushAt: number
+  /** the next flush sends regardless of the interval (a viewer just arrived) */
+  forceNext: boolean
+  /** the server's daily write quota is exhausted: park until it resets */
+  quotaRemote?: boolean
+  quotaTimer: ReturnType<typeof setTimeout> | null
   /** the id a CREATE will open its socket on (minted client-side: one
    * socket per share, on the share's own object, so the id precedes the
    * connection); dropped when the server refuses it as taken */
@@ -139,7 +156,7 @@ type RemoteState = {
   /** identity dead-end for THIS server (frozen owner, unenrollable
    * private server): stop reconnecting it; other servers unaffected. */
   authBlocked: boolean
-  pending: Array<{ items: unknown[]; status: string; seq?: number; wire?: string }> // chunk-frames awaiting ack (spool; wire = prebuilt frame string)
+  pending: Array<{ items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }> // chunk-frames awaiting ack (spool; wire = prebuilt frame string)
   frozenRemote?: boolean // server froze the owner mid-session: stop writing
   /** The server answered a write with "share paused". A standing state,
    * not a fault: nothing is logged or reconnected, and the local pause
@@ -168,6 +185,10 @@ type SessionState = {
   statusEpoch: number
   remotes: Map<string, RemoteState> // url -> transport state (fan-out)
   status: string
+  /** a turn is running (host said busy, no idle since): only then does
+   * new content ride the cadence; an event on a settled session is a
+   * user's or the host's action and lands at once */
+  busy: boolean
   badSignal: boolean
   lastSentStatus: string | null
   closed: boolean
@@ -235,6 +256,10 @@ const DEFAULT_POLICY: ServerPolicy = {
   debounceMaxMs: Infinity,
   completedDelayMaxMs: Infinity,
 }
+
+/** A viewer leaving only ends live mode after this long: a reload or a
+ * reconnect blanks the count for a moment and must not swing the cadence. */
+const UNWATCH_GRACE_MS = 10000
 
 export type ClientApi = {
   session: {
@@ -651,6 +676,13 @@ export function createEngine(deps: EngineDeps): Engine {
         settleTimer: null,
         idleDropTimer: null,
         collided: null,
+        viewers: 0,
+        watched: false,
+        unwatchTimer: null,
+        holdTimer: null,
+        lastFlushAt: 0,
+        forceNext: false,
+        quotaTimer: null,
       }
       st.remotes.set(url, r)
     }
@@ -673,6 +705,10 @@ export function createEngine(deps: EngineDeps): Engine {
     const min = Math.max(0, ...policies.map((p) => p.debounceMinMs))
     const max = Math.min(...policies.map((p) => p.debounceMaxMs))
     cfg.debounceMs = Math.min(Math.max(cfg.debounceMs, min), Math.max(min, max))
+    // the unwatched interval shares the server's window: a server that
+    // clamps cadence clamps both, so it can never be written to faster
+    // than it allows, nor slower
+    cfg.unwatchedDebounceMs = Math.min(Math.max(cfg.unwatchedDebounceMs, cfg.debounceMs), Math.max(min, max))
     const cd = Math.min(...policies.map((p) => p.completedDelayMaxMs))
     cfg.completedDelayMs = Math.min(Math.max(cfg.completedDelayMs, 0), cd)
   }
@@ -752,8 +788,9 @@ export function createEngine(deps: EngineDeps): Engine {
     lastFlushAt: 0,
     statusEpoch: 0,
     remotes: new Map(),
-    status: "live",
-    badSignal: false,
+        status: "live",
+        busy: false,
+        badSignal: false,
     lastSentStatus: null,
     closed: false,
     lastError: null,
@@ -1063,7 +1100,7 @@ export function createEngine(deps: EngineDeps): Engine {
   }
   // hot path: appending one pending frame must not re-serialize the whole
   // queue (O(n^2) during backfill bursts) — append the line instead
-  const spoolAppend = (st: SessionState, r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string }) => {
+  const spoolAppend = (st: SessionState, r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }) => {
     try {
       appendFileSync(queuePath(st, r.url), (f.wire ?? JSON.stringify(f)) + "\n")
     } catch (e) {
@@ -1237,7 +1274,7 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     return true
   }
-  const sendSync = (r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string }) => {
+  const sendSync = (r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }) => {
     if (!f.items.length) return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq })
     // prebuilt wire (the hot flush path): one serialization total
     if (f.wire) return wsSendRaw(r, f.wire)
@@ -1721,6 +1758,10 @@ export function createEngine(deps: EngineDeps): Engine {
     for (const r of st.remotes.values()) {
       const p = policyOf(r.url)
       if (p.mode !== "turn" || p.turnGraceMs <= 0) continue
+      // turn-mode persistence needs the socket up between turns: it is
+      // the plugin's presence, and a viewer arriving wakes the share
+      // through it
+      if (cfg.syncMode === "turn") continue
       cancelSettleDrop(r)
       r.settleTimer = setTimeout(() => {
         r.settleTimer = null
@@ -1734,6 +1775,7 @@ export function createEngine(deps: EngineDeps): Engine {
     for (const r of st.remotes.values()) {
       const p = policyOf(r.url)
       if (p.mode !== "turn" || p.idleDropMs <= 0) continue
+      if (cfg.syncMode === "turn") continue
       if (r.idleDropTimer) clearTimeout(r.idleDropTimer)
       r.idleDropTimer = setTimeout(() => {
         r.idleDropTimer = null
@@ -1843,7 +1885,77 @@ export function createEngine(deps: EngineDeps): Engine {
     if (wasPaused && !st.paused && via === "ack") drainRemotes(st)
   }
 
+  /** The server's viewer count for this remote's share: every ack and
+   * init carries it, and a change pushes its own frame. A viewer arriving
+   * on an unwatched share brings it current at once (the next scheduled
+   * flush pulled forward, nothing extra); the last one leaving ends live
+   * mode only after a grace, so a reload never swings the cadence. */
+  const setViewers = (st: SessionState, r: RemoteState, n: number) => {
+    const count = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0
+    r.viewers = count
+    if (count > 0) {
+      if (r.unwatchTimer) {
+        clearTimeout(r.unwatchTimer)
+        r.unwatchTimer = null
+      }
+      const wasWatched = r.watched
+      r.watched = true
+      if (!wasWatched) {
+        cancelHold(r)
+        r.forceNext = true
+        if (st.queue.size) {
+          chain = chain
+            .then(() => {
+              flush(st)
+            })
+            .catch((e) => logError("viewer flush error", (e as Error)?.message || e))
+        } else if (r.pending.some((f) => !f.sent)) {
+          // held chunks, nothing new queued: they leave now
+          chain = chain.then(() => sendUnsent(r)).catch((e) => logError("viewer flush error", (e as Error)?.message || e))
+        }
+        if (st.queue.size) scheduleFlush(st)
+      }
+      return
+    }
+    if (!r.watched || r.unwatchTimer) return
+    r.unwatchTimer = setTimeout(() => {
+      r.unwatchTimer = null
+      r.watched = false
+      if (debugEvents) log(`viewers: 0 on ${r.url.slice(0, 24)} - unwatched cadence`)
+      if (st.closed) return
+      // anything the live interval would have sent soon keeps its place:
+      // the hold timer takes over from the last flush
+      if (st.queue.size) scheduleFlush(st)
+      else armHold(st, r)
+    }, UNWATCH_GRACE_MS)
+  }
+
+  /** The server's daily write quota is gone until it resets (00:00 UTC,
+   * with a margin for a late reset): park the remote, keep queueing, and
+   * reconnect after the reset (the handshake replays the backlog). */
+  const parkQuota = (st: SessionState, r: RemoteState) => {
+    if (r.quotaRemote) return
+    r.quotaRemote = true
+    cancelHold(r)
+    const reset = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)
+    const wait = Math.max(1000, reset - Date.now() + 60000)
+    logError(`${r.url}: daily write quota exhausted on the server - parked until it resets (${Math.round(wait / 60000)} min)`)
+    r.quotaTimer = setTimeout(() => {
+      r.quotaTimer = null
+      r.quotaRemote = false
+      if (st.closed) return
+      // the socket is likely dead too: reconnect, the handshake replays
+      r.wsReady = false
+      try { r.ws?.close(4000, "quota reset") } catch {}
+      queueConnect(st, r)
+    }, wait)
+  }
+
   const handleFrame = async (st: SessionState, r: RemoteState, frame: Record<string, unknown>) => {
+    if (frame.op === "viewers") {
+      setViewers(st, r, Number(frame.n))
+      return
+    }
     if (frame.op === "authed") {
       // frame-auth handshake ack: release the init (the auth and init
       // frames can interleave server-side — webSocketMessage invocations
@@ -1964,6 +2076,10 @@ export function createEngine(deps: EngineDeps): Engine {
         clearTimeout(r.initTimer)
         r.initTimer = null
       }
+      // a fresh handshake leaves on its next flush whatever the cadence:
+      // the backlog (and a fan-out join's backfill) must not sit out an
+      // unwatched interval
+      r.forceNext = true
       // backoff reset is DEFERRED until the socket proves stable: a server
       // that accepts init then immediately drops would otherwise reconnect
       // once per second per session-server pair. Stability means 30s alive
@@ -1982,6 +2098,7 @@ export function createEngine(deps: EngineDeps): Engine {
       // is the only place a long-running engine learns of an out-of-band
       // unpause.
       reconcilePause(st, r, frame.paused, "init-ok")
+      if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers))
       // the ack carries the RESOLVED ttl: surface a server/token clamp to
       // the binding once, and a successful handshake clears any stale
       // refusal reason the TUI may be showing
@@ -2070,6 +2187,7 @@ export function createEngine(deps: EngineDeps): Engine {
         return
       }
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
+      if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers))
       // a write landed: the share is writable again
       r.pausedRemote = false
       // a second acked sync also proves the socket stable — release the
@@ -2126,6 +2244,13 @@ export function createEngine(deps: EngineDeps): Engine {
           // when the server lifts the pause.
           r.pausedRemote = true
           if (!st.paused) armParkedProbe(st)
+          return
+        }
+        if (/quota/i.test(errText) || frame.quota === true) {
+          // the server's daily write quota is exhausted: every write
+          // fails until it resets, so retrying (or reconnecting) burns
+          // the night away. Park until the reset, then replay.
+          parkQuota(st, r)
           return
         }
         if (/frozen/i.test(errText)) {
@@ -2189,7 +2314,56 @@ export function createEngine(deps: EngineDeps): Engine {
   // returns a promise when the frame goes out via HTTP (the dispose path
   // awaits it: an unawaited fetch dies with the exiting process and the
   // final status never lands, leaving the share stuck on "live")
-  const flush = (st: SessionState): Promise<unknown> | undefined => {
+  /** Persistence interval for one remote: a viewer has the share open ->
+   * the live interval; otherwise the unwatched interval, or nothing at
+   * all mid-turn in turn mode (the turn-end flush is the only write). */
+  const intervalFor = (r: RemoteState): number => {
+    if (r.watched) return cfg.debounceMs
+    return cfg.syncMode === "turn" ? Infinity : cfg.unwatchedDebounceMs
+  }
+
+  /** The interval an event rides: a running turn's stream leaves on the
+   * remote's own cadence; an event on a settled session (a revert, a
+   * rename) rides the live interval for every remote, whatever the
+   * cadence, so it lands within it. */
+  const eventInterval = (st: SessionState, r: RemoteState) => (st.busy ? intervalFor(r) : cfg.debounceMs)
+
+  const remoteDue = (st: SessionState, r: RemoteState) => r.forceNext || Date.now() - r.lastFlushAt >= eventInterval(st, r)
+
+  const cancelHold = (r: RemoteState) => {
+    if (r.holdTimer) {
+      clearTimeout(r.holdTimer)
+      r.holdTimer = null
+    }
+  }
+
+  /** Send the chunks a remote holds but has not sent yet (an earlier flush
+   * built them while the remote's interval was still running). */
+  const sendUnsent = (r: RemoteState) => {
+    if (!r.wsReady) return
+    r.lastFlushAt = Date.now()
+    r.forceNext = false
+    for (const f of r.pending) {
+      if (f.sent) continue
+      f.sent = true
+      sendSync(r, f)
+    }
+  }
+
+  const armHold = (st: SessionState, r: RemoteState) => {
+    const wait = eventInterval(st, r) - (Date.now() - r.lastFlushAt)
+    if (!Number.isFinite(wait) || r.holdTimer) return
+    r.holdTimer = setTimeout(() => {
+      r.holdTimer = null
+      chain = chain
+        .then(() => {
+          if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote) sendUnsent(r)
+        })
+        .catch((e) => logError("hold flush error", (e as Error)?.message || e))
+    }, Math.max(0, wait))
+  }
+
+  const flush = (st: SessionState, force = false): Promise<unknown> | undefined => {
     if (st.closed) return
     const f = frameFrom(st)
     if (!f) return
@@ -2201,13 +2375,11 @@ export function createEngine(deps: EngineDeps): Engine {
     const chunks: Array<{ items: unknown[]; json: string }> = f.items.length ? chunkedFrames(f.items, 200, 512 * 1024) : []
     let httpWork: Promise<unknown> | undefined
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote) continue // refused server-side; stop spooling
-      const fresh: Array<{ items: unknown[]; status: string; seq: number; wire?: string }> = []
+      if (r.frozenRemote || r.quotaRemote) continue // refused server-side; stop spooling
       if (chunks.length) {
         for (const c of chunks) {
           const seq = ++nextSeq
           const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) }
-          fresh.push(cf)
           r.pending.push(cf)
           spoolAppend(st, r, cf)
         }
@@ -2215,7 +2387,6 @@ export function createEngine(deps: EngineDeps): Engine {
         // status-only frame (empty items): one chunk-less frame
         const seq = ++nextSeq
         const cf = { items: [] as unknown[], status: f.status, seq }
-        fresh.push(cf)
         r.pending.push(cf)
         spoolAppend(st, r, cf)
       }
@@ -2236,10 +2407,20 @@ export function createEngine(deps: EngineDeps): Engine {
         continue
       }
       if (r.ws && !r.wsReady) continue
-      if (r.wsReady) {
-        for (const cf of fresh) sendSync(r, cf)
+      // each remote leaves on its own interval: chunks built for a remote
+      // that is not due yet wait in its pending (spooled) for its hold
+      // timer or the next flush that finds it due. A forced flush (turn
+      // end, dispose) sends everything a remote holds.
+      if (!force && !remoteDue(st, r)) {
+        armHold(st, r)
         continue
       }
+      cancelHold(r)
+      if (r.wsReady) {
+        sendUnsent(r)
+        continue
+      }
+      r.lastFlushAt = Date.now()
       const viaHttp = flushViaHttp(st, r)
       if (viaHttp) httpWork = (httpWork ?? Promise.resolve()).then(() => viaHttp)
     }
@@ -2326,7 +2507,7 @@ export function createEngine(deps: EngineDeps): Engine {
     for (const r of st.remotes.values()) {
       if (!r.pending.length) continue
       if (r.wsReady) {
-        for (const cf of r.pending) sendSync(r, cf)
+        sendUnsent(r)
         continue
       }
       const viaHttp = flushViaHttp(st, r)
@@ -2344,7 +2525,7 @@ export function createEngine(deps: EngineDeps): Engine {
   const PARKED_PROBE_MS = Math.max(1000, Number(process.env.OPENSHARE_PARKED_PROBE_MS) || 30000)
   const syncPaused = (st: SessionState) => {
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote) continue
+      if (r.frozenRemote || r.quotaRemote) continue
       if (!r.shareId || !r.secret) continue
       // turn-mode drops the socket after a turn settles: a probe into a
       // closed socket asks nobody. Reconnect (the init-ok ack carries the
@@ -2374,9 +2555,20 @@ export function createEngine(deps: EngineDeps): Engine {
     // event arriving after the interval already elapsed flushes
     // immediately; one arriving right after a flush waits the remainder.
     // The very first batch flushes as soon as it exists (a viewer that
-    // just opened the link sees the opening prompt fast).
-    const elapsed = Date.now() - st.lastFlushAt
-    const wait = Math.max(0, cfg.debounceMs - elapsed)
+    // just opened the link sees the opening prompt fast). Every remote
+    // leaves on its own interval, so the timer fires when the earliest
+    // one is due; the others get their hold timers from the flush. A
+    // remote that is never due mid-turn (turn mode, unwatched) schedules
+    // nothing: the turn-end flush is its write. An event on a SETTLED
+    // session (a revert, a rename, a compaction) is not a turn's stream:
+    // it rides the live interval for every remote, whatever the cadence.
+    let wait = Infinity
+    for (const r of st.remotes.values()) {
+      if (r.frozenRemote || r.quotaRemote) continue
+      const w = r.forceNext ? 0 : eventInterval(st, r) - (Date.now() - r.lastFlushAt)
+      if (w < wait) wait = w
+    }
+    if (!Number.isFinite(wait)) return
     st.timer = setTimeout(() => {
       st.timer = null
       if (debugEvents) log(`flush timer fired sid=${st.sid.slice(0, 18)} queue=${st.queue.size} remotes=${st.remotes.size}`)
@@ -3642,6 +3834,7 @@ export function createEngine(deps: EngineDeps): Engine {
             // pair on failure paths, and a repeated idle must NOT void it or
             // the share stays on live forever.
             st.statusEpoch++
+            st.busy = true
             if (st.completedTimer) {
               clearTimeout(st.completedTimer)
               st.completedTimer = null
@@ -3659,6 +3852,15 @@ export function createEngine(deps: EngineDeps): Engine {
             // by the busy epoch: work resuming voids it, repeated idle
             // publications do not. Dispose flushes a pending flip, so CI
             // runs still land their final status.
+            if (sid === st.sid) st.busy = false
+            // A CHILD's idle is not the turn's end while nobody watches:
+            // ten subagents finishing at different times would each force
+            // a write. Its content rides the interval; the root's idle
+            // lands the turn.
+            if (sid !== st.sid && ![...st.remotes.values()].some((x) => x.watched)) {
+              scheduleFlush(st)
+              return
+            }
             if (st.timer) clearTimeout(st.timer)
             st.timer = null
             // detached flush (HTTP fallback off the shared chain — one
@@ -3666,7 +3868,7 @@ export function createEngine(deps: EngineDeps): Engine {
             // as scheduleFlush)
             chain = chain
               .then(() => {
-                flush(st)
+                flush(st, true)
               })
               .catch((e) => logError("idle flush error", (e as Error)?.message || e))
             const epoch = st.statusEpoch
@@ -3677,7 +3879,7 @@ export function createEngine(deps: EngineDeps): Engine {
               st.timer = null
               chain = chain
                 .then(() => {
-                  flush(st)
+                  flush(st, true)
                 })
                 .then(() => {
                   armSettleDrop(st)
@@ -3899,17 +4101,34 @@ export function createEngine(deps: EngineDeps): Engine {
               clearTimeout(r.idleDropTimer)
               r.idleDropTimer = null
             }
+            cancelHold(r)
+            if (r.unwatchTimer) {
+              clearTimeout(r.unwatchTimer)
+              r.unwatchTimer = null
+            }
+            if (r.quotaTimer) {
+              clearTimeout(r.quotaTimer)
+              r.quotaTimer = null
+            }
           }
-          const flushed = flush(st)
+          const flushed = flush(st, true)
           if (flushed && typeof (flushed as Promise<unknown>).then === "function") await flushed.catch(() => {})
-          // dispose with a mid-handshake socket: the deferred pending
-          // would die with the process - land it over HTTP instead
+          // let the socket acks land: the process exits right after this,
+          // and a tail still in flight would die with it
+          const ackDeadline = Date.now() + 3000
+          while (Date.now() < ackDeadline && [...st.remotes.values()].some((r) => r.wsReady && r.pending.length)) {
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+          // dispose with a mid-handshake socket, or a tail nobody acked:
+          // the deferred pending would die with the process - land it
+          // over HTTP instead (a duplicate upsert is cheap; a lost final
+          // status is not)
           for (const r of st.remotes.values()) {
             // a parked engine stays parked: the HTTP fallback is for a
             // dying process, not a way around the pause gate
             if (st.paused) break
-            if (!r.wsReady && r.shareId && r.pending.length) {
-              await flushViaHttp(st, r).catch(() => {})
+            if (r.shareId && r.pending.length && !(r.wsReady && !r.pending.some((f) => f.sent))) {
+              if (!r.wsReady) await flushViaHttp(st, r).catch(() => {})
             }
           }
           // resolve any pending debounced spool rewrite before exit: the

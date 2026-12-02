@@ -586,6 +586,32 @@ try {
     await req(W1, "DELETE", `/api/share/${bi.id}`, { body: { secret: bi.secret } })
   }
 
+  // T43 - the viewer signal: acks carry the viewer count, and a viewer
+  // arriving or leaving pushes it (the plugin sets its cadence on it)
+  {
+    const w = wsSession(W1, CREATE_TOKEN)
+    await w.open()
+    w.send({ op: "init", create: { sessionID: "ses_t43" } })
+    const init43 = await w.wait("init")
+    w.send({ op: "sync", seq: 1, items: [{ type: "session", data: { id: "ses_t43", title: "t43" } }], status: "live" })
+    const ack43 = await w.wait("ack")
+    ok("T43 init-ok and ack carry the viewer count", init43.viewers === 0 && ack43.viewers === 0, JSON.stringify([init43.viewers, ack43.viewers]))
+    const first = w.waitNext("viewers")
+    const v = new WebSocket(`${W1.replace("http", "ws")}/api/share/${init43.id}/ws?paged=1`)
+    await new Promise((resolve, reject) => {
+      v.onopen = () => resolve(undefined)
+      v.onerror = () => reject(new Error("viewer ws failed"))
+      setTimeout(() => reject(new Error("viewer open timeout")), 8000)
+    })
+    const seen1 = await first
+    const last = w.waitNext("viewers")
+    v.close()
+    const seen0 = await last
+    ok("T43b a viewer arriving pushes viewers:1, leaving pushes viewers:0", seen1.n === 1 && seen0.n === 0, JSON.stringify([seen1, seen0]))
+    w.close()
+    await req(W1, "DELETE", `/api/share/${init43.id}`, { token: CREATE_TOKEN })
+  }
+
   // T25 — request-size cap: a >8MB sync body is refused BEFORE parsing
   // (the engine's HTTP fallback chunks at 4MB; only a hostile/buggy
   // client exceeds 8MB). The route 413s before the share lookup, so a

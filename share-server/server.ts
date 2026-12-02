@@ -72,7 +72,7 @@ function resolvePolicy() {
     idleDropMs: num(process.env.IDLE_DROP_MS, 600000),
     finalizeAfterMs: num(process.env.FINALIZE_AFTER_MS, 300000),
     debounceMinMs: min,
-    debounceMaxMs: Math.max(num(process.env.DEBOUNCE_MAX_MS, 60000), min),
+    debounceMaxMs: Math.max(num(process.env.DEBOUNCE_MAX_MS, 3600000), min),
     completedDelayMaxMs: num(process.env.COMPLETED_DELAY_MAX_MS, 60000),
   }
 }
@@ -656,7 +656,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   // "still paused?": answer as a read - no rev bump, no row write, no
   // plugin-contact stamp, no broadcast (worker parity)
   if (!(body.data ?? []).length && !body.status) {
-    return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true } }
+    return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true, viewers: viewerCount(shareId) } }
   }
   const rev = share.rev + 1
   const batch: unknown[] = []
@@ -762,7 +762,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   broadcast(shareId, { op: "frame", status: displayStatus(updated), rev, items: redactItems(batch, privateFacts(share)) })
   // `paused` rides every ack (worker parity): a steady-state socket never
   // re-inits, so an out-of-band unpause would go unnoticed until reconnect
-  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused } }
+  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused, viewers: viewerCount(shareId) } }
 }
 
 /** The embedded data island of an offline snapshot: ONE shape for both
@@ -902,6 +902,18 @@ async function validViewerToken(share: ShareRow, token: string): Promise<boolean
 
 // viewer sockets: in-memory subscribers (reconnect + refetch on restart)
 const viewers = new Map<string, Set<Bun.WebSocket>>()
+/** Viewers with a share open right now (worker parity). */
+const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1).length
+/** Tell the plugin how many viewers are open (worker parity): it sets
+ * the cadence and brings an unwatched share current when the first one
+ * arrives. */
+function notifyViewers(shareId: string) {
+  const n = viewerCount(shareId)
+  for (const ws of pluginSockets.get(shareId) ?? []) {
+    if (!(ws.data as PluginData).a || ws.readyState !== 1) continue
+    try { ws.send(JSON.stringify({ op: "viewers", n })) } catch {}
+  }
+}
 function broadcast(shareId: string, frame: unknown) {
   const set = viewers.get(shareId)
   if (!set) return
@@ -2104,7 +2116,7 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     data.a = true
     data.ident = { ownerId: chk.userId ?? null, root: !!CREATE_TOKEN && data.token === CREATE_TOKEN, tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
     data.checkedAt = Date.now()
-    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword })
+    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword, viewers: viewerCount(data.shareId) })
   }
   if (frame.attach) {
     const attach = frame.attach as Record<string, unknown>
@@ -2165,7 +2177,7 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     const updated = q.share(share.id)!
     // no `data` payload (worker parity): the plugin backfills from the
     // host and ignores attach data
-    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused })
+    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused, viewers: viewerCount(share.id) })
   }
   send({ op: "init", ok: false, error: "init needs create|attach" })
 }
@@ -2323,6 +2335,7 @@ const server = Bun.serve<WsData>({
         let set = viewers.get(ws.data.shareId)
         if (!set) viewers.set(ws.data.shareId, (set = new Set()))
         set.add(ws)
+        notifyViewers(ws.data.shareId)
         const share = q.share(ws.data.shareId)
         if (share) {
           // `since` handshake (worker parity): since === rev answers an
@@ -2392,6 +2405,7 @@ const server = Bun.serve<WsData>({
     close(ws) {
       if (ws.data.kind === "plugin") return pluginLeft(ws)
       viewers.get(ws.data.shareId)?.delete(ws)
+      notifyViewers(ws.data.shareId)
     },
   },
 })

@@ -42,7 +42,10 @@ MAX_TTL_HOURS = "2160"
 #   IDLE_DROP_MS: turn mode, no-signal fallback drop (600000)
 #   FINALIZE_AFTER_MS: plugin gone without goodbye -> share settles to
 #     "interrupted" (300000)
-#   DEBOUNCE_MIN_MS / DEBOUNCE_MAX_MS: allowed client sync interval (1000 / 60000)
+#   DEBOUNCE_MIN_MS / DEBOUNCE_MAX_MS: allowed client sync interval
+#                          (1000 / 3600000 — the window covers a share's
+#                          unwatched cadence too; a viewer present keeps
+#                          the plugin at its own debounceMs)
 #   COMPLETED_DELAY_MAX_MS: allowed client completed-delay (60000)
 # SOCKET_POLICY = "auto"
 # TURN_GRACE_MS = "120000"

@@ -1018,6 +1018,51 @@ try {
       await stopServe(s16Serve)
     }
   }
+
+  // S17: turn-mode persistence (the CI bundle's default). Unwatched, a
+  // turn writes nothing until it ends: a slow turn's prompt is NOT on
+  // the share mid-turn, the whole turn lands at idle, and nothing more
+  // is written between turns. A viewer opened mid-turn flips the share
+  // to live: the prompt lands while the turn still runs.
+  {
+    const s17Sandbox = join(suiteDir, "turnmode")
+    const s17Project = join(s17Sandbox, "project")
+    mkdirSync(s17Project, { recursive: true })
+    const s17UrlFile = join(s17Sandbox, "share-url.txt")
+    // an 8s live interval: a mid-turn landing can only be the viewer flip
+    const s17Serve = await startServe({ name: "turnmode", path: PKG }, s17Sandbox, s17Project, { OPENSHARE_URL_FILE: s17UrlFile, OPENSHARE_SYNC_MODE: "turn", OPENSHARE_DEBOUNCE_MS: "8000" })
+    try {
+      const sid = await createAndPrompt(s17Serve, "turn-mode baseline")
+      const url = (await waitFor(() => readUrlFile(s17UrlFile), "S17: share created")).trim().split("\n").at(-1)
+      const id = url.split("/").pop()
+      const shareJson = async () => (await (await fetch(`${WORKER_URL}/api/share/${id}/data`)).json())
+      const userCount = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "user").length
+      const replies = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "assistant" && (i.data?.content ?? []).some((c) => c?.type === "text" && c?.text)).length
+      const base = await waitForShareData(id, (p) => (userCount(p) >= 1 && replies(p) >= 1 ? p : undefined), "S17: baseline turn landed")
+      check("S17: the baseline turn landed whole at its end", base.status === "live" || base.status === "completed", `status=${base.status}`)
+      const p2 = promptSession(s17Serve, sid, "slow one SLOW_TURN")
+      await sleep(1000) // the slow turn streams ~2.5s: still mid-turn
+      const mid = await shareJson()
+      check("S17: mid-turn, an unwatched turn-mode share has no prompt yet", userCount(mid) === 1, `users ${userCount(mid)} rev ${mid.rev}`)
+      const viewer = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${id}/ws?paged=1`)
+      await new Promise((resolve, reject) => {
+        viewer.onopen = () => resolve(undefined)
+        viewer.onerror = () => reject(new Error("S17 viewer ws failed"))
+        setTimeout(() => reject(new Error("S17 viewer open timeout")), 8000)
+      })
+      const live = await waitForShareData(id, (p) => (userCount(p) >= 2 ? p : undefined), "S17: a viewer flips the share to live mid-turn")
+      check("S17: a viewer mid-turn brings the prompt up while the turn runs", live.status === "live" && replies(live) === 1, `status=${live.status} users=${userCount(live)} replies=${replies(live)}`)
+      viewer.close()
+      await p2
+      const done = await waitForShareData(id, (p) => (p.status === "completed" && replies(p) >= 2 ? p : undefined), "S17: turn-end flush")
+      check("S17: the turn lands at its end (completed, both replies)", done.status === "completed" && replies(done) >= 2 && userCount(done) >= 2, `status=${done.status} users=${userCount(done)} replies=${replies(done)}`)
+      await sleep(3000) // no live interval, no unwatched timer due: the rev holds
+      const after = await shareJson()
+      check("S17: nothing is written between turns", after.rev === done.rev, `rev ${done.rev} -> ${after.rev}`)
+    } finally {
+      await stopServe(s17Serve)
+    }
+  }
   } // end engineB
   } // end engine shard
 } catch (error) {

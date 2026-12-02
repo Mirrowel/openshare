@@ -50,10 +50,13 @@ function normalizeShareOverrides(raw) {
 }
 var METADATA_KEY = "openshare";
 var URL_FILE_NONE = "none";
+var BUNDLE_SYNC_MODE = "turn";
 var DEFAULTS = {
   workerUrl: "",
   createToken: "",
+  syncMode: BUNDLE_SYNC_MODE,
   debounceMs: 1e4,
+  unwatchedDebounceMs: 240000,
   completedDelayMs: 5000,
   modelLabel: "$Provider/$Model",
   ttlHours: 90 * 24,
@@ -109,6 +112,8 @@ function configSourceMap(pluginDir, env = process.env) {
     workerUrl: env.OPENSHARE_WORKER_URL,
     createToken: env.OPENSHARE_CREATE_TOKEN,
     debounceMs: env.OPENSHARE_DEBOUNCE_MS,
+    unwatchedDebounceMs: env.OPENSHARE_UNWATCHED_DEBOUNCE_MS,
+    syncMode: env.OPENSHARE_SYNC_MODE,
     completedDelayMs: env.OPENSHARE_COMPLETED_DELAY_MS,
     modelLabel: env.OPENSHARE_MODEL_LABEL,
     ttlHours: env.OPENSHARE_TTL_HOURS,
@@ -423,6 +428,12 @@ function loadConfig(pluginDir, options) {
     cfg.createToken = env.OPENSHARE_CREATE_TOKEN;
   if (env.OPENSHARE_DEBOUNCE_MS)
     cfg.debounceMs = num(env.OPENSHARE_DEBOUNCE_MS, cfg.debounceMs);
+  if (env.OPENSHARE_UNWATCHED_DEBOUNCE_MS)
+    cfg.unwatchedDebounceMs = num(env.OPENSHARE_UNWATCHED_DEBOUNCE_MS, cfg.unwatchedDebounceMs);
+  if (env.OPENSHARE_SYNC_MODE === "live" || env.OPENSHARE_SYNC_MODE === "turn")
+    cfg.syncMode = env.OPENSHARE_SYNC_MODE;
+  if (cfg.syncMode !== "turn")
+    cfg.syncMode = "live";
   if (env.OPENSHARE_COMPLETED_DELAY_MS !== undefined)
     cfg.completedDelayMs = num(env.OPENSHARE_COMPLETED_DELAY_MS, cfg.completedDelayMs);
   if (env.OPENSHARE_MODEL_LABEL !== undefined)
@@ -1163,6 +1174,7 @@ var DEFAULT_POLICY = {
   debounceMaxMs: Infinity,
   completedDelayMaxMs: Infinity
 };
+var UNWATCH_GRACE_MS = 1e4;
 var stderrInfoAllowed = true;
 var log = (...a) => {
   if (!stderrInfoAllowed)
@@ -1456,7 +1468,14 @@ function createEngine(deps) {
         announced: false,
         settleTimer: null,
         idleDropTimer: null,
-        collided: null
+        collided: null,
+        viewers: 0,
+        watched: false,
+        unwatchTimer: null,
+        holdTimer: null,
+        lastFlushAt: 0,
+        forceNext: false,
+        quotaTimer: null
       };
       st.remotes.set(url, r);
     }
@@ -1472,6 +1491,7 @@ function createEngine(deps) {
     const min = Math.max(0, ...policies.map((p) => p.debounceMinMs));
     const max = Math.min(...policies.map((p) => p.debounceMaxMs));
     cfg.debounceMs = Math.min(Math.max(cfg.debounceMs, min), Math.max(min, max));
+    cfg.unwatchedDebounceMs = Math.min(Math.max(cfg.unwatchedDebounceMs, cfg.debounceMs), Math.max(min, max));
     const cd = Math.min(...policies.map((p) => p.completedDelayMaxMs));
     cfg.completedDelayMs = Math.min(Math.max(cfg.completedDelayMs, 0), cd);
   };
@@ -1538,6 +1558,7 @@ function createEngine(deps) {
     statusEpoch: 0,
     remotes: new Map,
     status: "live",
+    busy: false,
     badSignal: false,
     lastSentStatus: null,
     closed: false,
@@ -2300,6 +2321,8 @@ function createEngine(deps) {
       const p = policyOf(r.url);
       if (p.mode !== "turn" || p.turnGraceMs <= 0)
         continue;
+      if (cfg.syncMode === "turn")
+        continue;
       cancelSettleDrop(r);
       r.settleTimer = setTimeout(() => {
         r.settleTimer = null;
@@ -2313,6 +2336,8 @@ function createEngine(deps) {
     for (const r of st.remotes.values()) {
       const p = policyOf(r.url);
       if (p.mode !== "turn" || p.idleDropMs <= 0)
+        continue;
+      if (cfg.syncMode === "turn")
         continue;
       if (r.idleDropTimer)
         clearTimeout(r.idleDropTimer);
@@ -2393,7 +2418,71 @@ function createEngine(deps) {
     if (wasPaused && !st.paused && via === "ack")
       drainRemotes(st);
   };
+  const setViewers = (st, r, n) => {
+    const count = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+    r.viewers = count;
+    if (count > 0) {
+      if (r.unwatchTimer) {
+        clearTimeout(r.unwatchTimer);
+        r.unwatchTimer = null;
+      }
+      const wasWatched = r.watched;
+      r.watched = true;
+      if (!wasWatched) {
+        cancelHold(r);
+        r.forceNext = true;
+        if (st.queue.size) {
+          chain = chain.then(() => {
+            flush(st);
+          }).catch((e) => logError("viewer flush error", e?.message || e));
+        } else if (r.pending.some((f) => !f.sent)) {
+          chain = chain.then(() => sendUnsent(r)).catch((e) => logError("viewer flush error", e?.message || e));
+        }
+        if (st.queue.size)
+          scheduleFlush(st);
+      }
+      return;
+    }
+    if (!r.watched || r.unwatchTimer)
+      return;
+    r.unwatchTimer = setTimeout(() => {
+      r.unwatchTimer = null;
+      r.watched = false;
+      if (debugEvents)
+        log(`viewers: 0 on ${r.url.slice(0, 24)} - unwatched cadence`);
+      if (st.closed)
+        return;
+      if (st.queue.size)
+        scheduleFlush(st);
+      else
+        armHold(st, r);
+    }, UNWATCH_GRACE_MS);
+  };
+  const parkQuota = (st, r) => {
+    if (r.quotaRemote)
+      return;
+    r.quotaRemote = true;
+    cancelHold(r);
+    const reset = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1);
+    const wait = Math.max(1000, reset - Date.now() + 60000);
+    logError(`${r.url}: daily write quota exhausted on the server - parked until it resets (${Math.round(wait / 60000)} min)`);
+    r.quotaTimer = setTimeout(() => {
+      r.quotaTimer = null;
+      r.quotaRemote = false;
+      if (st.closed)
+        return;
+      r.wsReady = false;
+      try {
+        r.ws?.close(4000, "quota reset");
+      } catch {}
+      queueConnect(st, r);
+    }, wait);
+  };
   const handleFrame = async (st, r, frame) => {
+    if (frame.op === "viewers") {
+      setViewers(st, r, Number(frame.n));
+      return;
+    }
     if (frame.op === "authed") {
       r.authWaiter?.();
       r.authWaiter = undefined;
@@ -2484,6 +2573,7 @@ function createEngine(deps) {
         clearTimeout(r.initTimer);
         r.initTimer = null;
       }
+      r.forceNext = true;
       if (r.backoffResetTimer)
         clearTimeout(r.backoffResetTimer);
       r.backoffResetTimer = setTimeout(() => {
@@ -2497,6 +2587,8 @@ function createEngine(deps) {
       r.intentionalClose = false;
       touch(st);
       reconcilePause(st, r, frame.paused, "init-ok");
+      if (frame.viewers !== undefined)
+        setViewers(st, r, Number(frame.viewers));
       const ackTtl = typeof frame.ttlHours === "number" ? frame.ttlHours : typeof frame.ttlDays === "number" ? frame.ttlDays * 24 : undefined;
       if (typeof ackTtl === "number") {
         const wanted = ttlFor(st, r);
@@ -2558,6 +2650,8 @@ function createEngine(deps) {
         return;
       }
       r.ackedRev = frame.rev ?? r.ackedRev;
+      if (frame.viewers !== undefined)
+        setViewers(st, r, Number(frame.viewers));
       r.pausedRemote = false;
       if (r.backoffResetTimer) {
         clearTimeout(r.backoffResetTimer);
@@ -2594,6 +2688,10 @@ function createEngine(deps) {
           r.pausedRemote = true;
           if (!st.paused)
             armParkedProbe(st);
+          return;
+        }
+        if (/quota/i.test(errText) || frame.quota === true) {
+          parkQuota(st, r);
           return;
         }
         if (/frozen/i.test(errText)) {
@@ -2638,7 +2736,44 @@ function createEngine(deps) {
       log(`frame: ${items.length} items, status ${st.status}`);
     return { items, status: st.status };
   };
-  const flush = (st) => {
+  const intervalFor = (r) => {
+    if (r.watched)
+      return cfg.debounceMs;
+    return cfg.syncMode === "turn" ? Infinity : cfg.unwatchedDebounceMs;
+  };
+  const eventInterval = (st, r) => st.busy ? intervalFor(r) : cfg.debounceMs;
+  const remoteDue = (st, r) => r.forceNext || Date.now() - r.lastFlushAt >= eventInterval(st, r);
+  const cancelHold = (r) => {
+    if (r.holdTimer) {
+      clearTimeout(r.holdTimer);
+      r.holdTimer = null;
+    }
+  };
+  const sendUnsent = (r) => {
+    if (!r.wsReady)
+      return;
+    r.lastFlushAt = Date.now();
+    r.forceNext = false;
+    for (const f of r.pending) {
+      if (f.sent)
+        continue;
+      f.sent = true;
+      sendSync(r, f);
+    }
+  };
+  const armHold = (st, r) => {
+    const wait = eventInterval(st, r) - (Date.now() - r.lastFlushAt);
+    if (!Number.isFinite(wait) || r.holdTimer)
+      return;
+    r.holdTimer = setTimeout(() => {
+      r.holdTimer = null;
+      chain = chain.then(() => {
+        if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote)
+          sendUnsent(r);
+      }).catch((e) => logError("hold flush error", e?.message || e));
+    }, Math.max(0, wait));
+  };
+  const flush = (st, force = false) => {
     if (st.closed)
       return;
     const f = frameFrom(st);
@@ -2647,21 +2782,18 @@ function createEngine(deps) {
     const chunks = f.items.length ? chunkedFrames(f.items, 200, 512 * 1024) : [];
     let httpWork;
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote)
+      if (r.frozenRemote || r.quotaRemote)
         continue;
-      const fresh = [];
       if (chunks.length) {
         for (const c of chunks) {
           const seq = ++nextSeq;
           const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) };
-          fresh.push(cf);
           r.pending.push(cf);
           spoolAppend(st, r, cf);
         }
       } else {
         const seq = ++nextSeq;
         const cf = { items: [], status: f.status, seq };
-        fresh.push(cf);
         r.pending.push(cf);
         spoolAppend(st, r, cf);
       }
@@ -2674,11 +2806,16 @@ function createEngine(deps) {
       }
       if (r.ws && !r.wsReady)
         continue;
-      if (r.wsReady) {
-        for (const cf of fresh)
-          sendSync(r, cf);
+      if (!force && !remoteDue(st, r)) {
+        armHold(st, r);
         continue;
       }
+      cancelHold(r);
+      if (r.wsReady) {
+        sendUnsent(r);
+        continue;
+      }
+      r.lastFlushAt = Date.now();
       const viaHttp = flushViaHttp(st, r);
       if (viaHttp)
         httpWork = (httpWork ?? Promise.resolve()).then(() => viaHttp);
@@ -2756,8 +2893,7 @@ function createEngine(deps) {
       if (!r.pending.length)
         continue;
       if (r.wsReady) {
-        for (const cf of r.pending)
-          sendSync(r, cf);
+        sendUnsent(r);
         continue;
       }
       const viaHttp = flushViaHttp(st, r);
@@ -2770,7 +2906,7 @@ function createEngine(deps) {
   const PARKED_PROBE_MS = Math.max(1000, Number(process.env.OPENSHARE_PARKED_PROBE_MS) || 30000);
   const syncPaused = (st) => {
     for (const r of st.remotes.values()) {
-      if (r.frozenRemote)
+      if (r.frozenRemote || r.quotaRemote)
         continue;
       if (!r.shareId || !r.secret)
         continue;
@@ -2799,8 +2935,16 @@ function createEngine(deps) {
   const scheduleFlush = (st) => {
     if (st.timer)
       return;
-    const elapsed = Date.now() - st.lastFlushAt;
-    const wait = Math.max(0, cfg.debounceMs - elapsed);
+    let wait = Infinity;
+    for (const r of st.remotes.values()) {
+      if (r.frozenRemote || r.quotaRemote)
+        continue;
+      const w = r.forceNext ? 0 : eventInterval(st, r) - (Date.now() - r.lastFlushAt);
+      if (w < wait)
+        wait = w;
+    }
+    if (!Number.isFinite(wait))
+      return;
     st.timer = setTimeout(() => {
       st.timer = null;
       if (debugEvents)
@@ -3864,6 +4008,7 @@ function createEngine(deps) {
           touch(st);
           if (type === "busy") {
             st.statusEpoch++;
+            st.busy = true;
             if (st.completedTimer) {
               clearTimeout(st.completedTimer);
               st.completedTimer = null;
@@ -3873,11 +4018,17 @@ function createEngine(deps) {
             ensureConnected(st);
             scheduleFlush(st);
           } else if (type === "idle") {
+            if (sid === st.sid)
+              st.busy = false;
+            if (sid !== st.sid && ![...st.remotes.values()].some((x) => x.watched)) {
+              scheduleFlush(st);
+              return;
+            }
             if (st.timer)
               clearTimeout(st.timer);
             st.timer = null;
             chain = chain.then(() => {
-              flush(st);
+              flush(st, true);
             }).catch((e) => logError("idle flush error", e?.message || e));
             const epoch = st.statusEpoch;
             const settle = () => {
@@ -3887,7 +4038,7 @@ function createEngine(deps) {
                 clearTimeout(st.timer);
               st.timer = null;
               chain = chain.then(() => {
-                flush(st);
+                flush(st, true);
               }).then(() => {
                 armSettleDrop(st);
               }).catch((e) => logError("settle flush error", e?.message || e));
@@ -4072,15 +4223,29 @@ function createEngine(deps) {
               clearTimeout(r.idleDropTimer);
               r.idleDropTimer = null;
             }
+            cancelHold(r);
+            if (r.unwatchTimer) {
+              clearTimeout(r.unwatchTimer);
+              r.unwatchTimer = null;
+            }
+            if (r.quotaTimer) {
+              clearTimeout(r.quotaTimer);
+              r.quotaTimer = null;
+            }
           }
-          const flushed = flush(st);
+          const flushed = flush(st, true);
           if (flushed && typeof flushed.then === "function")
             await flushed.catch(() => {});
+          const ackDeadline = Date.now() + 3000;
+          while (Date.now() < ackDeadline && [...st.remotes.values()].some((r) => r.wsReady && r.pending.length)) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
           for (const r of st.remotes.values()) {
             if (st.paused)
               break;
-            if (!r.wsReady && r.shareId && r.pending.length) {
-              await flushViaHttp(st, r).catch(() => {});
+            if (r.shareId && r.pending.length && !(r.wsReady && !r.pending.some((f) => f.sent))) {
+              if (!r.wsReady)
+                await flushViaHttp(st, r).catch(() => {});
             }
           }
           for (const r of st.remotes.values()) {

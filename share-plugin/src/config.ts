@@ -85,7 +85,14 @@ export type ShareConfig = {
    * mirror so the resolved state travels with the session. Pruned when the
    * session is deleted. */
   shares?: Record<string, ShareOverrides>
+  /** Persistence cadence. "live": the debounceMs interval while a viewer
+   * has the share open, unwatchedDebounceMs otherwise. "turn": nothing is
+   * written mid-turn (unless a viewer is open) and the whole turn lands
+   * at its end - the CI default, where nobody watches. */
+  syncMode: "live" | "turn"
   debounceMs: number
+  /** Persistence interval while no viewer has the share open. */
+  unwatchedDebounceMs: number
   completedDelayMs: number
   modelLabel: string
   /** Default share lifetime in HOURS (Wave 3; default 2160 = 90d).
@@ -127,10 +134,17 @@ export const METADATA_KEY = "openshare"
  * (`""` stays "unset = default path"; "none" is an explicit opt-out). */
 export const URL_FILE_NONE = "none"
 
+/** The syncMode a bundle is built for: the CI standalone (build-standalone)
+ * defines it as "turn"; the plugin package leaves it undefined = "live". */
+declare const __OPENSHARE_BUNDLE_SYNC_MODE__: string | undefined
+export const BUNDLE_SYNC_MODE: "live" | "turn" = typeof __OPENSHARE_BUNDLE_SYNC_MODE__ !== "undefined" && __OPENSHARE_BUNDLE_SYNC_MODE__ === "turn" ? "turn" : "live"
+
 export const DEFAULTS: ShareConfig = {
   workerUrl: "", // empty = plugin disabled until configured
   createToken: "",
+  syncMode: BUNDLE_SYNC_MODE,
   debounceMs: 10000,
+  unwatchedDebounceMs: 240000,
   // opencode's idle IS authoritative turn end (busy is held through steps,
   // tool runs and permission waits), so the flip needs only enough grace
   // to cover an automation's gap before the next prompt. Uniform across
@@ -249,6 +263,8 @@ export function configSourceMap(pluginDir: string, env: NodeJS.ProcessEnv = proc
     workerUrl: env.OPENSHARE_WORKER_URL,
     createToken: env.OPENSHARE_CREATE_TOKEN,
     debounceMs: env.OPENSHARE_DEBOUNCE_MS,
+    unwatchedDebounceMs: env.OPENSHARE_UNWATCHED_DEBOUNCE_MS,
+    syncMode: env.OPENSHARE_SYNC_MODE,
     completedDelayMs: env.OPENSHARE_COMPLETED_DELAY_MS,
     modelLabel: env.OPENSHARE_MODEL_LABEL,
     ttlHours: env.OPENSHARE_TTL_HOURS,
@@ -630,6 +646,10 @@ export function loadConfig(pluginDir: string, options?: Record<string, unknown>)
   if (env.OPENSHARE_WORKER_URL) cfg.workerUrl = env.OPENSHARE_WORKER_URL
   if (env.OPENSHARE_CREATE_TOKEN) cfg.createToken = env.OPENSHARE_CREATE_TOKEN
   if (env.OPENSHARE_DEBOUNCE_MS) cfg.debounceMs = num(env.OPENSHARE_DEBOUNCE_MS, cfg.debounceMs)
+  if (env.OPENSHARE_UNWATCHED_DEBOUNCE_MS) cfg.unwatchedDebounceMs = num(env.OPENSHARE_UNWATCHED_DEBOUNCE_MS, cfg.unwatchedDebounceMs)
+  if (env.OPENSHARE_SYNC_MODE === "live" || env.OPENSHARE_SYNC_MODE === "turn") cfg.syncMode = env.OPENSHARE_SYNC_MODE
+  // the enum may arrive from any layer as a wrong value: back to the bundle default
+  if (cfg.syncMode !== "turn") cfg.syncMode = "live"
   if (env.OPENSHARE_COMPLETED_DELAY_MS !== undefined) cfg.completedDelayMs = num(env.OPENSHARE_COMPLETED_DELAY_MS, cfg.completedDelayMs)
   if (env.OPENSHARE_MODEL_LABEL !== undefined) cfg.modelLabel = env.OPENSHARE_MODEL_LABEL
   if (env.OPENSHARE_TTL_HOURS) cfg.ttlHours = num(env.OPENSHARE_TTL_HOURS, cfg.ttlHours)
