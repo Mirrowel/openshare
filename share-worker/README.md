@@ -46,8 +46,9 @@ The worker owns the connection rules; the plugin clamps itself into these on con
 | `FINALIZE_AFTER_MS` | `300000` | Plugin socket died WITHOUT a goodbye (kill -9, crash, power cut): after this long the share settles to `interrupted` (never `completed` - the run's truth is unknown). DO alarm on socket close; the daily sweeper backstops silent deaths where even the close never surfaced. Reconnects cancel it. |
 | `MAX_TTL_HOURS` | `2160` (90d) | Per-share TTL cap, **hours-native** (per-token `maxTtlHours` caps below this; the user's `defaultTtlHours` setting is clamped to it). Legacy `MAX_TTL_DAYS` / `maxTtlDays` / `defaultTtlDays` / `ttlDays` inputs are all accepted and converted x24; the floor is 1 hour. |
 | `ANON_CREATE_HOURLY` | `100` | Public mode: global cap on anonymous (ownerless) share creations per rolling hour, ALL anonymous visitors combined. Each create costs a Durable Object + one KV write. |
-| `DEBOUNCE_MIN_MS` / `DEBOUNCE_MAX_MS` | `1000` / `60000` | Allowed client sync interval (the clamp window). |
+| `DEBOUNCE_MIN_MS` / `DEBOUNCE_MAX_MS` | `1000` / `3600000` | Allowed client sync interval (the clamp window, for the live and the unwatched cadence alike). |
 | `COMPLETED_DELAY_MAX_MS` | `60000` | Allowed client completed-delay. |
+| `DAILY_ROW_BUDGET` | `70000` | Rows a day the shares together may write (the free tier's 100k less room for the auth object, the sweeper and expiring shares). Each share counts its own rows; see [Write governor](#write-governor). |
 
 Share statuses: `live`, `completed`, `error` (terminal turn failure -
 recovered retries are forgiven), `interrupted` (server-side only: plugin
@@ -66,35 +67,66 @@ per session; a watched page costs exactly one request to open.
 ## Resource budget (what the worker actually spends)
 
 The binding constraint on the Workers **free plan is Durable Object
-SQLite row writes** — 100k/day, with puts *and* deletes each counting as
-one row. The accounting is simple:
+SQLite row writes** - 100k/day for the whole account, with puts, deletes
+and `setAlarm` each counting as one row, and every write past it failing
+until 00:00 UTC. The accounting is simple:
 
 - every applied sync chunk writes `rows = items-changed + 1 meta row`
-  (chunk-size overhead is ~0.5% at 200 items per chunk);
+  (a session's index row only when its membership, roles, tools or
+  previews changed, or at a turn boundary: a streaming message's byte
+  count no longer rewrites a whole session's index every flush);
 - a session's initial backfill is the big burst: a 5k-message session
-  ≈ 5,000 rows in one go;
-- steady-state streaming is amortized by the plugin's flush debounce —
-  one row write per changed message per flush, not per event;
+  is 5,000 rows in one go;
+- persistence is viewer-aware: while a viewer has the share open the
+  plugin flushes at its configured interval (10s by default), with no
+  viewer every 240s, or in turn mode (the CI bundle's default) only at
+  each turn's end; live viewers see streaming through hints, which
+  write nothing;
+- the plugin's socket is its presence (no keepalive writes at any
+  cadence), and each sync is one inbound socket message on the share's
+  own object (billed 1/20 of a request), never a forwarded request;
 - reads are cheap (5M rows/day free) and viewer traffic is nearly free
   (hibernating sockets, free outgoing pushes, `?since` deltas answer
-  ~200 bytes when nothing changed).
+  ~200 bytes when nothing changed, a dropped socket polls every 15s).
 
-The floor is **one row per changed item** — irreducible without storing
-multiple items per row (a batch-key layout would cut rows ~20x, but it
-sits on the same storage/marker/delta machinery where the worst bugs in
-this project's history lived, so it is deliberately not done). Personal
-deployments sit far inside the budget (a busy day is typically 10-30k
-rows); busy public community servers with many large backfills are what
-approach it.
+Ten users running three agents each, nonstop and unwatched, spend about
+31k rows a day; a realistic 8-hour day with a fifth of it watched about
+27k. A share's floor is **one row per changed item** - irreducible
+without storing multiple items per row (a batch-key layout would cut
+rows ~20x; it is planned as its own round).
 
-KV writes (1k/day free) are one per share create. On public servers the
-global anonymous-create cap (`ANON_CREATE_HOURLY`, default 100 — all
-anonymous visitors combined, per rolling hour) bounds that; note free
-tier is not expected to host public servers in the first place.
+### Write governor
 
-**Passive** — after a run, [`tools/view-export.py`](../tools/README.md)
+The worker keeps the shares under `DAILY_ROW_BUDGET` (default 70k: the
+free 100k less room for the auth object, the sweeper's ticks, share
+registrations and the row deletes of expiring shares):
+
+- each share counts its own rows per apply; the counter and the
+  governor's state ride the meta write the apply already pays for, so
+  they survive the object's eviction between events at no extra row;
+- the budget is split across the shares active in the last 6 hours (a
+  share notes the sweeper when its last note is older; the sweeper
+  recounts every 5 minutes and publishes the count to KV only when it
+  moved; yesterday's count seeds the minutes after midnight);
+- a share's demand is its base-normalized write rate over 30- and
+  6-minute windows; when it passes what the remaining fair share allows
+  for the rest of the day, every ack tells the plugin a factor to
+  stretch its intervals by, inside ceilings (live 120s, unwatched 900s,
+  hints 1s). It brakes at once and eases at most a quarter per sample;
+- past its fair share with 20% slack, a frame carrying items is refused
+  with a retry time (30 min) and writes nothing: the plugin holds those
+  chunks spooled and keeps live hints flowing; a status-only frame
+  always lands.
+
+KV writes (1k/day free) are one per share create and one per change of
+the active-share count. On public servers the global anonymous-create
+cap (`ANON_CREATE_HOURLY`, default 100 - all anonymous visitors
+combined, per rolling hour) bounds the former; note free tier is not
+expected to host public servers in the first place.
+
+**Passive** - after a run, [`tools/view-export.py`](../tools/README.md)
 (agent-side companion) renders any exported session tree (main + every
-subagent session) as the same viewer page locally — the durable CI
+subagent session) as the same viewer page locally - the durable CI
 artifact path, no server involved.
 
 ## Delivery reliability (no expensive pulls)
@@ -359,21 +391,37 @@ title/version/model.
   anything else (no `since`, or `since > rev` — server rewound/recreated)
   → **full** frame, the complete live item set, so the client prunes what
   no longer exists. Later frames are always deltas.
-- `GET /api/ws?token=<user token | CREATE_TOKEN>` — plugin socket:
+- `GET /api/share/:id/ws?role=plugin[&token=…]` - the plugin's socket,
+  one per share, on the share's own object (the plugin mints the id
+  before connecting; a taken id is refused, never re-initialized):
   `init` (create/attach; user tokens create OWNED shares under their
   limits, the root token creates ownerless legacy shares; attach works
-  with the share secret OR — for the socket's own token holder — by
-  ownership), `sync` → ack, `delete`. Acks are **seq-tagged**: the
+  with the share secret OR - for the socket's own token holder - by
+  ownership), `sync` -> ack, `hint`, `delete`. Acks are **seq-tagged**: the
   plugin chunks a logical frame and the ack identifies the chunk it
   applied, so only that chunk retires from the client's spool. The token
   may also arrive as a first `auth` frame instead of the query string
   (keeps it out of proxy logs; `/health` advertises `frameAuth`).
-  The init create frame may carry `meta` (free-form string labels, max
-  20 keys / 64-char names / 500-char values) - stored on the share and
-  shown in the admin shares listing. The init **ack carries
-  `auth: true|false`** - the share's resolved read-gate state after the
-  exchange - so a client that asked for a gate can detect a half-pair
-  no-op instead of assuming protection.
+  The socket is the plugin's presence: closing it arms the finalize
+  clock, so no cadence needs keepalive writes. The init create frame may
+  carry `meta` (free-form string labels, max 20 keys / 64-char names /
+  500-char values) - stored on the share and shown in the admin shares
+  listing. The init **ack carries `auth: true|false`** - the share's
+  resolved read-gate state after the exchange - so a client that asked
+  for a gate can detect a half-pair no-op instead of assuming protection.
+- Viewer-aware cadence: every ack and init-ok carries `viewers` (open
+  viewer sockets plus a polling reader inside 15s) and `joins` (the
+  object's viewer-attach counter: a viewer that re-wires leaves the
+  count unchanged and still needs its snapshot); a viewer attaching or
+  leaving pushes `{op:"viewers", n, joins}` to the plugin. The plugin
+  persists at the live interval while someone watches and at the
+  unwatched interval otherwise (or only at turn end in turn mode).
+- Live hints: `{op:"hint", rev, hseq, e:[…], snapshot?}` from the plugin
+  is relayed to the viewer sockets and never stored. Whole items and
+  parts pass the same masking the persisted frame gets (from cached
+  facts); a text suffix rides as-is (assistant text is never rewritten at
+  serve time, and a rewritten prefix would break its offset). Paused or
+  frozen shares drop hints; a frame past 300 KB is dropped.
 - Tombstones: a sync item may carry `del: true` (`{type:"message",
   del:true, data:{id}}` / part variant) — the worker deletes the keyed
   item and broadcasts the tombstone so live viewers drop it. Message
@@ -485,10 +533,12 @@ title/version/model.
 - `POST /api/admin/purge` (Bearer CREATE_TOKEN) — owner maintenance:
   iterates the share index and removes EVERY share (DO storage + index;
   connected viewers get a final `gone` frame). Returns `{removed}`.
-- ShareDO per share; ControlDO per plugin socket (attach state persisted
-  to DO storage — survives hibernation eviction); AuthDO singleton
+- ShareDO per share (items and the plugin's socket live on the same
+  object, so a sync is one inbound socket message instead of a forwarded
+  request); AuthDO singleton
   (users/tokens/codes/registry; freeze denormalized onto each ShareDO so
-  the write gate rejects locally); SweeperDO daily alarm
+  the write gate rejects locally); SweeperDO alarm: the governor's
+  5-minute tick, carrying the daily sweep that
   deletes shares idle beyond their own ttlHours (create-time override,
   capped at MAX_TTL_HOURS).
 

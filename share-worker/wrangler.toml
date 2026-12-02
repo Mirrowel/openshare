@@ -43,10 +43,15 @@ MAX_TTL_HOURS = "2160"
 #   FINALIZE_AFTER_MS: plugin gone without goodbye -> share settles to
 #     "interrupted" (300000)
 #   DEBOUNCE_MIN_MS / DEBOUNCE_MAX_MS: allowed client sync interval
-#                          (1000 / 3600000 — the window covers a share's
-#                          unwatched cadence too; a viewer present keeps
-#                          the plugin at its own debounceMs)
+#                          (1000 / 3600000 - the window covers a share's
+#                          unwatched cadence too; the plugin keeps its own
+#                          intervals inside it, stretched by the governor)
 #   COMPLETED_DELAY_MAX_MS: allowed client completed-delay (60000)
+#   DAILY_ROW_BUDGET: rows a day the shares together may write (70000;
+#                          the free tier's 100k less room for the auth
+#                          object, the sweeper and expiring shares - each
+#                          share counts its own rows and is paced, then
+#                          refused past its fair share with 20% slack)
 # SOCKET_POLICY = "auto"
 # TURN_GRACE_MS = "120000"
 # IDLE_DROP_MS = "600000"

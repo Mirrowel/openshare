@@ -178,7 +178,7 @@ opencode (plugin)  --ws-->  Cloudflare Worker  <--ws--  viewers (browser)
 | Piece | What it is | Docs |
 |---|---|---|
 | `share-plugin/` | `@mirrowel/opencode-openshare` — the opencode plugin (server + optional TUI), plus the single-file CI bundle | [plugin README](share-plugin/README.md) |
-| `share-worker/` | Cloudflare Worker: `ShareDO` per share, `ControlDO` per plugin socket, `AuthDO` for users/tokens/codes, `SweeperDO` daily TTL sweep, KV index | [worker README](share-worker/README.md) |
+| `share-worker/` | Cloudflare Worker: `ShareDO` per share (items and the plugin's socket), `AuthDO` for users/tokens/codes, `SweeperDO` (write governor tick + TTL sweep), KV index | [worker README](share-worker/README.md) |
 | `share-server/` | the portable backend: one Bun process, SQLite, native WebSockets — protocol-identical to the worker | [server README](share-server/README.md) |
 | `share-viewer/` | the share page (vendored opencode v2 kit, vite + solid) with branding and settings | [viewer README](share-viewer/README.md) |
 | `tools/` | CLI converters: export/pack/import sessions, view exported sessions locally | [tools README](tools/README.md) |
