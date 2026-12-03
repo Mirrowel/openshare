@@ -455,8 +455,8 @@ try {
   const okR2 = hintMsFor(10, fair10, s1[1]) === s1[1] && hintMsFor(10, fair10, s2[1]) === s2[1] && hintMsFor(10, 0) === s2[1]
   console.log(`${okR2 ? "PASS" : "FAIL"} requests: a stage holds for the day, and no fair share sits at the top stage`)
   if (!okR2) failures.push("requests: ratchet")
-  const okR3 = paceAdvice(1, s1[1]).hintMs === s1[1] && paceAdvice(1).hintMs === 0 && paceAdvice(1).hintMaxMs === s2[1]
-  console.log(`${okR3 ? "PASS" : "FAIL"} requests: the advice carries the hint floor and the ceiling is the top stage`)
+  const okR3 = paceAdvice(1, s1[1]).hintMs === s1[1] && paceAdvice(1).hintMs === 0 && paceAdvice(1).hintMaxMs === 1000
+  console.log(`${okR3 ? "PASS" : "FAIL"} requests: the advice carries the hint floor; the row factor's own hint ceiling stays 1s`)
   if (!okR3) failures.push("requests: advice")
   // ten shares watched and streaming nonstop: 2 hints a second is 360
   // billed requests an hour (8,640 a day, the whole fair share of ten),

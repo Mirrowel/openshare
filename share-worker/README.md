@@ -113,7 +113,7 @@ registrations and the row deletes of expiring shares):
   6-minute windows; when it passes what the remaining fair share allows
   for the rest of the day, every ack tells the plugin a factor to
   stretch its intervals by, inside ceilings (live 120s, unwatched 900s,
-  hints 2s). It brakes at once and eases at most a quarter per sample;
+  hints 1s). It brakes at once and eases at most a quarter per sample;
 - past its fair share with 20% slack, a frame carrying items is refused
   with a retry time (30 min) and writes nothing: the plugin holds those
   chunks spooled and keeps live hints flowing; a status-only frame

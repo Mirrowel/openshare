@@ -39,10 +39,12 @@ export const PACE_MARGIN = 1.05
  * the base and the stretched cadence. */
 export const PACE_RELEASE_STEP = 0.25
 /** Ceilings the advice never names past (the plugin maps its own base
- * intervals through the factor inside these). */
+ * intervals through the factor inside these). The row factor takes the
+ * hint interval to at most 1s; the request budget's stages (REQ_STAGES)
+ * are a separate floor on top of it. */
 export const PACE_LIVE_MAX_MS = 120_000
 export const PACE_UNWATCHED_MAX_MS = 900_000
-export const PACE_HINT_MAX_MS = 2000
+export const PACE_HINT_MAX_MS = 1000
 /** The largest factor worth naming: the live ceiling over its base, so a
  * spent day sits at the ceilings without inflating the demand measure
  * (which multiplies rows by the factor in force). */
