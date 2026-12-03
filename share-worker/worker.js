@@ -1583,8 +1583,11 @@ export class ShareDO {
    * session size. The result is persisted under its index key. */
   /** Build every session's index from the message rows, in bounded
    * storage pages, and write them. `onRows` hears how many rows the
-   * build wrote, for the governor's count. */
-  async buildIndexChunked(sid, onRows) {
+   * build wrote, for the governor's count. `onlySid` writes just that
+   * session's row: a sync's first touch of a session must not rewrite
+   * every other session's too (a multi-session first share paid rows
+   * per session per new session otherwise). */
+  async buildIndexChunked(sid, onRows, onlySid = false) {
     const indexes = {}
     let cursor
     do {
@@ -1594,8 +1597,13 @@ export class ShareDO {
       cursor = complete ? undefined : page.cursor
     } while (cursor)
     indexFinish(indexes)
-    for (const [s, list] of Object.entries(indexes)) await this.state.storage.put(indexKey(s), list)
-    if (onRows) onRows(Object.keys(indexes).length)
+    let written = 0
+    for (const [s, list] of Object.entries(indexes)) {
+      if (onlySid && s !== sid) continue
+      await this.state.storage.put(indexKey(s), list)
+      written++
+    }
+    if (onRows) onRows(written)
     return indexes[sid] ?? []
   }
 
@@ -2593,7 +2601,7 @@ export class ShareDO {
       if (list === undefined) {
         // the build's own puts are rows too: a governor that ignored them
         // would undercount every share's first write
-        list = await this.buildIndexChunked(sid, (n) => { rowWrites += n })
+        list = await this.buildIndexChunked(sid, (n) => { rowWrites += n }, true)
       }
       let persist = settle
       for (const op of ops.values()) {
