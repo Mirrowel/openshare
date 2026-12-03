@@ -123,7 +123,7 @@ export function tasksOf(tuple) {
   return Array.isArray(tuple?.[6]) ? tuple[6] : []
 }
 
-const byCreated = (a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+export const byCreated = (a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
 
 /** A message's stored size is folded into the index only once it drifts
  * this far (both bounds): a streaming message rewrites its row every

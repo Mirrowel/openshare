@@ -1,0 +1,605 @@
+// Layout-3 store: one hot row per share, frozen rows, index buckets.
+// Pure, against an in-memory store whose transaction rolls back on a
+// throw (the contract the worker's storage.transaction() gives):
+//    node scripts/store-tests.mjs
+import { applyMessages, sealIfNeeded, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, WIN_BYTES, SEG_BYTES, IX_TUPLES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
+import { pageBefore, pageKeys, indexKey as oldIndexKey } from "../../tools/share-index.mjs"
+
+let passed = 0
+let failed = 0
+const failures = []
+const ok = (name, cond, detail = "") => {
+  if (cond) {
+    passed++
+    console.log(`  ok  ${name}`)
+  } else {
+    failed++
+    failures.push(`${name}${detail ? ` - ${detail}` : ""}`)
+    console.log(`FAIL  ${name}${detail ? ` - ${detail}` : ""}`)
+  }
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+
+/** In-memory store with 128-key pages and a rollback-on-throw transaction. */
+class Fake {
+  constructor() {
+    this.map = new Map()
+    this.ops = 0
+    this.failAt = 0
+  }
+  clone() {
+    const f = new Fake()
+    for (const [k, v] of this.map) f.map.set(k, structuredClone(v))
+    return f
+  }
+  _write(kind, key) {
+    this.ops++
+    if (this.failAt === this.ops) throw new Error(`injected failure at ${kind} ${key}`)
+  }
+  async get(q) {
+    if (Array.isArray(q)) {
+      // the store's bulk-get cap: one call carries at most 128 keys
+      if (q.length > 128) throw new Error("Maximum number of keys is 128")
+      const out = new Map()
+      for (const k of q) if (this.map.has(k)) out.set(k, structuredClone(this.map.get(k)))
+      return out
+    }
+    return this.map.has(q) ? structuredClone(this.map.get(q)) : undefined
+  }
+  async put(k, v) {
+    this._write("put", k)
+    this.map.set(k, structuredClone(v))
+  }
+  async delete(keys) {
+    const list = Array.isArray(keys) ? keys : [keys]
+    // the store's bulk-delete cap: one call carries at most 128 keys
+    if (list.length > 128) throw new Error("Maximum number of keys is 128")
+    for (const k of list) {
+      this._write("delete", k)
+      this.map.delete(k)
+    }
+  }
+  // the real store's list: limit + startAfter pages (cursor on the
+  // older KV API), at most 128 keys a page, never more than exist
+  async list({ prefix, cursor, startAfter, limit }) {
+    const all = [...this.map.keys()].filter((k) => k.startsWith(prefix)).sort()
+    let start = cursor ? all.indexOf(cursor) + 1 : 0
+    if (startAfter !== undefined) start = all.findIndex((k) => k > startAfter)
+    if (start < 0) start = all.length
+    const pageKeys = all.slice(start, start + Math.min(limit ?? 128, 128))
+    const out = new Map()
+    for (const k of pageKeys) out.set(k, structuredClone(this.map.get(k)))
+    const complete = start + 128 >= all.length
+    out.listComplete = complete
+    out.list_complete = complete
+    out.cursor = complete ? undefined : pageKeys[pageKeys.length - 1]
+    return out
+  }
+  async transaction(fn) {
+    const pending = new Map()
+    const gone = new Set()
+    const tx = {
+      get: async (q) => {
+        if (Array.isArray(q)) {
+          const out = new Map()
+          for (const k of q) {
+            if (gone.has(k)) continue
+            out.set(k, structuredClone(pending.has(k) ? pending.get(k) : this.map.get(k)))
+          }
+          return out
+        }
+        if (gone.has(q)) return undefined
+        return structuredClone(pending.has(q) ? pending.get(q) : this.map.get(q))
+      },
+      put: async (k, v) => {
+        this._write("put", k)
+        pending.set(k, structuredClone(v))
+        gone.delete(k)
+      },
+      delete: async (keys) => {
+        for (const k of Array.isArray(keys) ? keys : [keys]) {
+          this._write("delete", k)
+          pending.delete(k)
+          gone.add(k)
+        }
+      },
+      list: async (o) => {
+        const view = new Fake()
+        for (const [k, v] of this.map) if (!gone.has(k)) view.map.set(k, v)
+        for (const [k, v] of pending) view.map.set(k, v)
+        return view.list(o)
+      },
+    }
+    const r = await fn(tx)
+    for (const k of gone) this.map.delete(k)
+    for (const [k, v] of pending) this.map.set(k, v)
+    return r
+  }
+}
+
+const msg = (sid, i, text = "hello world") => ({ type: "message", sessionID: sid, data: { id: `msg_${sid}_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i }, content: [{ type: "text", text: `${text} ${i}` }] } })
+const del = (sid, i) => ({ type: "message", sessionID: sid, data: { id: `msg_${sid}_${i}` }, del: true })
+const ioOf = (s) => countingIo(s)
+
+/** One sync: fold the items, seal when needed, collect garbage, put the hot row. */
+async function sync(storage, live, items, rev, { force = false } = {}) {
+  return storage.transaction(async (tx) => {
+    const io = ioOf(tx)
+    const work = forkLive(live)
+    // one op per id, last arrival wins (the worker collapses a frame the
+    // same way before the store sees it)
+    const ops = new Map()
+    for (const it of items) {
+      const json = JSON.stringify(it)
+      ops.set(it.data.id, { sid: it.sessionID, id: it.data.id, item: it, del: !!it.del, json, h: await hashJson(json) })
+    }
+    const r = await applyMessages(tx, work, [...ops.values()], rev, io)
+    const sealed = await sealIfNeeded(tx, work, io, force)
+    if (work.gc.length) {
+      await io.delete(work.gc)
+      work.gc = []
+    }
+    const landed = r.changed.length > 0 || r.rows + sealed > 0
+    if (landed) await io.put("live", work)
+    return { ...r, sealed, live: landed ? work : live, rows: io.rows }
+  })
+}
+
+const R = "ses_root"
+const rowsOfLive = (live, sid) => live.rows[sid]
+{
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const items = [msg(R, 1), msg(R, 2), msg(R, 3)]
+  const a = await sync(s, live, items, 1)
+  live = a.live
+  ok("S1 a first frame lands in the window with one hot-row write", Object.keys(live.win).length === 3 && a.rows === 1 && same(s.map.get("live"), live), `${Object.keys(live.win).length} items, ${a.rows} rows`)
+  const idx = await sessionIndex(s, live, R)
+  ok("S1 the index lists every message in display order", same(idx.tuples.map((t) => t[0]), items.map((i) => i.data.id)), JSON.stringify(idx.tuples.map((t) => t[0])))
+  const bodies = await bodiesFor(s, live, R, idx.tuples, idx)
+  ok("S1 bodies read from the window", bodies.items.length === 3 && bodies.missing === 0 && bodies.items[1].data.id === "msg_ses_root_2")
+  ok("S1 a delta from rev 0 carries the frame", (await deltaSince(s, live, 0)).length === 3)
+  const b = await sync(s, live, items, 2)
+  ok("S2 an identical frame changes nothing and writes nothing", b.changed.length === 0 && b.rows === 0, `${b.changed.length} changed, ${b.rows} rows`)
+  const grown = msg(R, 2, "grown text ".repeat(50))
+  const c = await sync(s, live, [grown], 3)
+  live = c.live
+  const idx3 = await sessionIndex(s, live, R)
+  ok("S3 a changed message replaces its tuple", c.changed.length === 1 && idx3.tuples.length === 3 && idx3.tuples.find((t) => t[0] === "msg_ses_root_2")[2] === JSON.stringify(grown).length)
+  const before = idx3.tuples
+  const d = await sync(s, live, [], 4, { force: true })
+  live = d.live
+  const idx4 = await sessionIndex(s, live, R)
+  ok("S4 a seal empties the window and writes one frozen row and one bucket", Object.keys(live.win).length === 0 && d.rows === 3 && s.map.has(segKey(R, 1)) && s.map.has(ixKey(R, 0)), `${d.rows} rows`)
+  ok("S4 the seal leaves the index and the page walk untouched", same(before, idx4.tuples) && same(pageBefore(idx3.tuples, null, { items: 400, bytes: 1e9 }).tuples.map((t) => t[0]), pageBefore(idx4.tuples, null, { items: 400, bytes: 1e9 }).tuples.map((t) => t[0])))
+  const b4 = await bodiesFor(s, live, R, idx4.tuples, idx4)
+  ok("S4 bodies now read from the frozen row", b4.items.length === 3 && b4.missing === 0 && b4.items[1].data.content[0].text === grown.data.content[0].text)
+  ok("S4 nothing is left to collect", live.gc.length === 0 && messageBytes(live) === items.map((i) => JSON.stringify(i).length).reduce((x, y, j) => x + (j === 1 ? 0 : y), 0) + JSON.stringify(grown).length)
+  const e = await sync(s, live, [items[0], items[2], grown], 5)
+  ok("S5 an identical frame after the seal changes nothing (hash in the frozen row)", e.changed.length === 0 && e.rows === 0, `${e.changed.length} changed, ${e.rows} rows`)
+  const again = msg(R, 3, "changed after sealing ".repeat(20))
+  const f = await sync(s, live, [again], 6)
+  live = f.live
+  const idx6 = await sessionIndex(s, live, R)
+  ok("S6 a changed sealed message appears exactly once, from the window", idx6.tuples.length === 3 && idx6.loc.get("msg_ses_root_3") === -1 && (await bodiesFor(s, live, R, idx6.tuples, idx6)).items[2].data.content[0].text === again.data.content[0].text)
+  const g = await sync(s, live, [], 7, { force: true })
+  live = g.live
+  const idx7 = await sessionIndex(s, live, R)
+  ok("S6 the seal rewrites the row under a new number and collects the old one", !s.map.has(segKey(R, 1)) && s.map.has(segKey(R, 2)) && idx7.loc.get("msg_ses_root_3") === 2 && idx7.tuples.length === 3, `loc ${idx7.loc.get("msg_ses_root_3")}`)
+  const row = s.map.get(segKey(R, 2))
+  ok("S6 no second copy: one frozen row holds each message once", Object.keys(row.items).length === 3 && [...s.map.keys()].filter((k) => k.startsWith("m:")).length === 1 && row.h.msg_ses_root_3 === (await hashJson(JSON.stringify(again))))
+  const h = await sync(s, live, [del(R, 2)], 8)
+  live = h.live
+  const idx8 = await sessionIndex(s, live, R)
+  const bucket = s.map.get(ixKey(R, 0))
+  ok("S7 a delete removes the body at once (copy-on-write) and leaves a marker", !s.map.has(segKey(R, 2)) && s.map.has(segKey(R, 3)) && !s.map.get(segKey(R, 3)).items.msg_ses_root_2 && bucket.d.msg_ses_root_2?.r === 8 && idx8.tuples.length === 2, JSON.stringify([...s.map.keys()]))
+  ok("S7 a delta since before the delete carries the tombstone", (await deltaSince(s, live, 7)).some((i) => i.del && i.data.id === "msg_ses_root_2"))
+  const i2 = await sync(s, live, [msg(R, 2)], 9)
+  ok("S7 a stale replay of the deleted message stays dead", i2.changed.length === 0 && !(await sessionIndex(s, live, R)).tuples.some((t) => t[0] === "msg_ses_root_2"))
+  const j = await sync(s, live, [del(R, 1), del(R, 3)], 10)
+  live = j.live
+  ok("S8 deleting the last messages drops their rows and leaves only buckets", ![...s.map.keys()].some((k) => k.startsWith("m:")) && live.rows[R].length === 0 && live.gc.length === 0)
+  ok("S8 every delete marker survives with its rev", same(Object.entries(s.map.get(ixKey(R, 0)).d).map(([id]) => id).sort(), ["msg_ses_root_1", "msg_ses_root_2", "msg_ses_root_3"]))
+}
+
+{
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const a = await sync(s, live, [msg(R, 1), msg(R, 2)], 1)
+  live = a.live
+  const b = await sync(s, live, [del(R, 1)], 2)
+  live = b.live
+  ok("S9 a window delete leaves no body behind", !live.win.msg_ses_root_1 && live.winDel.msg_ses_root_1?.r === 2 && (await sessionIndex(s, live, R)).tuples.length === 1)
+  const c = await sync(s, live, [], 3, { force: true })
+  live = c.live
+  ok("S9 the seal folds the marker into a bucket", !live.winDel.msg_ses_root_1 && s.map.get(ixKey(R, 0)).d.msg_ses_root_1?.r === 2 && s.map.has(segKey(R, 1)))
+  const d = await sync(s, live, [del(R, 99)], 4)
+  live = d.live
+  ok("S10 deleting an unknown message writes a marker only", d.changed.length === 1 && d.rows === 1 && live.winDel.msg_ses_root_99?.r === 4, `${d.rows} rows`)
+}
+
+{
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const n = IX_TUPLES * 2 + 5
+  const all = Array.from({ length: n }, (_, i) => msg(R, i + 1, "x"))
+  const a = await sync(s, live, all, 1, { force: true })
+  live = a.live
+  const idx = await sessionIndex(s, live, R)
+  ok("S11 a long session splits into bounded buckets", live.ix[R] === 3 && idx.tuples.length === n && s.map.get(ixKey(R, 0)).t.length === IX_TUPLES && s.map.get(ixKey(R, 2)).t.length === 5, `${live.ix[R]} buckets`)
+  ok("S11 the bucket split keeps display order", idx.tuples.every((t, i) => i === 0 || idx.tuples[i - 1][1] < t[1]))
+  const last = pageBefore(idx.tuples, null, { items: 10, bytes: 1e9 })
+  const bodies = await bodiesFor(s, live, R, last.tuples, idx)
+  ok("S11 a page at the end reads its bodies", bodies.items.length === 10 && bodies.missing === 0 && bodies.items.at(-1).data.id === `msg_ses_root_${n}`)
+}
+
+{
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  let rev = 0
+  let maxLive = 0
+  for (let f = 0; f < 24; f++) {
+    const items = Array.from({ length: 500 }, (_, i) => msg(R, f * 500 + i + 1, "y".repeat(80)))
+    const r = await sync(s, live, items, ++rev)
+    live = r.live
+    maxLive = Math.max(maxLive, JSON.stringify(live).length)
+  }
+  const idx = await sessionIndex(s, live, R)
+  ok("S12 12,000 tiny messages in one session: the hot row stays small and the index whole", idx.tuples.length === 12_000 && maxLive < LIVE_MAX_BYTES && live.ix[R] === Math.ceil(12_000 / IX_TUPLES), `max live ${maxLive} B, ${live.ix[R]} buckets, window ${windowBytes(live)} B`)
+  const got = await fullMessages(s, live)
+  ok("S12 a whole render reads every message once", got.items.length === 12_000 && got.missing === 0 && new Set(got.items.map((i) => i.data.id)).size === 12_000)
+}
+
+{
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  let rev = 0
+  let seals = 0
+  let prevRows = 0
+  for (let f = 0; f < 12; f++) {
+    const r = await sync(s, live, Array.from({ length: 60 }, (_, i) => msg(R, f * 60 + i + 1, "z".repeat(6000))), ++rev)
+    live = r.live
+    const nRows = (live.rows[R] ?? []).length
+    if (nRows > prevRows) {
+      seals++
+      prevRows = nRows
+    }
+  }
+  ok("S13 the window seals itself past WIN_BYTES and never stays past it", seals >= 2 && windowBytes(live) <= WIN_BYTES, `${seals} seals, window ${windowBytes(live)} B`)
+  const idx = await sessionIndex(s, live, R)
+  ok("S13 the index is whole across self-seals", idx.tuples.length === 720 && (await fullMessages(s, live)).items.length === 720)
+}
+
+{
+  const s = new Fake()
+  const C = "ses_child_a"
+  const rootTuples = [1, 2, 3].map((i) => [msg(R, i).data.id, i, JSON.stringify(msg(R, i)).length, i % 2 ? "assistant" : "user", 0])
+  // old layout: message rows, a delete marker, index rows for one session, parts, the marker
+  for (const i of [1, 2, 3]) await s.put("i:message/" + msg(R, i).data.id, { r: i, i: msg(R, i) })
+  await s.put("i:message/msg_ses_root_0", { d: 1, r: 9, i: del(R, 0) })
+  for (const i of [1, 2]) await s.put("i:message/" + msg(C, i).data.id, { r: 20 + i, i: msg(C, i) })
+  await s.put(oldIndexKey(R), rootTuples)
+  await s.put("idxbuilt", 2)
+  await s.put("i:part/msg_ses_root_1/prt_1", { r: 1, i: { type: "part", data: { id: "prt_1", messageID: "msg_ses_root_1" } } })
+  await s.put("i:session/" + R, { r: 1, i: { type: "session", sessionID: R, data: { id: R, title: "t" } } })
+  const io = ioOf(s)
+  const { live, rows } = await migrateLegacy(s, { sessionID: R }, { rev: 30, status: "live", lastActive: 1, pluginSeen: 1 }, io)
+  ok("S14 migration writes the frozen rows and buckets and deletes the old rows (the caller writes the hot row)", live.layout === 3 && rows === 4 && !s.map.has("i:message/msg_ses_root_1") && !s.map.has(oldIndexKey(R)) && !s.map.has("idxbuilt") && !s.map.has("items"), `${rows} rows`)
+  ok("S14 parts and skeleton rows survive the migration untouched", s.map.has("i:part/msg_ses_root_1/prt_1") && s.map.has("i:session/" + R))
+  const idx = await sessionIndex(s, live, R)
+  ok("S14 the old index row is the new index", same(idx.tuples, rootTuples) && idx.tuples.length === 3)
+  const bodies = await bodiesFor(s, live, R, idx.tuples, idx)
+  ok("S14 bodies read back in display order", bodies.missing === 0 && same(bodies.items.map((i) => i.data.id), ["msg_ses_root_1", "msg_ses_root_2", "msg_ses_root_3"]))
+  ok("S14 a session without an old index row is indexed from its rows", (await sessionIndex(s, live, C)).tuples.length === 2)
+  ok("S14 delete markers keep their revs", s.map.get(ixKey(R, 0)).d.msg_ses_root_0?.r === 9)
+  const delta = await deltaSince(s, live, 0)
+  ok("S14 a delta since before the migration still sees every write and the delete", delta.length === 6 && delta.filter((i) => i.del).length === 1)
+  ok("S14 item revs survive, so `since` keeps working", s.map.get(segKey(R, 1)).rmax === 3 && s.map.get(segKey(C, 1)).rmax === 22)
+  const re = await sync(s, live, [msg(R, 2)], 31)
+  ok("S14 an identical frame after the migration changes nothing", re.changed.length === 0 && re.rows === 0)
+}
+
+{
+  const s = new Fake()
+  const blob = {}
+  for (const i of [1, 2]) blob["message/" + msg(R, i).data.id] = { r: i, i: msg(R, i) }
+  await s.put("items", blob)
+  const io = ioOf(s)
+  const { live } = await migrateLegacy(s, { sessionID: R }, { rev: 2, status: "live" }, io)
+  ok("S15 the single-blob layout migrates too", live.layout === 3 && !s.map.has("items") && (await fullMessages(s, live)).items.length === 2)
+}
+
+{
+  // crash matrix: a failure at every write of a sealing sync rolls the
+  // share back to its previous state, and the replay converges on the
+  // same result as an uninterrupted run
+  const seed = async () => {
+    const s = new Fake()
+    let live = newLive({ rev: 0, status: "live" })
+    const a = await sync(s, live, Array.from({ length: 30 }, (_, i) => msg(R, i + 1)), 1)
+    return { s, live: a.live }
+  }
+  const frame = () => [...Array.from({ length: 20 }, (_, i) => msg(R, 31 + i, "q".repeat(4000))), msg(R, 5, "changed"), del(R, 7)]
+  const good = await seed()
+  const base = good.s.ops
+  await sync(good.s, good.live, frame(), 2, { force: true })
+  const total = good.s.ops
+  const finalState = [...good.s.map.entries()].sort()
+  let rolled = 0
+  let converged = 0
+  let dirty = 0
+  for (let at = base + 1; at <= total; at++) {
+    const { s, live } = await seed()
+    const before = s.clone()
+    s.failAt = at
+    let threw = false
+    try {
+      await sync(s, live, frame(), 2, { force: true })
+    } catch {
+      threw = true
+    }
+    if (!threw) continue
+    rolled++
+    if (!same([...s.map.entries()].sort(), [...before.map.entries()].sort())) dirty++
+    s.failAt = 0
+    await sync(s, live, frame(), 2, { force: true })
+    if (same([...s.map.entries()].sort(), finalState)) converged++
+  }
+  ok("S16 every injected failure rolls the share back", rolled >= 3 && dirty === 0, `${rolled - dirty}/${rolled} of ${total - base} writes`)
+  ok("S16 the replay after each failure converges on the uninterrupted result", converged === rolled, `${converged}/${rolled}`)
+}
+
+{
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1)], 1, { force: true })).live
+  const idx = await sessionIndex(s, live, R)
+  await s.delete(segKey(R, 1))
+  const bodies = await bodiesFor(s, live, R, idx.tuples, idx)
+  ok("S18 a body missing under the reader is counted, never skipped silently", bodies.missing === 1 && bodies.items.length === 0)
+}
+
+
+// ---- second round: every class the review found ----------------------------
+{
+  // a deleted id stays dead once its marker is sealed: a replay after the
+  // seal must not resurrect it
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2)], 1, { force: true })).live
+  live = (await sync(s, live, [del(R, 1)], 2, { force: true })).live
+  ok("S19 the sealed delete left its marker on a bucket and none pending", !live.winDel.msg_ses_root_1 && s.map.get(ixKey(R, 0)).d.msg_ses_root_1?.r === 2)
+  const replay = await sync(s, live, [msg(R, 1)], 3)
+  live = replay.live
+  ok("S19 a replay of a message deleted and sealed stays dead (no window entry, no write)", replay.changed.length === 0 && replay.rows === 0 && !(await sessionIndex(s, live, R)).tuples.some((t) => t[0] === "msg_ses_root_1") && !(await fullMessages(s, live)).items.some((i) => i.data.id === "msg_ses_root_1"), JSON.stringify([...s.map.keys()]))
+}
+
+{
+  // a message changed after it was sealed sits in the window AND in its
+  // frozen row: deleting it must remove both, or the next seal brings the
+  // sealed copy back
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2), msg(R, 3)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 2, "changed ".repeat(30))], 2)).live
+  const idx2 = await sessionIndex(s, live, R)
+  ok("S20 setup: a changed sealed message is in the window and still named by a bucket", !!live.win.msg_ses_root_2 && idx2.buckets.some((b) => "msg_ses_root_2" in b.l))
+  live = (await sync(s, live, [del(R, 2)], 3)).live
+  const whole = await fullMessages(s, live)
+  ok("S20 deleting it removes the frozen copy at once and leaves no body in a whole render", ![...s.map.values()].some((v) => v?.items?.msg_ses_root_2) && !whole.items.some((i) => i.data.id === "msg_ses_root_2") && whole.missing === 0)
+  live = (await sync(s, live, [], 4, { force: true })).live
+  const idx4 = await sessionIndex(s, live, R)
+  const page = await bodiesFor(s, live, R, idx4.tuples, idx4)
+  ok("S20 after the seal it is still gone (no ghost tuple, no ghost body)", !idx4.tuples.some((t) => t[0] === "msg_ses_root_2") && !page.items.some((i) => i.data.id === "msg_ses_root_2") && page.missing === 0 && s.map.get(ixKey(R, 0)).d.msg_ses_root_2?.r === 3)
+  const again = await sync(s, live, [msg(R, 2, "changed ".repeat(30))], 5)
+  ok("S20 a replay of it after that seal stays dead", again.changed.length === 0 && !(await sessionIndex(s, again.live, R)).tuples.some((t) => t[0] === "msg_ses_root_2"))
+}
+
+{
+  // whole renders: the window wins over a frozen copy; a pending delete hides
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 1, "newer body"), del(R, 2)], 2)).live
+  const whole = await fullMessages(s, live)
+  ok("S21 a whole render shows a changed sealed message once, as changed", whole.items.filter((i) => i.data.id === "msg_ses_root_1").length === 1 && whole.items.find((i) => i.data.id === "msg_ses_root_1").data.content[0].text.startsWith("newer body"))
+  ok("S21 a whole render hides a pending delete", !whole.items.some((i) => i.data.id === "msg_ses_root_2"))
+}
+
+{
+  // a reconnect delta after a seal that rewrote a row must carry the change
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2), msg(R, 3)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 2, "changed at rev 2 ")], 2, { force: true })).live
+  const d = await deltaSince(s, live, 1)
+  ok("S22 a delta since before the change carries the changed body after the seal", d.length === 1 && d[0].data.id === "msg_ses_root_2" && d[0].data.content[0].text.startsWith("changed at rev 2") && live.rows[R][0][1] === 2, `${JSON.stringify(live.rows)} ${d.map((i) => i.data.id).join(",")}`)
+  const none = await deltaSince(s, live, 2)
+  ok("S22 a delta since the change is empty", none.length === 0)
+}
+
+{
+  // migration membership: a row the old index never listed still migrates;
+  // an index built under an older shape is rebuilt from the rows
+  const s = new Fake()
+  for (const i of [1, 2, 3]) await s.put("i:message/" + msg(R, i).data.id, { r: i, i: msg(R, i) })
+  await s.put(oldIndexKey(R), [[msg(R, 1).data.id, 1, 10, "user", 0]])
+  await s.put("idxbuilt", 2)
+  const { live } = await migrateLegacy(s, { sessionID: R }, { rev: 9, status: "live" }, ioOf(s))
+  const idx = await sessionIndex(s, live, R)
+  ok("S23 a message row the old index never listed migrates and is indexed", idx.tuples.length === 3 && (await bodiesFor(s, live, R, idx.tuples, idx)).items.length === 3, `${idx.tuples.length}`)
+  const s2 = new Fake()
+  for (const i of [3, 1, 2]) await s2.put("i:message/" + msg(R, i).data.id, { r: i, i: msg(R, i) })
+  await s2.put(oldIndexKey(R), [[msg(R, 1).data.id, 1, 10]])
+  await s2.put("idxbuilt", 1)
+  const m2 = await migrateLegacy(s2, { sessionID: R }, { rev: 9, status: "live" }, ioOf(s2))
+  const idx2 = await sessionIndex(s2, m2.live, R)
+  ok("S23 an index under an older shape is rebuilt from the rows in display order", idx2.tuples.length === 3 && idx2.tuples.every((t, i) => t[1] === i + 1) && idx2.tuples.every((t) => t.length >= 5))
+}
+
+{
+  // the delta budget: a delta that would read more than the ceiling is
+  // refused (null) instead of materializing
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, Array.from({ length: 40 }, (_, i) => msg(R, i + 1, "z".repeat(1000))), 1, { force: true })).live
+  const total = messageBytes(live)
+  ok("S24 a delta within the budget is served", (await deltaSince(s, live, 0, total + 1000))?.length === 40)
+  ok("S24 a delta past the budget is refused", (await deltaSince(s, live, 0, Math.floor(total / 2))) === null)
+}
+
+{
+  // one sync, one frozen row, many deletes: the row is rewritten once
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const all = Array.from({ length: 300 }, (_, i) => msg(R, i + 1))
+  live = (await sync(s, live, all, 1, { force: true })).live
+  const io = countingIo(s)
+  const work = forkLive(live)
+  const ops = all.slice(0, 250).map((m) => ({ sid: R, id: m.data.id, item: { ...m, del: true }, del: true, json: JSON.stringify(m), h: "" }))
+  const r = await applyMessages(s, work, ops, 2, io)
+  ok("S25 deleting 250 messages of one frozen row costs one row rewrite and one bucket", r.changed.length === 250 && io.rows === 2 && work.gc.length === 1 && work.rows[R].length === 1, `${io.rows} rows, gc ${work.gc.length}`)
+  const idx = await sessionIndex(s, work, R)
+  ok("S25 the 50 survivors are still there", idx.tuples.length === 50 && (await bodiesFor(s, work, R, idx.tuples, idx)).items.length === 50)
+}
+
+{
+  // delete markers do not grow the hot row without bound: they count
+  // toward the seal, and buckets split on markers too
+  const s = new Fake()
+  const live = newLive({ rev: 0, status: "live" })
+  const io = countingIo(s)
+  const work = forkLive(live)
+  const ops = Array.from({ length: 5000 }, (_, i) => {
+    const item = { type: "message", sessionID: R, data: { id: `msg_gone_${i}` }, del: true }
+    return { sid: R, id: item.data.id, item, del: true, json: JSON.stringify(item), h: "" }
+  })
+  const before = windowBytes(live)
+  await applyMessages(s, work, ops, 1, io)
+  ok("S26 pending delete markers count toward the window's size (the seal bound)", windowBytes(work) > before + 200_000)
+  await sealIfNeeded(s, work, io, true)
+  ok("S26 the seal folds them into buckets that split on markers, leaving none pending", Object.keys(work.winDel).length === 0 && work.ix[R] === 2 && Object.keys(s.map.get(ixKey(R, 0)).d).length === IX_TUPLES && Object.keys(s.map.get(ixKey(R, 1)).d).length === 1000)
+}
+
+{
+  // a delete that names no session still finds a message that lives in
+  // another session's window
+  const C = "ses_other"
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(C, 1)], 1)).live
+  live = (await sync(s, live, [{ type: "message", data: { id: `msg_${C}_1` }, del: true }], 2)).live
+  const idx = await sessionIndex(s, live, C)
+  ok("S27 a delete without a session removes the message from the session it lives in", idx.tuples.length === 0 && live.winDel[`msg_${C}_1`]?.sid === C && idx.dead.has(`msg_${C}_1`), JSON.stringify(idx.tuples))
+}
+
+{
+  // the blob era: non-message entries keep their rows, bodies get the
+  // share's current rev so `since` still reaches them
+  const s = new Fake()
+  const blob = { "message/msg_b1": msg(R, 1), "message/msg_b2": msg(R, 2), "session/ses_root": { type: "session", sessionID: R, data: { id: R, title: "t" } }, "model/ses_root": { type: "model", sessionID: R, data: { id: "m" } } }
+  await s.put("items", blob)
+  const { live } = await migrateLegacy(s, { sessionID: R }, { rev: 7, status: "live" }, ioOf(s))
+  ok("S28 a blob share's non-message entries keep a row each", s.map.get("i:session/ses_root")?.data?.title === "t" && s.map.get("i:model/ses_root")?.data?.id === "m" && !s.map.has("items"))
+  const d = await deltaSince(s, live, 6)
+  ok("S28 blob bodies carry the share's rev, so a delta since before the migration reaches them", d.length === 2 && (await fullMessages(s, live)).items.length === 2)
+}
+
+{
+  // both orders of a delete and an upsert of one id in one frame: the last
+  // arrival wins and only the survivor is heard about
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const up = msg(R, 1)
+  const dead = { ...up, del: true }
+  const a = await sync(s, live, [dead, up], 1)
+  ok("S29 [tombstone K, upsert K] leaves K live", a.changed.length === 1 && !a.changed[0].del && (await sessionIndex(s, a.live, R)).tuples.length === 1)
+  const b = await sync(s, a.live, [up, dead], 2)
+  ok("S29 [upsert K, tombstone K] leaves K dead", b.changed.length === 1 && b.changed[0].del && (await sessionIndex(s, b.live, R)).tuples.length === 0)
+}
+
+{
+  // one sync past a single frozen row's budget splits into several rows
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, Array.from({ length: 600 }, (_, i) => msg(R, i + 1, "y".repeat(6000))), 1, { force: true })).live
+  const idx = await sessionIndex(s, live, R)
+  const page = await bodiesFor(s, live, R, idx.tuples, idx)
+  ok("S30 one sync of 600 x 6 KB messages seals into several frozen rows and reads back whole", live.rows[R].length >= 2 && live.rows[R].every((e) => e[2] <= SEG_BYTES + 7000) && idx.tuples.length === 600 && page.items.length === 600 && page.missing === 0, `${live.rows[R].length} rows`)
+}
+
+
+{
+  // the store lists in bounded pages (limit + startAfter); the fake honors
+  // them, so a migration of more keys than one page walks them all
+  const R9 = "ses_scan"
+  const s = new Fake()
+  const n = 300
+  for (let i = 1; i <= n; i++) await s.put("i:message/msg_scan_" + i, { r: i, i: { type: "message", sessionID: R9, data: { id: "msg_scan_" + i, type: i % 2 ? "assistant" : "user", time: { created: i }, content: [{ type: "text", text: "t" + i }] } } })
+  const { live } = await migrateLegacy(s, { sessionID: R9 }, { rev: n, status: "live" }, ioOf(s))
+  const idx = await sessionIndex(s, live, R9)
+  const bodies = await bodiesFor(s, live, R9, idx.tuples, idx)
+  ok("S31 a migration of 300 rows (three pages) keeps every message, in order, and leaves no old row", idx.tuples.length === n && idx.tuples.every((t, i) => t[1] === i + 1) && bodies.items.length === n && bodies.missing === 0 && ![...s.map.keys()].some((k) => k.startsWith("i:message/")), `${idx.tuples.length} tuples, ${bodies.items.length} bodies`)
+  const s129 = new Fake()
+  for (let i = 1; i <= 129; i++) await s129.put("i:message/msg_scan_" + i, { r: i, i: { type: "message", sessionID: R9, data: { id: "msg_scan_" + i, type: "user", time: { created: i }, content: [] } } })
+  const m129 = await migrateLegacy(s129, { sessionID: R9 }, { rev: 129, status: "live" }, ioOf(s129))
+  ok("S31 one key past a page is not lost or repeated", (await sessionIndex(s129, m129.live, R9)).tuples.length === 129)
+}
+
+{
+  // a delta never shows a frozen copy after the newer window body
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 1, "newer")], 2)).live
+  const d = await deltaSince(s, live, 0)
+  const first = d.filter((i) => i.data.id === "msg_ses_root_1")
+  ok("S32 a delta carries a changed sealed message once, as changed", d.length === 2 && first.length === 1 && first[0].data.content[0].text.startsWith("newer"))
+}
+
+{
+  // a tombstone of a session that has no frozen row still reaches a
+  // viewer that reconnects after the seal
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1)], 1)).live
+  live = (await sync(s, live, [del(R, 1)], 2, { force: true })).live
+  const d = await deltaSince(s, live, 1)
+  ok("S33 a sealed tombstone of a session without rows is still delivered", d.some((i) => i.del && i.data.id === "msg_ses_root_1") && !(rowsOfLive(live, R) ?? []).length, JSON.stringify(d))
+}
+
+{
+  // a row rewritten without its newest message reports the newest it keeps
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 2, "grown")], 2, { force: true })).live
+  live = (await sync(s, live, [del(R, 2)], 3)).live
+  ok("S34 the rewritten row's newest rev is the one it still holds", live.rows[R].length === 1 && live.rows[R][0][1] === 1, JSON.stringify(live.rows))
+  const d34 = await deltaSince(s, live, 1)
+  ok("S34 a delta since that rev reads no row: only the pending tombstone", d34.length === 1 && d34[0].del === true)
+}
+
+{
+  // migration edge cases from corrupt indexes: a listed id with no row
+  // becomes a delete marker; a tuple filed under the wrong session is
+  // dropped (the body migrates under its own session)
+  const C = "ses_other"
+  const s = new Fake()
+  await s.put("i:message/" + msg(R, 1).data.id, { r: 1, i: msg(R, 1) })
+  await s.put("i:message/" + msg(C, 1).data.id, { r: 2, i: msg(C, 1) })
+  await s.put(oldIndexKey(R), [[msg(R, 1).data.id, 1, 10, "user", 0], [msg(C, 1).data.id, 2, 10, "assistant", 0], ["msg_ghost", 3, 10, "user", 0]])
+  await s.put("idxbuilt", 2)
+  const { live } = await migrateLegacy(s, { sessionID: R }, { rev: 9, status: "live" }, ioOf(s))
+  const r = await sessionIndex(s, live, R)
+  const c = await sessionIndex(s, live, C)
+  ok("S35 a listed id without a row is a delete marker, and a wrong-session tuple is dropped", r.tuples.length === 1 && r.tuples[0][0] === msg(R, 1).data.id && r.dead.get("msg_ghost") === 9 && c.tuples.length === 1 && c.tuples[0][0] === msg(C, 1).data.id, `${JSON.stringify(r.tuples)} ${JSON.stringify(c.tuples)} ghost=${r.dead.get("msg_ghost")}`)
+  ok("S35 each body lives once", (await fullMessages(s, live)).items.length === 2)
+}
+
+console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)
+if (failures.length) {
+  console.log("failures:")
+  for (const f of failures) console.log("  - " + f)
+  process.exit(1)
+}
