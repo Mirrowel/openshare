@@ -675,12 +675,14 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
   // T44 - the write governor's hard stop (worker only: Bun has no row
   // quota). Past its fair share with slack (3000 rows budgeted, one share
   // active, x1.2 slack), a frame carrying items is refused with a retry
-  // time and writes nothing; a status-only frame (one meta row) still lands.
+  // time and writes nothing; a status-only frame (one row) still lands.
+  // The walk is made of legacy part items, a stored row each: messages
+  // fold into the one content row, so they could never reach a row budget.
   if (BACKEND !== "bun") {
     const c = await req(W1, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: "ses_t44" } })
     const ID = c.json?.id ?? ""
     const S = c.json?.secret ?? ""
-    const chunk = (n, off) => Array.from({ length: n }, (_, i) => ({ type: "message", sessionID: "ses_t44", data: { id: `msg_t44_${off + i}`, type: "user", time: { created: off + i }, text: "t".repeat(20) } }))
+    const chunk = (n, off) => Array.from({ length: n }, (_, i) => ({ type: "part", sessionID: "ses_t44", data: { id: `prt_t44_${off + i}`, messageID: "msg_t44", type: "text", text: "t".repeat(20) } }))
     let refused = -1
     let lastRev = 0
     for (let i = 0; i < 25; i++) {
@@ -700,10 +702,41 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     ok("T44d a status-only frame still lands past the slack", st.status === 200 && st.json?.rev === lastRev + 1, `${st.status} rev ${lastRev} -> ${st.json?.rev}`)
     const more = await req(W1, "POST", `/api/share/${ID}/sync`, { body: { secret: S, data: chunk(5, 9000) } })
     ok("T44e an item frame is still refused after it", more.status === 429 && more.json?.fair === true, String(more.status))
+    // a frame whose items are all stored already writes nothing: it must
+    // not be refused as if it would (a re-attach replays the whole share)
+    const same = await req(W1, "POST", `/api/share/${ID}/sync`, { body: { secret: S, data: chunk(200, 0) } })
+    ok("T44f an identical replay past the fair share is a no-op, not a refusal", same.status === 200 && same.json?.noop === true && same.json?.rev === st.json?.rev, `${same.status} ${JSON.stringify(same.json).slice(0, 140)}`)
     await req(W1, "DELETE", `/api/share/${ID}`, { token: CREATE_TOKEN })
   }
 
-  // T25 — request-size cap: a >8MB sync body is refused BEFORE parsing
+  // T24 - a viewer hears the pause being written, not the one it replaces
+  // (the control row in hand carries the new flag; the stored one does
+  // not yet). Nothing polls any more, so this frame is the page's only
+  // notice while the share sits paused.
+  {
+    const c = await req(W1, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: "ses_t24" } })
+    const ID = c.json?.id ?? ""
+    const v = new WebSocket(`${W1}/api/share/${ID}/ws?paged=1`)
+    const frames = []
+    v.onmessage = (m) => {
+      try { frames.push(JSON.parse(m.data)) } catch {}
+    }
+    await new Promise((resolve, reject) => {
+      v.onopen = () => resolve(undefined)
+      v.onerror = () => reject(new Error("T24 viewer ws failed"))
+      setTimeout(() => reject(new Error("T24 viewer open timeout")), 8000)
+    })
+    await req(W1, "PATCH", `/api/share/${ID}`, { body: { secret: c.json.secret, paused: true } })
+    const paused = await waitFor(() => (frames.some((f) => f.status === "paused") ? frames : undefined), "T24 paused frame", 8000)
+    ok("T24 pausing tells the viewer paused", paused.filter((f) => f.status === "paused").length === 1 && !paused.some((f) => f.status === "live" && f.kind !== "paged"), JSON.stringify(paused.map((f) => [f.kind ?? "full", f.status])))
+    await req(W1, "PATCH", `/api/share/${ID}`, { body: { secret: c.json.secret, paused: false } })
+    const live = await waitFor(() => (frames.some((f) => f.status === "live" && f.kind !== "paged") ? frames : undefined), "T24 live frame", 8000)
+    ok("T24 unpausing tells the viewer live", live.filter((f) => f.status === "live" && f.kind !== "paged").length === 1, JSON.stringify(live.map((f) => [f.kind ?? "full", f.status])))
+    v.close()
+    await req(W1, "DELETE", `/api/share/${ID}`, { token: CREATE_TOKEN })
+  }
+
+  // T25 - request-size cap: a >8MB sync body is refused BEFORE parsing
   // (the engine's HTTP fallback chunks at 4MB; only a hostile/buggy
   // client exceeds 8MB). The route 413s before the share lookup, so a
   // synthetic id works.

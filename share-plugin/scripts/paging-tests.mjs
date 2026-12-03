@@ -298,12 +298,11 @@ try {
     await req(W, "DELETE", `/api/share/${IDR}`, { body: { secret: SECRETR } })
   }
 
-  // ---- P15 the index row follows structure, not every byte ---------------
-  // The worker pays one stored row per index rewrite, so a flush that only
-  // grew a message leaves its index size at the last landed value (inside
-  // the drift bound); the turn-boundary status frame lands the exact size.
-  // Bun keeps exact per-message rows and has no quota to save, so the
-  // lagging assertion is the worker's alone.
+  // ---- P15 the index carries exact sizes ---------------------------------
+  // The content row's window tuple IS the live index entry: a flush that
+  // grows a message shows its exact size at once. (The old per-message
+  // layout could only afford exact sizes at a turn boundary.) Bun keeps
+  // exact per-message rows too.
   {
     const R5 = "ses_pg_idx"
     const created5 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R5 } })
@@ -314,13 +313,13 @@ try {
     const sync5 = (data, status) => req(W, "POST", `/api/share/${ID5}/sync`, { body: { secret: S5, data, ...(status ? { status } : {}) } })
     await sync5([msg5("a".repeat(1000))], "live")
     const b0 = await size5()
+    ok("P15 a new message lands its exact size", b0 === JSON.stringify(msg5("a".repeat(1000))).length, `${b0}`)
     const grown = msg5("a".repeat(3000))
     await sync5([grown])
     const b1 = await size5()
-    ok("P15 a mid-turn growth inside the drift bound leaves the index size as landed", BACKEND !== "wrangler" || b1 === b0, `${b0} -> ${b1}`)
+    ok("P15 a growth lands its exact size at once", b1 === JSON.stringify(grown).length, `${b0} -> ${b1}`)
     await sync5([grown], "completed")
-    const b2 = await size5()
-    ok("P15 a status frame lands the exact size", b2 === JSON.stringify(grown).length && b2 > (BACKEND === "wrangler" ? b1 : b0), `${b2} vs ${JSON.stringify(grown).length}`)
+    ok("P15 a status frame leaves the exact size", (await size5()) === JSON.stringify(grown).length)
     const tooled = msg5("a".repeat(3000), [{ type: "tool", id: "prt_pg_idx", name: "read", state: { status: "completed", input: {}, content: [] } }])
     await sync5([tooled])
     const b3 = await size5()
@@ -328,36 +327,31 @@ try {
     await req(W, "DELETE", `/api/share/${ID5}`, { body: { secret: S5 } })
   }
 
-  // ---- P16 a turn boundary settles once, at its last chunk ---------------
-  // A status rides every chunk of a flush, but only a CHANGE is a
-  // boundary: an unchanged status rewrites no index row, and the plugin's
-  // `settle` mark on a multi-chunk boundary lands the sizes its last
-  // chunk carries. Rows are the worker's bill (a root token reads the
-  // day's count off every ack); Bun keeps exact rows and saves nothing.
+  // ---- P16 a sync costs one row ------------------------------------------
+  // On the worker every persisted sync is ONE row: the content row,
+  // whatever the frame changed (a message, a status, both). Bun keeps
+  // SQLite rows and has no quota to save, so the row assertions are the
+  // worker's alone (a root token reads the day's count off every ack).
   {
-    const R6 = "ses_pg_settle"
+    const R6 = "ses_pg_onerow"
     const created6 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R6 } })
     const ID6 = created6.json?.id ?? ""
     const S6 = created6.json?.secret ?? ""
-    const msg6 = (text) => ({ type: "message", sessionID: R6, data: { id: "msg_pg_settle_1", type: "assistant", time: { created: 1 }, content: [{ type: "text", text }] } })
-    const size6 = async () => ((await req(W, "GET", `/api/share/${ID6}/data?paged=1&budget=first`)).json?.index?.messages?.[R6] ?? []).find((t) => t[0] === "msg_pg_settle_1")?.[2]
+    const msg6 = (text) => ({ type: "message", sessionID: R6, data: { id: "msg_pg_onerow_1", type: "assistant", time: { created: 1 }, content: [{ type: "text", text }] } })
+    const size6 = async () => ((await req(W, "GET", `/api/share/${ID6}/data?paged=1&budget=first`)).json?.index?.messages?.[R6] ?? []).find((t) => t[0] === "msg_pg_onerow_1")?.[2]
     const sync6 = (text, extra = {}) => req(W, "POST", `/api/share/${ID6}/sync`, { token: CREATE_TOKEN, body: { data: [msg6(text)], ...extra } })
     const rowsOf = (r) => r.json?.gov?.rows
     const wrangler = BACKEND === "wrangler"
     const a = await sync6("a".repeat(1000), { status: "live" })
-    const s0 = await size6()
-    ok("P16 a new message lands its exact size", s0 === JSON.stringify(msg6("a".repeat(1000))).length, `${s0}`)
-    ok("P16 a first write is item + index + meta (3 rows)", !wrangler || rowsOf(a) === 3, `${rowsOf(a)}`)
+    ok("P16 a first sync is one row", !wrangler || rowsOf(a) === 1, `${rowsOf(a)}`)
     const b = await sync6("a".repeat(3000))
-    ok("P16 growth inside the drift bound writes no index row", !wrangler || rowsOf(b) === 5, `${rowsOf(b)}`)
-    const c = await sync6("a".repeat(5000), { status: "live", settle: true })
-    const s1 = await size6()
-    ok("P16 the settle mark lands the exact size", s1 === JSON.stringify(msg6("a".repeat(5000))).length, `${s1} vs ${JSON.stringify(msg6("a".repeat(5000))).length} ack=${JSON.stringify(c.json?.gov)}`)
-    ok("P16 the settle mark costs item + index + meta", !wrangler || rowsOf(c) === 8, `${rowsOf(c)}`)
+    ok("P16 a growth sync is one row, exact size at once", (!wrangler || rowsOf(b) === 2) && (await size6()) === JSON.stringify(msg6("a".repeat(3000))).length, `${rowsOf(b)}`)
+    const c = await sync6("a".repeat(5000), { status: "live" })
+    ok("P16 a growth with an unchanged status is one row", (!wrangler || rowsOf(c) === 3) && (await size6()) === JSON.stringify(msg6("a".repeat(5000))).length, `${rowsOf(c)}`)
     const d = await sync6("a".repeat(7000), { status: "live" })
-    ok("P16 an unchanged status settles nothing", (!wrangler || rowsOf(d) === 10) && (wrangler ? (await size6()) === s1 : true), `${rowsOf(d)}`)
+    ok("P16 the next growth is one row", (!wrangler || rowsOf(d) === 4) && (await size6()) === JSON.stringify(msg6("a".repeat(7000))).length, `${rowsOf(d)}`)
     const e = await sync6("a".repeat(9000), { status: "completed" })
-    ok("P16 a status change settles", (!wrangler || rowsOf(e) === 13) && (await size6()) === JSON.stringify(msg6("a".repeat(9000))).length, `${rowsOf(e)}`)
+    ok("P16 a status change rides the same row", (!wrangler || rowsOf(e) === 5) && (await size6()) === JSON.stringify(msg6("a".repeat(9000))).length && e.json?.status === "completed", `${rowsOf(e)}`)
     await req(W, "DELETE", `/api/share/${ID6}`, { body: { secret: S6 } })
   }
 
@@ -376,28 +370,77 @@ try {
     const rows7 = (r) => r.json?.gov?.rows
     const wrangler = BACKEND === "wrangler"
     const a = await sync7([msg7(1, "x"), msg7(2, "y")], { status: "live" })
-    ok("P17 a first write is two items + index + meta", !wrangler || rows7(a) === 4, `${rows7(a)}`)
+    ok("P17 a first write is one row", !wrangler || rows7(a) === 1, `${rows7(a)}`)
     const b = await sync7([msg7(1, "x"), msg7(2, "y")])
     ok("P17 an identical re-sync is a no-op (no rev, no row)", b.json?.noop === true && b.json?.rev === a.json?.rev && (!wrangler || rows7(b) === rows7(a)), `${JSON.stringify(b.json)}`)
     const c = await sync7([msg7(1, "x"), msg7(2, "z")])
-    ok("P17 one changed item among identical ones costs item + meta", c.json?.rev === a.json?.rev + 1 && (!wrangler || rows7(c) === rows7(a) + 2), `${JSON.stringify(c.json?.gov)} rev ${c.json?.rev}`)
+    ok("P17 one changed item among identical ones costs one row", c.json?.rev === a.json?.rev + 1 && (!wrangler || rows7(c) === rows7(a) + 1), `${JSON.stringify(c.json?.gov)} rev ${c.json?.rev}`)
     const sess = (updated) => ({ type: "session", sessionID: R7, data: { id: R7, title: "t", time: { created: 1, updated } } })
     const d = await sync7([sess(1)])
-    ok("P17 a session item lands once (item + meta)", d.json?.rev === c.json?.rev + 1 && (!wrangler || rows7(d) === rows7(c) + 2), `${JSON.stringify(d.json?.gov)}`)
+    ok("P17 a session item lands once (its own row, the control row's summary, the content row)", d.json?.rev === c.json?.rev + 1 && (!wrangler || rows7(d) === rows7(c) + 3), `${JSON.stringify(d.json?.gov)}`)
     const e = await sync7([sess(2)])
     ok("P17 a session item whose time.updated alone moved is a no-op", e.json?.noop === true && e.json?.rev === d.json?.rev, `${JSON.stringify(e.json)}`)
     const f = await sync7([], { status: "live" })
     ok("P17 an unchanged status frame is a no-op", f.json?.noop === true && f.json?.rev === d.json?.rev, `${JSON.stringify(f.json)}`)
     const g = await sync7([{ ...msg7(2, "z"), del: true }])
-    ok("P17 a delete lands (marker + index + meta)", g.json?.rev === d.json?.rev + 1 && (!wrangler || rows7(g) === rows7(d) + 3), `${JSON.stringify(g.json?.gov)}`)
+    ok("P17 a delete lands on the content row alone", g.json?.rev === d.json?.rev + 1 && (!wrangler || rows7(g) === rows7(d) + 1), `${JSON.stringify(g.json?.gov)}`)
     const h = await sync7([msg7(2, "z")])
-    ok("P17 a stale replay of a deleted message stays dead", h.json?.noop === true && h.json?.rev === g.json?.rev, `${JSON.stringify(h.json)}`)
+    ok("P17 a stale replay of the deleted message stays dead", h.json?.noop === true && h.json?.rev === g.json?.rev, `${JSON.stringify(h.json)}`)
     const i2 = await sync7([{ ...msg7(2, "z"), del: true }])
     ok("P17 the same tombstone again is a no-op", i2.json?.noop === true && i2.json?.rev === g.json?.rev, `${JSON.stringify(i2.json)}`)
     const page = await req(W, "GET", `/api/share/${ID7}/data?paged=1&budget=first`)
     const ids = (page.json?.index?.messages?.[R7] ?? []).map((t) => t[0])
     ok("P17 the index keeps the live message and drops the deleted one", ids.includes("msg_pg_noop_1") && !ids.includes("msg_pg_noop_2"), `${ids}`)
+    const since = await req(W, "GET", `/api/share/${ID7}/data?since=${g.json.rev - 1}`)
+    const tombs = (since.json?.data ?? []).filter((i) => i.del).map((i) => i.data?.id)
+    ok("P17 a catch-up since before the delete carries the tombstone", tombs.includes("msg_pg_noop_2"), `${JSON.stringify(tombs)}`)
     await req(W, "DELETE", `/api/share/${ID7}`, { body: { secret: S7 } })
+  }
+
+  // ---- P19 ids are plain-object keys on the content row --------------
+  // A message or session id that collides with Object.prototype
+  // (constructor, toString, __proto__) would be read as something it is
+  // not. opencode mints ids with a prefix; anything else is refused.
+  {
+    const R8 = "ses_pg_ids"
+    const created8 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R8 } })
+    const ID8 = created8.json?.id ?? ""
+    const S8 = created8.json?.secret ?? ""
+    const sync8 = (data, extra = {}) => req(W, "POST", `/api/share/${ID8}/sync`, { body: { secret: S8, data, ...extra } })
+    const bad1 = await sync8([{ type: "message", sessionID: R8, data: { id: "constructor", type: "user", time: { created: 1 }, text: "x" } }])
+    ok("P19 a message id named like an Object.prototype member is refused", bad1.status === 400, String(bad1.status))
+    const bad2 = await sync8([{ type: "session", sessionID: "__proto__", data: { id: "__proto__", title: "t" } }])
+    ok("P19 a session id named like one is refused", bad2.status === 400, String(bad2.status))
+    const badCreate = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: "toString" } })
+    ok("P19 a share cannot be created for such a session", badCreate.json?.ok !== true, JSON.stringify(badCreate.json))
+    const good = await sync8([{ type: "message", sessionID: R8, data: { id: "msg_pg_ids_1", type: "user", time: { created: 1 }, text: "fine" } }])
+    ok("P19 the share still takes a normal frame afterwards", good.status === 200 && good.json?.ok === true, `${good.status}`)
+    await req(W, "DELETE", `/api/share/${ID8}`, { body: { secret: S8 } })
+  }
+
+  // ---- P20 the read side refuses the same names ---------------------------
+  // A session name is a key of plain-object maps on the content row: one
+  // that collides with Object.prototype used to answer 500. It is a read
+  // parameter anyone can send.
+  {
+    const R9 = "ses_pg_read"
+    const created9 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R9 } })
+    const ID9 = created9.json?.id ?? ""
+    const S9 = created9.json?.secret ?? ""
+    await req(W, "POST", `/api/share/${ID9}/sync`, { body: { secret: S9, data: [{ type: "message", sessionID: R9, data: { id: "msg_pg_read_1", type: "user", time: { created: 1 }, text: "x" } }] } })
+    const bad = await req(W, "GET", `/api/share/${ID9}/data?paged=1&session=constructor`)
+    ok("P20 a prototype-named session on a paged read is refused, not a crash", bad.status === 400, `${bad.status} ${JSON.stringify(bad.json).slice(0, 100)}`)
+    const still = await req(W, "GET", `/api/share/${ID9}/data?paged=1&budget=first`)
+    ok("P20 the share still reads", still.status === 200 && (still.json?.index?.messages?.[R9] ?? []).length === 1, `${still.status}`)
+    // a delete that names no session can only be placed for a message the
+    // window knows (the plugin always names it)
+    // (the worker alone: its content row is keyed by plain objects, the
+    // Bun server's tables are not)
+    const bare = BACKEND === "bun" ? { status: 400 } : await req(W, "POST", `/api/share/${ID9}/sync`, { body: { secret: S9, data: [{ type: "message", data: { id: "msg_never_seen" }, del: true }] } })
+    ok("P21 a session-less delete of a message the share never saw is refused", bare.status === 400, `${bare.status} ${JSON.stringify(bare.json ?? {}).slice(0, 100)}`)
+    const named = await req(W, "POST", `/api/share/${ID9}/sync`, { body: { secret: S9, data: [{ type: "message", sessionID: R9, data: { id: "msg_pg_read_1" }, del: true }] } })
+    ok("P21 the same delete with its session lands", named.status === 200 && named.json?.rev > 0, `${named.status}`)
+    await req(W, "DELETE", `/api/share/${ID9}`, { body: { secret: S9 } })
   }
 
   // ---- P18 HTTP syncs through the frame chain ---------------------------

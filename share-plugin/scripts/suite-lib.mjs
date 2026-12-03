@@ -318,9 +318,12 @@ async function startWorker(suiteDir, opts = {}) {
     const assetsDir = writeViewerStub(join(suiteDir, "assets"))
     const configPath = join(suiteDir, opts.configSuffix ? `wrangler.suite.${opts.configSuffix}.toml` : "wrangler.suite.toml")
     const original = readFileSync(join(dirname(ROOT), "share-worker", "wrangler.toml"), "utf8")
+    // `opts.main` runs another entry point (the migration suite boots the
+    // previous layout's worker against the same persisted state)
+    const main = (opts.main ? opts.main : join(dirname(ROOT), "share-worker", "worker.js")).replace(/\\/g, "/")
     const config = original
       .replace('name = "openshare-worker"', 'name = "openshare-worker-suite"')
-      .replace('main = "worker.js"', `main = ${JSON.stringify(join(dirname(ROOT), "share-worker", "worker.js").replace(/\\/g, "/"))}`)
+      .replace('main = "worker.js"', `main = ${JSON.stringify(main)}`)
       .replace(/directory = "\.\.\/share-viewer\/dist"/, `directory = ${JSON.stringify(assetsDir.replace(/\\/g, "/"))}`)
     writeFileSync(configPath, config)
 

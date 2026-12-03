@@ -667,6 +667,14 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   if (!(body.data ?? []).length && !body.status) {
     return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
   }
+  // ids are keys of plain objects on the worker's content row: a name
+  // that collides with Object.prototype would be read as something it is
+  // not. Refused here too, so both backends keep one contract.
+  const unsafeId = (s: unknown) => s !== undefined && (typeof s !== "string" || !s || s in Object.prototype)
+  for (const raw of body.data ?? []) {
+    const it = raw as { sessionID?: unknown; data?: { id?: unknown } }
+    if (unsafeId(it?.data?.id) || unsafeId(it?.sessionID)) return { status: 400, body: { ok: false, error: "invalid id" } }
+  }
   const rev = share.rev + 1
   const batch: unknown[] = []
   let wrote = 0
@@ -1260,7 +1268,11 @@ async function httpHandler(req: Request): Promise<Response> {
       const at = atRaw === null ? null : Number(atRaw)
       const forward = params.get("dir") === "after"
       // the root session unless a subagent page asks for its own
-      const sid = params.get("session") || share.sessionID
+      // worker parity: a session name that collides with Object.prototype is
+  // refused on read (it is a key of plain-object maps over there)
+  const askedSid = params.get("session")
+  if (askedSid !== null && (!askedSid || askedSid.length > 256 || askedSid in Object.prototype)) return json(400, { error: "invalid session" })
+  const sid = askedSid || share.sessionID
       const from = at !== null && Number.isFinite(at) ? Math.max(1, Math.min(at, messageIndex(share, sid).length || 1)) : Number.isFinite(cursor) ? cursor : null
       const body = messagePage(share, sid, from, forward, pageBudget(params.get("budget")))
       const payload: Record<string, unknown> = {
@@ -1486,7 +1498,7 @@ async function resolveIdentity(req: Request, body: { secret?: string }): Promise
 }
 
 async function httpCreate(body: Record<string, unknown>, ownerId: string | null, ttlMax: number, ownerDefault = 0, tokenId: string | null = null, setA: Partial<TokenSet> | null = null): Promise<Response> {
-  if (!body.sessionID || typeof body.sessionID !== "string") return json(400, { error: "sessionID required" })
+  if (!body.sessionID || typeof body.sessionID !== "string" || body.sessionID in Object.prototype) return json(400, { error: "sessionID required" })
   // B4 Class A: the token's provisioned set overrides client values
   if (setA) {
     if (setA.authLogin !== undefined) { body.authLogin = setA.authLogin; body.authPassword = setA.authPassword ?? "" }
@@ -2139,7 +2151,7 @@ function pluginGone(shareId: string, except: Bun.WebSocket<WsData>) {
 async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Frame, send: (obj: unknown) => void) {
   if (frame.create) {
     const createBody = frame.create as Record<string, unknown>
-    if (typeof createBody.sessionID !== "string" || !createBody.sessionID) return send({ op: "init", ok: false, error: "sessionID required" })
+    if (typeof createBody.sessionID !== "string" || !createBody.sessionID || createBody.sessionID in Object.prototype) return send({ op: "init", ok: false, error: "sessionID required" })
     // the id is the plugin's choice: a taken id is a collision, never a
     // re-initialize over stored items
     if (q.share(data.shareId)) {

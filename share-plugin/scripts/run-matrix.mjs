@@ -57,6 +57,11 @@ const ALL = [
   suite("paging-tests", 9150, false),
   // no ports at all: the pure in-process blocks
   suite("unit-tests", 9170, false),
+  // the content-row store against an in-memory storage with rollback
+  suite("store-tests", 9171, false),
+  // two wrangler boots (the previous layout's worker, then the current
+  // one) against one persisted state: the full tier only
+  suite("migration-tests", 9172, false),
 ]
 
 // Tiers. `fast` is the dev loop (`npm test`): everything that needs a
@@ -66,8 +71,8 @@ const ALL = [
 // `serve` is the rest of the real-host coverage, on demand. No argument
 // is the full matrix on wrangler, the production runtime.
 const TIERS = {
-  fast: ["unit-tests", "index-tests", "paging-tests", "auth-tests", "v2-mock-tests", "manual-core"],
-  quick: ["unit-tests", "manual-core", "regression-tests", "tui-flow-tests", "v2-mock-tests", "auth-tests", "index-tests", "paging-tests"],
+  fast: ["unit-tests", "store-tests", "index-tests", "paging-tests", "auth-tests", "v2-mock-tests", "manual-core"],
+  quick: ["unit-tests", "store-tests", "manual-core", "regression-tests", "tui-flow-tests", "v2-mock-tests", "auth-tests", "index-tests", "paging-tests"],
   serve: ["manual-allmode", "manual-engine1", "manual-engine2", "fanout-tests", "tui-flow-tests", "regression-tests", "enroll-a", "enroll-b", "enroll-public"],
 }
 const args = process.argv.slice(2)

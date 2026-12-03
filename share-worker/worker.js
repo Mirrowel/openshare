@@ -192,6 +192,7 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
+import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes } from "./store.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
 
@@ -496,7 +497,7 @@ export default {
         const ident = await resolveIdentity(env, req, body)
         const r = await shareStub(env, id).fetch("https://do/sync", {
           method: "POST",
-          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status, ...(body.settle === true ? { settle: true } : {}) }),
+          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status }),
         })
         return json(r.status, await r.json())
       }
@@ -643,6 +644,14 @@ function bearer(req) {
   return req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? ""
 }
 
+class FairRefusal extends Error {}
+
+/** An id that must never become a key of a plain-object map or be looked
+ * up in one: absent ids are fine, anything but a non-empty string that is
+ * not an Object.prototype member is not. opencode mints ids with a prefix;
+ * this is the trust boundary for everything else. */
+const unsafeId = (s) => s !== undefined && (typeof s !== "string" || !s || s in Object.prototype)
+
 /** Presentation status at every read boundary: a paused share reports
  * "paused" as its own state (freeze-parity, self-served) instead of a
  * live share with a hidden flag. The STORED status stays untouched, so
@@ -651,6 +660,10 @@ function bearer(req) {
 function displayStatus(meta) {
   return meta.paused && meta.status === "live" ? "paused" : meta.status
 }
+
+/** The content row's scalar fields (see ShareDO.load). */
+const HOT_FIELDS = ["rev", "status", "lastActive", "pluginSeen", "govDay", "govRows", "govReqs", "govHintMs", "govF", "govNorm", "govAt", "govRegAt"]
+const hotOf = (meta) => Object.fromEntries(HOT_FIELDS.map((k) => [k, meta[k]]))
 
 function cookieToken(req, shareId) {
   const raw = req.headers.get("cookie") ?? ""
@@ -957,6 +970,34 @@ export class ShareDO {
     return run
   }
 
+  /** Run a handler on the frame chain unless the call already comes from
+   * inside it (the socket handlers' own internal fetches carry the
+   * marker: the chain is not re-entrant). */
+  serialized(req, fn) {
+    return req.headers.get("x-osh-chain") === "1" ? fn() : this.enqueue(fn)
+  }
+
+  /** The share's two rows for one request: `meta` is the control row
+   * (auth, pause, title, TTL, private facts, summaries) with its many
+   * writers; `live` is the content row (rev, status, presence, the
+   * governor, the message window and the row lists) that only the frame
+   * chain writes, so a sync costs one row and no control writer can
+   * touch content. `meta` comes back projected: the content row's scalar
+   * fields on top, so every reader keeps one shape. A share never
+   * written since the content row existed has none and still carries
+   * those fields itself. */
+  async load() {
+    const got = await this.state.storage.get(["meta", "live"])
+    const control = got.get("meta")
+    if (!control) return { meta: null, control: null, live: undefined }
+    const live = got.get("live")
+    if (!live || live.layout !== LAYOUT) return { meta: control, control, live: undefined }
+    const meta = { ...control }
+    for (const k of HOT_FIELDS) meta[k] = live[k]
+    return { meta, control, live }
+  }
+
+
   // ---- plugin socket ------------------------------------------------------
   // The plugin talks to the share's own object: a sync is one inbound
   // message (billed 1/20 of a request) instead of a forwarded request,
@@ -1077,8 +1118,8 @@ export class ShareDO {
    * writes anything; the next apply does. */
   async handshakeGov() {
     const now = Date.now()
-    const meta = (await this.state.storage.get("meta")) ?? {}
-    const state = restoreGovern(meta, Math.floor(now / DAY_MS), now)
+    const { meta } = await this.load()
+    const state = restoreGovern(meta ?? {}, Math.floor(now / DAY_MS), now)
     if (!this.advice || now - this.advice.at > PACE_ADVICE_TTL_MS) {
       let n = 1
       try {
@@ -1272,13 +1313,15 @@ export class ShareDO {
       return
     }
     if (frame.op === "sync") {
-      const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status, settle: frame.settle === true })
+      const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
       // echo the client frame seq: the plugin tracks pending per-chunk
       // and clears exactly what was acked
       return send({ op: out.ok ? "ack" : "nack", ...out, seq: frame.seq })
     }
     if (frame.op === "delete") {
-      await this.fetch(new Request("https://do/remove", { method: "POST", body: JSON.stringify({ ...st.ident, viaSocket: true }) }))
+      // this socket handler already runs inside the frame chain: the
+      // marker lets the removal run there directly
+      await this.fetch(new Request("https://do/remove", { method: "POST", headers: { "x-osh-chain": "1" }, body: JSON.stringify({ ...st.ident, viaSocket: true }) }))
       st.a = 0
       this.saveState(ws, st)
       return send({ op: "deleted" })
@@ -1422,17 +1465,16 @@ export class ShareDO {
     // the hashing awaited: a create for the same id may have landed since
     // the first check (a retried handshake, or the REST create route)
     if (await this.state.storage.get("meta")) return { ok: false, error: "share exists" }
-    await this.state.storage.put("meta", {
+    if (typeof body.sessionID !== "string" || !body.sessionID || body.sessionID.length > 256 || body.sessionID in Object.prototype) return { ok: false, error: "invalid session id" }
+    const live = newLive({ rev: 0, status: "live", lastActive: now, pluginSeen: now })
+    await this.state.storage.transaction(async (tx) => {
+    await tx.put("meta", {
       secret,
       sessionID: body.sessionID,
       // sticky custom title: survives session renames once set ("" unset)
       title: typeof body.title === "string" && body.title ? body.title.slice(0, 300) : undefined,
       ttlHours: Number(body.ttlHours) > 0 ? Math.floor(Number(body.ttlHours)) : 90 * 24,
       createdAt: now,
-      lastActive: now,
-      pluginSeen: now,
-      rev: 0,
-      status: "live",
       ownerId: body.ownerId ?? null,
       frozen: false,
       paused: body.paused === true ? true : undefined,
@@ -1444,6 +1486,9 @@ export class ShareDO {
       custom: body.custom && typeof body.custom === "object" ? body.custom : {},
       tokens: [],
       attempts: { ips: {}, total: 0, lockUntil: 0 },
+    })
+    // rev, status and presence live on the content row from the start
+    await tx.put("live", live)
     })
     try {
       // record rides in KV key METADATA - list() returns it inline, so
@@ -1510,24 +1555,36 @@ export class ShareDO {
     // explicit per-session TTL override (clamped by the caller against
     // server + token caps): rebase the sweeper deadline. Shortening can
     // legitimately end an old page at once - that is the owner's ask.
+    let ttlChanged = false
     if (Number.isFinite(Number(body.ttlHours)) && Number(body.ttlHours) > 0 && Math.floor(Number(body.ttlHours)) !== fresh.ttlHours) {
       fresh.ttlHours = Math.floor(Number(body.ttlHours))
+      ttlChanged = true
       console.log("[attach] ttl updated to", fresh.ttlHours, "hours")
     }
     const now = Date.now()
-    fresh.pluginSeen = now
-    // attach = the plugin is actively here: keep TTL from expiring a
-    // share out from under a live (if quiet) session, and keep the
-    // presence-staleness check (stalePresence) honest across quiet turns
-    fresh.lastActive = now
+    // presence and the TTL clock live on the content row (written only on
+    // the frame chain, which this attach runs on); the control row is
+    // rewritten only when the attach actually changed it
+    const live = await this.state.storage.get("live")
+    const controlChanged = authChanged || ttlChanged
+    if (live && live.layout === LAYOUT) {
+      const work = forkLive(live)
+      work.pluginSeen = now
+      work.lastActive = now
+      await this.state.storage.put("live", work)
+    } else {
+      fresh.pluginSeen = now
+      fresh.lastActive = now
+    }
+    if (controlChanged || !(live && live.layout === LAYOUT)) await this.state.storage.put("meta", fresh)
+    const view = live && live.layout === LAYOUT ? { ...fresh, ...live, pluginSeen: now, lastActive: now } : fresh
     this.setGate(fresh)
-    await this.state.storage.put("meta", fresh)
     // `auth` reports the RESOLVED gate state so the plugin can tell a
     // half-pair no-op from a live gate (B2: ack-level gate assurance).
     return {
       ok: true,
-      rev: fresh.rev ?? 0,
-      status: displayStatus(fresh),
+      rev: view.rev ?? 0,
+      status: displayStatus(view),
       sessionID: fresh.sessionID,
       auth: !!fresh.auth,
       // the server is the source of truth for the pause gate: the plugin
@@ -1556,31 +1613,75 @@ export class ShareDO {
   // All items in storage, migrating a legacy single-blob share on first
   // touch. DO requests are serialized by input gates, so the read-shard-
   // write-delete migration can't interleave with a concurrent apply.
-  async loadItems() {
-    const legacy = await this.state.storage.get("items")
-    if (legacy !== undefined) {
-      const map = new Map()
-      for (const [k, v] of Object.entries(legacy)) map.set("i:" + k, v)
-      await putBatched(this.state.storage, map)
-      await this.state.storage.delete("items")
-    }
-    // unwrap the {r, i} / {d, i} storage envelope: full renders see live
-    // items only — delete markers are invisible here and re-emitted as
-    // tombstones by the delta reader. Bare values are pre-envelope items
-    // (legacy migration) and pass through.
-    const out = []
-    for (const v of await this.listPrefix("i:")) {
-      if (v && typeof v === "object" && v.d === 1) continue
-      if (v && typeof v === "object" && v.i !== undefined && v.r !== undefined) out.push(v.i)
-      else out.push(v)
+  // `live` (the content row) selects the layout: with it, message bodies
+  // come from the window and the frozen rows and `i:` holds skeleton and
+  // part rows only.
+  async loadItems(live) {
+    // the oldest layout becomes keyed rows before anything is listed
+    if (!live) await this.migrateBlobOnRead()
+    let out
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const got = live ? await fullMessages(this.state.storage, live) : { items: [], missing: 0 }
+      // unwrap the {r, i} / {d, i} storage envelope: full renders see live
+      // items only — delete markers are invisible here and re-emitted as
+      // tombstones by the delta reader. Bare values are pre-envelope items
+      // (legacy migration) and pass through. On the content row's layout
+      // the message bodies come from the store, and an `i:message/` row
+      // (one a racing read-path migration left behind) is not an item.
+      out = [...got.items]
+      let cursor
+      do {
+        const page = await this.state.storage.list({ prefix: "i:", cursor })
+        for (const [k, v] of page) {
+          if (live && k.startsWith("i:message/")) continue
+          if (v && typeof v === "object" && v.d === 1) continue
+          if (v && typeof v === "object" && v.i !== undefined && v.r !== undefined) out.push(v.i)
+          else out.push(v)
+        }
+        const complete = page.listComplete ?? page.list_complete
+        cursor = complete ? undefined : page.cursor
+      } while (cursor)
+      if (!live || !got.missing) break
+      // a seal rewrote a row between the hot-row read and the row reads:
+      // once more, against the content row as it is now
+      const fresh = await this.state.storage.get("live")
+      if (!fresh || fresh.rev === live.rev) break
+      live = fresh
     }
     return out
   }
 
-  /** Build one session's message index from storage without holding the
-   * bodies: each 128-key page is reduced to summary tuples and released
-   * before the next is read, so peak memory is one page whatever the
-   * session size. The result is persisted under its index key. */
+  /** The oldest layout (one `items` blob) still becomes keyed rows on a
+   * whole-share read, as it always did, but on the frame chain and in
+   * one transaction: a share whose first sync is migrating it to the
+   * content row at the same time must not be written twice. */
+  async migrateBlobOnRead() {
+    await this.enqueue(() =>
+      this.state.storage.transaction(async (tx) => {
+        const legacy = await tx.get("items")
+        if (legacy === undefined) return
+        const live = await tx.get("live")
+        if (live && live.layout === LAYOUT) {
+          await tx.delete("items") // the sync's migration left nothing to move
+          return
+        }
+        for (const [k, v] of Object.entries(legacy)) await tx.put("i:" + k, v)
+        await tx.delete("items")
+        // a paged read that ran before this saw no message rows and may
+        // have marked an empty index as built: it rebuilds from the rows
+        const stale = []
+        let cursor
+        do {
+          const page = await tx.list({ prefix: "idx:", cursor })
+          for (const k of page.keys()) stale.push(k)
+          const complete = page.listComplete ?? page.list_complete
+          cursor = complete ? undefined : page.cursor
+        } while (cursor)
+        await tx.delete(["idxbuilt", ...stale])
+      }),
+    )
+  }
+
   /** Build every session's index from the message rows, in bounded
    * storage pages, and write them. `onRows` hears how many rows the
    * build wrote, for the governor's count. `onlySid` writes just that
@@ -1607,15 +1708,18 @@ export class ShareDO {
     return indexes[sid] ?? []
   }
 
-  /** The message index for a session, built on first touch from the item
-   * rows (bounded storage pages, no bodies held at once). The share's
+  /** The message index for a session. With the content row (`live`) it
+   * is the merged view of the index buckets and the window, always
+   * current. On the old layout it is built on first touch from the item
+   * rows (bounded storage pages, no bodies held at once); the share's
    * marker holds the index shape it was built under: at the current shape
    * nothing is ever re-scanned, so a session with no index of its own
    * simply has no messages (or is not a session of this share at all) and
    * an anonymous `session=` for an unknown id costs one storage read. A
    * share marked under an older shape (a slot that did not exist yet) is
    * rebuilt exactly once. */
-  async indexFor(sid) {
+  async indexFor(sid, live) {
+    if (live) return (await sessionIndex(this.state.storage, live, sid)).tuples
     const list = await this.state.storage.get(indexKey(sid))
     const built = await this.state.storage.get(INDEX_BUILT)
     if (built === INDEX_SCHEMA) return list ?? []
@@ -1624,12 +1728,13 @@ export class ShareDO {
     return fresh
   }
 
-  /** Every message of EVERY session, by the indexes alone. The share's
-   * indexes are built first: a share that was never read through the
-   * index has none, and a sum of nothing let the whole-share render the
-   * ceiling exists to prevent (a small root with a large child passed a
-   * root-only sum the same way). */
-  async wholeShareBytes(rootSid) {
+  /** Every message of EVERY session, by the content row or by the old
+   * indexes alone. The old-layout share's indexes are built first: a
+   * share that was never read through the index has none, and a sum of
+   * nothing let the whole-share render the ceiling exists to prevent (a
+   * small root with a large child passed a root-only sum the same way). */
+  async wholeShareBytes(live, rootSid) {
+    if (live) return liveMessageBytes(live)
     await this.indexFor(rootSid)
     let total = 0
     let cursor
@@ -1646,9 +1751,36 @@ export class ShareDO {
    * position the previous page started at (pages walk newest to oldest);
    * with `forward` it is the position the previous page ended at and the
    * page runs toward newer messages (the gap a seek jumped over).
-   * Bodies are fetched per page in bounded key batches. */
-  async messagePage(meta, sid, cursor, forward = false, budget = pageBudget()) {
-    const list = await this.indexFor(sid)
+   * Bodies are fetched per page in bounded key batches. A body its
+   * locator names but a concurrent seal has already moved is re-read
+   * once against the new content row, never dropped silently. */
+  async messagePage(meta, live, sid, cursor, forward = false, budget = pageBudget()) {
+    let list
+    if (live) {
+      // the page is cut from ONE hot-row snapshot; a seal that moves a
+      // row while the bodies are read is answered by cutting the page
+      // once more against the content row that moved it (tuples, cursor
+      // and total together, so the next page neither skips nor repeats a
+      // row)
+      let last = { items: [], cursor: null, total: 0 }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const idx = await sessionIndex(this.state.storage, live, sid)
+        list = idx.tuples
+        const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
+        if (!page) return { items: [], cursor: null, total: list.length }
+        const got = await bodiesFor(this.state.storage, live, sid, page.tuples, idx)
+        last = { items: redactItems(got.items, meta.private), cursor: page.cursor, total: list.length }
+        if (!got.missing) return last
+        const fresh = await this.state.storage.get("live")
+        if (!fresh || fresh.rev === live.rev) return last
+        live = fresh
+      }
+      // still losing rows to seals: what the page has, with its cursor, is
+      // better than an end-of-list the viewer would believe
+      return last
+    }
+    // an older layout: the bodies are the per-message rows the index names
+    list = await this.indexFor(sid)
     const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
     if (!page) return { items: [], cursor: null, total: list.length }
     const items = []
@@ -1663,6 +1795,104 @@ export class ShareDO {
       }
     }
     return { items: redactItems(items, meta.private), cursor: page.cursor, total: list.length }
+  }
+
+  /** The share's current rev, from whichever row carries it. */
+  async currentRev() {
+    const got = await this.state.storage.get(["meta", "live"])
+    const live = got.get("live")
+    if (live && live.layout === LAYOUT) return live.rev ?? 0
+    return got.get("meta")?.rev ?? 0
+  }
+
+  /** A viewer's first frame, built against the share as it is NOW. The
+   * frame comes from one hot-row snapshot; when a sync lands while it is
+   * built, it is built once more (bounded), so no commit can fall between
+   * the snapshot and the frame. Returns null for a share that is gone. */
+  async stableFirstFrame(url) {
+    let out = null
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { meta, live } = await this.load()
+      if (!meta) return null
+      out = { frame: await this.firstFrame(url, meta, live), rev: meta.rev ?? 0 }
+      if ((await this.currentRev()) === out.rev) return out
+    }
+    return out
+  }
+
+  /** The first frame's handshake. Cases (delta frames only for clients
+   * that ANNOUNCED capability - an old cached bundle treats any non-empty
+   * first frame as the full set and would prune everything not in a
+   * delta):
+   *   since === rev  -> empty frame (nothing changed)
+   *   since < rev, delta=1 -> DELTA frame (only items touched since,
+   *                   tombstone markers re-emitted) - a reconnect no
+   *                   longer re-transfers the whole share and re-folds
+   *                   every item viewer-side
+   *   else (no delta, or since > rev) -> FULL frame - since > rev means
+   *                   the server rewound/recreated and the viewer MUST
+   *                   prune what no longer exists */
+  async firstFrame(url, meta, live) {
+    const sinceRaw = url.searchParams.get("since")
+    const since = sinceRaw === null ? NaN : Number(sinceRaw)
+    const wantsDelta = url.searchParams.get("delta") === "1"
+    const rev = meta.rev ?? 0
+    const withPrivate = (prefix, itemsJson) => (meta.auth ? `${prefix},"private":${JSON.stringify(meta.private ?? {})},"items":${itemsJson}}` : `${prefix},"items":${itemsJson}}`)
+    const prefix = `{"op":"frame",${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"status":${JSON.stringify(displayStatus(meta))},"rev":${rev}`
+    if (Number.isFinite(since) && since === rev) {
+      return `${prefix},"items":[]}`
+    }
+    // the viewer missed more than one response can carry: its catch-up
+    // falls back to the paged boot below (and its fetch to a reload), so
+    // a share past the single-response ceiling stays reachable
+    const overBudget = wantsDelta && Number.isFinite(since) && since >= 0 && since < rev && (await this.deltaWithin(since, live)) === null
+    if (wantsDelta && Number.isFinite(since) && since >= 0 && since < rev && !overBudget) {
+      return `${prefix},"items":${JSON.stringify(redactItems(await this.itemsSince(since, live), meta.private))},"kind":"delta"}`
+    }
+    if (url.searchParams.get("paged") === "1") {
+      // paged first frame: the skeleton, the message index and the
+      // newest body page; the viewer fetches older pages over HTTP.
+      // A gated share reaching here is authenticated, so the private
+      // block rides along.
+      const sid = meta.sessionID ?? ""
+      // the oldest layout becomes keyed rows before the index is built
+      if (!live) await this.migrateBlobOnRead()
+      const body = await this.messagePage(meta, live, sid, null, false, pageBudget("first"))
+      const skeleton = await this.skeletonItems(meta)
+      // every session's index rides the first frame: subagent pages
+      // page their own session without a second handshake (capped:
+      // an absent index reads as "never fetched" viewer-side)
+      const indexes = {}
+      {
+        const rootIdx = unsafeId(sid) ? [] : (await this.indexFor(sid, live)) ?? []
+        indexes[sid] = rootIdx
+        let tuples = rootIdx.length
+        for (const it of skeleton) {
+          const s = it.type === "session" ? (it.data?.id ?? "") : ""
+          if (!s || Object.hasOwn(indexes, s)) continue
+          const list = unsafeId(s) ? [] : (await this.indexFor(s, live)) ?? []
+          indexes[s] = list
+          tuples += list.length
+          if (tuples > INDEX_TUPLE_CAP) break
+        }
+      }
+      return `${prefix},"kind":"paged"${overBudget ? ',"reboot":true' : ""},"items":${JSON.stringify(body.items)},"index":${JSON.stringify({ skeleton, messages: indexes })},"cursor":${JSON.stringify(body.cursor)},"total":${body.total}${meta.auth ? `,"private":${JSON.stringify(meta.private ?? {})}` : ""}}`
+    }
+    // unpaged first frame: the whole share, as before. Past the
+    // single-response ceiling it cannot be built in memory; the frame
+    // says so and the viewer reloads paged.
+    const whole = await this.wholeShareBytes(live, meta.sessionID)
+    if (whole > MAX_CACHE_JSON) return `${prefix},"items":[],"paged":true,"error":"share exceeds the single-response limit"}`
+    return withPrivate(prefix, JSON.stringify(redactItems(await this.loadItems(live), meta.private)))
+  }
+
+  /** The content-row delta under the single-response ceiling, or null
+   * when it would exceed it (the bodies are not read for the answer). */
+  async deltaWithin(since, live) {
+    if (!live) {
+      return (await this.wholeShareBytes(undefined, "")) > MAX_CACHE_JSON ? null : []
+    }
+    return deltaSince(this.state.storage, live, since, MAX_CACHE_JSON)
   }
 
   /** Every non-message item (session, model, prefs, diff, system_prompt,
@@ -1685,22 +1915,26 @@ export class ShareDO {
     return redactItems(out, meta.private)
   }
 
-  /** Items changed since a rev (poll delta): every `i:` row with a newer
-   * rev, tombstones included — a hard delete would be invisible to the
-   * filter and undone content would resurrect until a full reload. */
-  async itemsSince(since) {
-    const out = []
+  /** Items changed since a rev (a catch-up delta): with the content row,
+   * the window, the frozen rows a change touched, the delete markers, and
+   * the skeleton and part rows; on the old layout, every `i:` row with a
+   * newer rev. Tombstones included — a hard delete would be invisible to
+   * the filter and undone content would resurrect until a full reload. */
+  async itemsSince(since, live, maxBytes = Infinity) {
+    let out = live ? await deltaSince(this.state.storage, live, since, maxBytes) : []
+    if (out === null) return null
     let cursor
     do {
       const page = await this.state.storage.list({ prefix: "i:", cursor })
-      for (const v of page.values()) {
+      for (const [k, v] of page) {
+        if (live && k.startsWith("i:message/")) continue
         if (v && typeof v === "object" && v.i !== undefined && v.r !== undefined) {
           if ((v.r ?? 0) > since) out.push(v.i)
         } else if (since < 1) {
           out.push(v) // legacy unwrapped row: only visible to rev-0 readers
         }
       }
-      // pagination metadata: accept both spellings — a runtime exposing
+      // pagination metadata: accept both spellings - a runtime exposing
       // only one silently truncates at the first page (the H5 sweeper
       // class; listPrefix guards the same way)
       const complete = page.listComplete ?? page.list_complete
@@ -1725,9 +1959,9 @@ export class ShareDO {
         this.state.acceptWebSocket(pair[1], ["plugin"])
         return new Response(null, { status: 101, webSocket: pair[0] })
       }
-      const meta = await this.state.storage.get("meta")
-      if (!meta) return new Response("gone", { status: 404 })
-      if (meta.auth) {
+      const gate = await this.load()
+      if (!gate.meta) return new Response("gone", { status: 404 })
+      if (gate.meta.auth) {
         // browsers authenticate the WS with the session cookie
         const token = (req.headers.get("cookie") ?? "").split(";")
           .map((c) => c.trim().split("="))
@@ -1735,92 +1969,40 @@ export class ShareDO {
           .map(([, ...v]) => v.join("="))[0] ?? ""
         if (!(await this.validToken(token))) return new Response("auth required", { status: 401 })
       }
+      // the first frame is built BEFORE the socket joins the audience:
+      // a frame built against a share state older than the viewer's
+      // `since` would be a silent gap (nothing polls any more)
+      const built = await this.stableFirstFrame(url)
+      if (!built) return new Response("gone", { status: 404 })
       const pair = new WebSocketPair()
       this.state.acceptWebSocket(pair[1], ["viewer"])
       this.viewerJoins = (this.viewerJoins ?? 0) + 1
       this.notifyViewers()
       // viewer liveness for the private meta surface; write-throttled to
-      // once a minute so reconnect storms cannot churn storage
+      // once a minute so reconnect storms cannot churn storage. Only that
+      // one field lands, on the control row as it is NOW and on the frame
+      // chain: a whole-row write from the copy read at the top of this
+      // handler would revert a pause or a gate change made meanwhile.
       const nowMs = Date.now()
-      if ((meta.lastViewerAt ?? 0) < nowMs - 60000) {
-        meta.lastViewerAt = nowMs
-        this.state.storage.put("meta", meta).catch(() => {})
+      if ((gate.control.lastViewerAt ?? 0) < nowMs - 60000) {
+        await this.enqueue(() =>
+          this.state.storage.transaction(async (tx) => {
+            const fresh = await tx.get("meta")
+            if (!fresh) return
+            fresh.lastViewerAt = nowMs
+            await tx.put("meta", fresh)
+          }),
+        )
       }
       try {
-        // `since` handshake: a viewer that just loaded /data at rev N
-        // doesn't need the full first frame again. Cases (delta frames
-        // only for clients that ANNOUNCED capability — an old cached
-        // bundle treats any non-empty first frame as the full set and
-        // would prune everything not in a delta):
-        //   since === rev  -> empty frame (nothing changed; poll parity)
-        //   since < rev, delta=1 -> DELTA frame (only items touched
-        //                     since, tombstone markers re-emitted) — a
-        //                     reconnect no longer re-transfers the whole
-        //                     share and re-folds every item viewer-side
-        //   else (no delta, or since > rev) -> FULL frame — since > rev
-        //                     means the server rewound/recreated and the
-        //                     viewer MUST prune what no longer exists
-        const sinceRaw = url.searchParams.get("since")
-        const since = sinceRaw === null ? NaN : Number(sinceRaw)
-        const wantsDelta = url.searchParams.get("delta") === "1"
-        const meta2 = meta
-        const rev = meta2.rev ?? 0
-        if (Number.isFinite(since) && since === rev) {
-          pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: [] }))
-        } else if (wantsDelta && Number.isFinite(since) && since >= 0 && since < rev) {
-          const delta = redactItems(await this.itemsSince(since), meta.private)
-          pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: delta, kind: "delta" }))
-        } else if (url.searchParams.get("paged") === "1") {
-          // paged first frame: the skeleton, the message index and the
-          // newest body page; the viewer fetches older pages over HTTP.
-          // A gated share reaching here is authenticated, so the private
-          // block rides along.
-          const sid = meta2.sessionID ?? ""
-          const body = await this.messagePage(meta2, sid, null, false, pageBudget("first"))
-          const skeleton = await this.skeletonItems(meta2)
-          // every session's index rides the first frame: subagent pages
-          // page their own session without a second handshake (capped:
-          // an absent index reads as "never fetched" viewer-side)
-          const indexes = {}
-          {
-            const rootIdx = (await this.indexFor(sid)) ?? []
-            indexes[sid] = rootIdx
-            let tuples = rootIdx.length
-            for (const it of skeleton) {
-              const s = it.type === "session" ? (it.data?.id ?? "") : ""
-              if (!s || indexes[s] !== undefined) continue
-              const list = (await this.indexFor(s)) ?? []
-              indexes[s] = list
-              tuples += list.length
-              if (tuples > INDEX_TUPLE_CAP) break
-            }
-          }
-          pair[1].send(JSON.stringify({
-            op: "frame", rev, status: displayStatus(meta2), kind: "paged",
-            items: body.items,
-            index: { skeleton, messages: indexes },
-            cursor: body.cursor, total: body.total,
-            ...(meta2.title ? { title: meta2.title } : {}),
-            ...(meta.auth ? { private: meta2.private ?? {} } : {}),
-          }))
-        } else {
-          // unpaged first frame: the whole share, as before. Past the
-          // single-response ceiling it cannot be built in memory; the
-          // frame says so and the viewer reloads paged.
-          const whole = await this.wholeShareBytes(meta2.sessionID)
-          if (whole > MAX_CACHE_JSON) {
-            pair[1].send(JSON.stringify({ op: "frame", rev, status: displayStatus(meta2), items: [], paged: true, error: "share exceeds the single-response limit" }))
-          } else {
-            const items = redactItems(await this.loadItems(), meta.private)
-            const itemsJson = JSON.stringify(items)
-            const prefix = `{"op":"frame",${meta2.title ? `"title":${JSON.stringify(meta2.title)},` : ""}"status":${JSON.stringify(displayStatus(meta2))},"rev":${rev}`
-            pair[1].send(meta.auth ? `${prefix},"private":${JSON.stringify(meta2.private ?? {})},"items":${itemsJson}}` : `${prefix},"items":${itemsJson}}`)
-          }
-        }
+        // a sync that committed between the build and the accept broadcast
+        // to no socket here: build once more when the rev moved
+        let frame = built.frame
+        if ((await this.currentRev()) !== built.rev) frame = (await this.stableFirstFrame(url))?.frame ?? frame
+        if (frame) pair[1].send(frame)
       } catch {}
       return new Response(null, { status: 101, webSocket: pair[0] })
     }
-
     if (path === "/init" && req.method === "POST") {
       const body = await req.json()
       if (!body?.id || !body?.sessionID) return json(400, { ok: false, error: "id and sessionID required" })
@@ -1892,8 +2074,13 @@ export class ShareDO {
         live.paused = body.paused === true ? true : undefined
         console.log("[set-opts] paused", !!live.paused)
         if (wasPaused !== !!live.paused) {
-          await this.broadcast({ op: "frame", status: displayStatus(live), rev: live.rev ?? 0, items: [] })
-          if (wasPaused && !live.paused && live.status === "live") {
+          // the status and rev the viewers must hear live on the content
+          // row (`live` here is the control row)
+          const { meta: shown } = await this.load()
+          // the control row in hand carries the pause being written (the
+          // stored one still has the old flag)
+          await this.broadcast({ op: "frame", status: displayStatus({ paused: !!live.paused, status: shown.status }), rev: shown.rev ?? 0, items: [] })
+          if (wasPaused && !live.paused && shown.status === "live") {
             // unpause with the plugin gone: re-arm the finalize clock
             // (the backstop stood down for the whole pause; without this
             // an unpaused dead share stays "live" forever)
@@ -1999,7 +2186,7 @@ export class ShareDO {
     }
 
     if (path === "/data") {
-      const meta = await this.state.storage.get("meta")
+      const { meta, live } = await this.load()
       if (!meta) return json(404, { data: [], status: "gone", rev: 0 })
       if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) {
         return json(401, { authRequired: true })
@@ -2012,17 +2199,20 @@ export class ShareDO {
       // collide with a fresh share's rev 0). A catch-up is not presence:
       // the viewer is not counted and nothing is armed.
       const sinceRaw = url.searchParams.get("since")
-      if (sinceRaw !== null) {
+      if (sinceRaw !== null && Number.isFinite(Number(sinceRaw))) {
         const since = Number(sinceRaw)
-        if (Number.isFinite(since)) {
-          if (since === (meta.rev ?? 0)) {
-            return json(200, { v: 2, data: [], status: displayStatus(meta), rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
-          }
-          // the delta scan reads every row of the share: on a share past
-          // the single-response ceiling that is a quota hazard per poll,
-          // so a polling reader waits for its socket instead
-          if ((await this.wholeShareBytes(meta.sessionID)) > MAX_CACHE_JSON) return json(413, { error: "share exceeds the single-response limit", paged: true })
-          return json(200, { v: 2, data: redactItems(await this.itemsSince(since), meta.private), status: displayStatus(meta), rev: meta.rev ?? 0, ...(meta.title ? { title: meta.title } : {}) })
+        // one catch-up read: a sync landing while it is built would leave
+        // a gap nothing polls for, so the delta is rebuilt once when the
+        // rev moved under it
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const cur = await this.load()
+          if (!cur.meta) return json(404, { data: [], status: "gone", rev: 0 })
+          const rev = cur.meta.rev ?? 0
+          if (since === rev) return json(200, { v: 2, data: [], status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}) })
+          const delta = await this.itemsSince(since, cur.live, MAX_CACHE_JSON)
+          if (delta === null) return json(413, { error: "share exceeds the single-response limit", paged: true })
+          if ((await this.currentRev()) !== rev) continue
+          return json(200, { v: 2, data: redactItems(delta, cur.meta.private), status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}) })
         }
       }
       // Paged read (`paged=1`): the skeleton plus the message index come
@@ -2039,16 +2229,22 @@ export class ShareDO {
         // jump to a far turn is one request instead of a page per step
         const atRaw = url.searchParams.get("at")
         const at = atRaw === null ? null : Number(atRaw)
-        // the root session unless a subagent page asks for its own
-        const sid = url.searchParams.get("session") || meta.sessionID || ""
+        // the root session unless a subagent page asks for its own. The
+        // name becomes a key of plain-object maps: one that collides with
+        // Object.prototype is refused, never looked up.
+        const asked = url.searchParams.get("session")
+        if (asked !== null && (unsafeId(asked) || asked.length > 256)) return json(400, { error: "invalid session" })
+        const sid = asked || meta.sessionID || ""
+        // the oldest layout becomes keyed rows before the index is built
+        if (!live) await this.migrateBlobOnRead()
         const forward = url.searchParams.get("dir") === "after"
         // `budget=first|chunk` picks a smaller page (see pageBudget): the
         // viewer asks for `first` on a session's first page and `chunk`
         // while scrolling; bulk readers (search, copy, export) send nothing
         const budget = pageBudget(url.searchParams.get("budget"))
         const body = at !== null && Number.isFinite(at)
-          ? await this.messagePage(meta, sid, Math.max(1, Math.min(at, (await this.indexFor(sid))?.length ?? 1)), false, budget)
-          : await this.messagePage(meta, sid, Number.isFinite(cursor) ? cursor : null, forward, budget)
+          ? await this.messagePage(meta, live, sid, Math.max(1, Math.min(at, (await this.indexFor(sid, live))?.length ?? 1)), false, budget)
+          : await this.messagePage(meta, live, sid, Number.isFinite(cursor) ? cursor : null, forward, budget)
         const payload = {
           v: 2,
           data: body.items,
@@ -2068,8 +2264,8 @@ export class ShareDO {
           const skeleton = await this.skeletonItems(meta)
           const indexes = {}
           let tuples = 0
-          if (sid) {
-            indexes[sid] = (await this.indexFor(sid)) ?? []
+          if (sid && !unsafeId(sid)) {
+            indexes[sid] = (await this.indexFor(sid, live)) ?? []
             tuples += indexes[sid].length
           }
           // the BOOT frame (no session named) carries every session's
@@ -2080,8 +2276,8 @@ export class ShareDO {
           if (!url.searchParams.get("session")) {
             for (const it of skeleton) {
               const s = it.type === "session" ? (it.data?.id ?? "") : ""
-              if (!s || indexes[s] !== undefined) continue
-              const list = (await this.indexFor(s)) ?? []
+              if (!s || Object.hasOwn(indexes, s)) continue
+              const list = unsafeId(s) ? [] : (await this.indexFor(s, live)) ?? []
               indexes[s] = list
               tuples += list.length
               if (tuples > INDEX_TUPLE_CAP) break
@@ -2096,27 +2292,27 @@ export class ShareDO {
       // share past the single-response ceiling cannot be rendered that way
       // within the isolate's memory: refuse with the reason instead of
       // dying on the render.
-      const whole = await this.wholeShareBytes(meta.sessionID)
+      const whole = await this.wholeShareBytes(live, meta.sessionID)
       if (whole > MAX_CACHE_JSON) {
         return json(413, { error: "share exceeds the single-response limit", bytes: whole, paged: true })
       }
-      const items = redactItems(await this.loadItems(), meta.private)
+      const items = redactItems(await this.loadItems(live), meta.private)
       const dataStr = `{"v":2,${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"data":${JSON.stringify(items)},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0}`
       const privJson = meta.auth && meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
       return new Response(dataStr + privJson + "}", { status: 200, headers: { "content-type": "application/json" } })
     }
 
     if (path === "/snapshot") {
-      const meta = await this.state.storage.get("meta")
+      const { meta, live } = await this.load()
       if (!meta) return json(404, { error: "gone" })
       if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) {
         return json(401, { authRequired: true })
       }
-      const whole = await this.wholeShareBytes(meta.sessionID)
+      const whole = await this.wholeShareBytes(live, meta.sessionID)
       if (whole > MAX_CACHE_JSON) {
         return json(413, { ok: false, error: "share exceeds the single-response limit", bytes: whole })
       }
-      const items = redactItems(await this.loadItems(), meta.private)
+      const items = redactItems(await this.loadItems(live), meta.private)
       // root session = the session item without a parent (children of
       // subagent calls carry parentID); fallback to the first session
       let sessionID = ""
@@ -2140,7 +2336,7 @@ export class ShareDO {
       // per-share embed meta for crawlers: title/stat line only for
       // UNGATED shares (a link preview must not leak what a gated share
       // contains — those answer gated:true and the card stays generic)
-      const meta = await this.state.storage.get("meta")
+      const { meta, live } = await this.load()
       if (!meta) return json(404, { ok: false })
       const gated = !!meta.auth
       if (gated) {
@@ -2156,7 +2352,7 @@ export class ShareDO {
         if (it.type === "session" && it.data && (it.data.id === root || !it.data.parentID)) title = title || it.data.title || ""
         if (it.type === "model" && it.sessionID === root && !model) model = it.data?.name ?? ""
       }
-      const list = (await this.indexFor(root)) ?? []
+      const list = (await this.indexFor(root, live)) ?? []
       let turns = 0
       let tools = 0
       let first = 0
@@ -2177,7 +2373,7 @@ export class ShareDO {
 
 
     if (path === "/meta" && req.method === "GET") {
-      const meta = await this.state.storage.get("meta")
+      const { meta, control } = await this.load()
       if (!meta) return json(404, { error: "not found" })
       // authority resolved by the router (root or owner); the DO compares
       // against its own records - a scoped token must be the creator.
@@ -2193,7 +2389,7 @@ export class ShareDO {
           }
         }
       }
-      const summaries = meta.summaries ?? (await this.backfillSummaries(meta))
+      const summaries = meta.summaries ?? (await this.backfillSummaries(control))
       const ttlH = meta.ttlHours ?? Math.floor((meta.ttlDays ?? 90) * 24)
       // explicit whitelist, not a blocklist spread: meta carries viewer
       // lockout state (attempts.ips) and the private facts block, which
@@ -2232,7 +2428,7 @@ export class ShareDO {
       // Arm a DO alarm (survives eviction, unlike timers); the plugin
       // reconnecting cancels it in attachShare. No-op for already-settled
       // shares — graceful exits flush completed/error BEFORE closing.
-      const meta = await this.state.storage.get("meta")
+      const { meta } = await this.load()
       if (!meta) return json(404, { ok: true })
       if (meta.status !== "live") return json(200, { ok: true, note: "settled" })
       const after = resolvePolicy(this.env).finalizeAfterMs
@@ -2246,55 +2442,78 @@ export class ShareDO {
 
     if (path === "/finalize" && req.method === "POST") {
       // settle-as-interrupted if the plugin is still gone and still live;
-      // called by the alarm and by the sweeper's backstop pass
-      const meta = await this.state.storage.get("meta")
-      if (!meta) return json(404, { ok: true })
-      // presence outranks the stored clock: a plugin socket attached to
-      // this object is alive whatever pluginSeen says (turn mode and long
-      // unwatched intervals write nothing for hours)
-      if (this.pluginAttached()) {
-        await this.cancelFinalize()
-        this.stalePresence(meta)
-        return json(200, { ok: true, note: "plugin attached" })
-      }
-      await this.state.storage.delete("finalizeAt")
-      if (meta.status !== "live") return json(200, { ok: true, note: "settled" })
-      // a paused share keeps its last status by design - the backstop
-      // must not flip it to interrupted while the owner holds the pause
-      if (meta.paused) return json(200, { ok: true, note: "paused" })
-      const after = resolvePolicy(this.env).finalizeAfterMs
-      if ((meta.pluginSeen ?? meta.createdAt ?? 0) + after > Date.now()) {
-        return json(200, { ok: true, note: "plugin alive recently" })
-      }
-      meta.status = "interrupted"
-      meta.rev = (meta.rev ?? 0) + 1
-      await this.state.storage.put("meta", meta)
-      await this.broadcast({ op: "frame", status: "interrupted", rev: meta.rev, items: [] })
-      console.log("[finalize] share interrupted:", this.state.id.name)
-      return json(200, { ok: true, status: "interrupted" })
+      // called by the alarm and by the sweeper's backstop pass. On the
+      // frame chain: the status flip is a content-row write, and a sync
+      // landing beside it must never overwrite it (or be overwritten)
+      return this.serialized(req, async () => {
+        const { meta, live } = await this.load()
+        if (!meta) return json(404, { ok: true })
+        // presence outranks the stored clock: a plugin socket attached to
+        // this object is alive whatever pluginSeen says (turn mode and long
+        // unwatched intervals write nothing for hours)
+        if (this.pluginAttached()) {
+          await this.cancelFinalize()
+          this.stalePresence(meta)
+          return json(200, { ok: true, note: "plugin attached" })
+        }
+        await this.state.storage.delete("finalizeAt")
+        if (meta.status !== "live") return json(200, { ok: true, note: "settled" })
+        // a paused share keeps its last status by design - the backstop
+        // must not flip it to interrupted while the owner holds the pause
+        if (meta.paused) return json(200, { ok: true, note: "paused" })
+        const after = resolvePolicy(this.env).finalizeAfterMs
+        if ((meta.pluginSeen ?? meta.createdAt ?? 0) + after > Date.now()) {
+          return json(200, { ok: true, note: "plugin alive recently" })
+        }
+        const rev = (meta.rev ?? 0) + 1
+        if (live) {
+          const work = forkLive(live)
+          work.status = "interrupted"
+          work.rev = rev
+          await this.state.storage.put("live", work)
+        } else {
+          // a share never written since the content row existed still
+          // carries its status on the control row
+          const control = await this.state.storage.get("meta")
+          control.status = "interrupted"
+          control.rev = rev
+          await this.state.storage.put("meta", control)
+        }
+        await this.broadcast({ op: "frame", status: "interrupted", rev, items: [] })
+        console.log("[finalize] share interrupted:", this.state.id.name)
+        return json(200, { ok: true, status: "interrupted" })
+      })
     }
 
     if (path === "/remove" && req.method === "POST") {
-      const body = await req.json()
-      const meta = await this.state.storage.get("meta")
-      if (!meta) return json(404, { ok: true })
-      const gate = this.writeGate(meta, body)
-      if (gate) return json(403, { ok: false, error: gate })
-      await this.unregister(meta)
-      try { await this.env.SHARE_INDEX.delete(`share:${this.state.id.name}`) } catch {}
-      await this.broadcast({ op: "frame", status: "gone", rev: (meta.rev ?? 0) + 1, items: [] })
-      await this.state.storage.deleteAll()
-      return json(200, { ok: true })
+      // on the frame chain: a sync must not resurrect a share whose
+      // rows were just deleted (the socket's own delete call carries the
+      // chain marker, since it already runs inside the chain)
+      return this.serialized(req, async () => {
+        const body = await req.json()
+        const { meta } = await this.load()
+        if (!meta) return json(404, { ok: true })
+        const control = await this.state.storage.get("meta")
+        const gate = this.writeGate(control, body)
+        if (gate) return json(403, { ok: false, error: gate })
+        await this.unregister(control)
+        try { await this.env.SHARE_INDEX.delete(`share:${this.state.id.name}`) } catch {}
+        await this.broadcast({ op: "frame", status: "gone", rev: (meta.rev ?? 0) + 1, items: [] })
+        await this.state.storage.deleteAll()
+        return json(200, { ok: true })
+      })
     }
 
     if (path === "/remove-all" && req.method === "POST") {
       // Internal-only (sweeper/admin): the public router never routes here.
-      const meta = await this.state.storage.get("meta")
-      if (meta) await this.unregister(meta)
-      await this.broadcast({ op: "frame", status: "gone", rev: 1, items: [] })
-      await this.state.storage.deleteAll()
-      try { await this.env.SHARE_INDEX.delete(`share:${this.state.id.name}`) } catch {}
-      return json(200, { ok: true })
+      return this.serialized(req, async () => {
+        const control = await this.state.storage.get("meta")
+        if (control) await this.unregister(control)
+        await this.broadcast({ op: "frame", status: "gone", rev: 1, items: [] })
+        await this.state.storage.deleteAll()
+        try { await this.env.SHARE_INDEX.delete(`share:${this.state.id.name}`) } catch {}
+        return json(200, { ok: true })
+      })
     }
 
     // Internal (AuthDO fan-out): freeze/unfreeze a share's edits. Viewing
@@ -2420,47 +2639,50 @@ export class ShareDO {
     }
   }
 
+  /** One plugin frame, one transaction. The share's content lives on
+   * the content row (store.mjs): the frame's messages fold into its
+   * window, the window seals when full, and the row is written once
+   * whatever the frame changed. Skeleton items keep a key each, behind a
+   * guard that skips a row the share already holds byte for byte (every
+   * plugin activation backfills the whole session; a lost ack replays its
+   * chunk). A frame that lands nothing answers `noop`: no row, no rev, no
+   * broadcast. Death before the commit leaves the previous state and the
+   * plugin's replay recomputes the same result. */
   async applyInner(body) {
-    const meta = await this.state.storage.get("meta")
-    if (!meta) return [404, { ok: false, error: "share not found" }]
-    const gate = this.writeGate(meta, body)
+    const control = await this.state.storage.get("meta")
+    if (!control) return [404, { ok: false, error: "share not found" }]
+    const gate = this.writeGate(control, body)
     if (gate) return [403, { ok: false, error: gate }]
-    // user pause: same effect as a freeze, self-served — data writes stop,
+    // user pause: same effect as a freeze, self-served - data writes stop,
     // the page keeps its last status. PATCH /set-opts stays open to unpause.
-    if (meta.paused && ((body.data ?? []).length || body.status)) {
+    if (control.paused && ((body.data ?? []).length || body.status)) {
       return [423, { ok: false, error: "share paused" }]
     }
+    const stored = await this.state.storage.get("live")
+    const current = stored && stored.layout === LAYOUT ? stored : control
+    const shown = () => displayStatus({ paused: control.paused, status: current.status })
     // a PROBE sync (no items, no status) is the parked plugin asking
-    // "still paused?": answer from meta as a read. It must not bump rev,
-    // write a row, count as plugin contact (that would keep a parked+dead
-    // share alive forever) or rebroadcast - the probe repeats every 30s
+    // "still paused?": answer as a read. It must not bump rev, write a
+    // row, count as plugin contact (that would keep a parked+dead share
+    // alive forever) or rebroadcast - the probe repeats every 30s
     if (!(body.data ?? []).length && !body.status) {
-      return [200, { ok: true, rev: meta.rev ?? 0, status: displayStatus(meta), paused: !!meta.paused, probe: true, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
+      return [200, { ok: true, rev: current.rev ?? 0, status: shown(), paused: !!control.paused, probe: true, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
     }
-    const rev = (meta.rev ?? 0) + 1
-    // One op per key: first-arrival position, last-arrival action, so the
-    // broadcast order can never contradict the storage last-wins result
-    // (e.g. a frame holding [tombstone K, upsert K] must leave K live on
-    // the viewer too, not delete it after re-upserting).
-    // Storage shape: `i:<key>` = {r: rev, i: item} for live items and
-    // {d:1, r: rev, i: tombstoneItem} for deletes — the rev stamps power
-    // /data?since deltas (a one-shot catch-up), and delete MARKERS (not
-    // row deletes) keep deletions visible to delta readers so an undone
-    // message cannot resurrect for a returning viewer.
-    const ops = new Map() // shard key -> { shard, it, del }
     // Wave 3 data-inventory split: pmeta items (machine-local facts:
     // directory/worktree) never become public item shards - they merge
-    // into meta.private and reach only AUTHENTICATED viewers via the
-    // envelope's private block. A pmeta tombstone drops that session's
-    // entry. Storage stays capped (few hundred bytes per session).
-    const priv = meta.private && typeof meta.private === "object" ? { ...meta.private } : {}
+    // into the control row's private block and reach only AUTHENTICATED
+    // viewers via the envelope's private block. A pmeta tombstone drops
+    // that session's entry. Storage stays capped (few hundred bytes per
+    // session). They change the control row only when their content did.
+    const priv = control.private && typeof control.private === "object" ? { ...control.private } : {}
     const rest = []
-    const summaries = meta.summaries && typeof meta.summaries === "object" ? { ...meta.summaries } : {}
+    const summaries = control.summaries && typeof control.summaries === "object" ? { ...control.summaries } : {}
     let summariesDirty = false
     for (const raw of body.data ?? []) {
       const it = fitItem(raw)
       if (it?.type === "pmeta") {
         const sid = it.sessionID ?? it.data?.id ?? ""
+        if (unsafeId(sid)) return [400, { ok: false, error: "invalid id" }]
         if (it.del) delete priv[sid]
         else if (sid && it.data && typeof it.data === "object") {
           const clean = {}
@@ -2485,7 +2707,7 @@ export class ShareDO {
           const next = {
             // a sticky custom title overrides the root session's title in
             // listings (admin/CLI) the same way it does on the page
-            title: sid === meta.sessionID && meta.title ? meta.title.slice(0, 200) : typeof it.data.title === "string" ? it.data.title.slice(0, 200) : "",
+            title: sid === control.sessionID && control.title ? control.title.slice(0, 200) : typeof it.data.title === "string" ? it.data.title.slice(0, 200) : "",
             agent: typeof it.data.agent === "string" ? it.data.agent : "",
             parentID: typeof it.data.parentID === "string" ? it.data.parentID : null,
             model: it.data.model && typeof it.data.model === "object" ? String(it.data.model.id ?? "") : "",
@@ -2500,156 +2722,177 @@ export class ShareDO {
         }
       }
     }
-    const privChanged = JSON.stringify(priv) !== JSON.stringify(meta.private && typeof meta.private === "object" ? meta.private : {})
-    if (privChanged) meta.private = priv // rides the single meta write below
+    const privChanged = JSON.stringify(priv) !== JSON.stringify(control.private && typeof control.private === "object" ? control.private : {})
+    // one op per key: last-arrival action, so the broadcast order can
+    // never contradict the storage result (a frame holding [tombstone K,
+    // upsert K] must leave K live on the viewer too). Messages fold into
+    // the content row; every other item type keeps a key of its own.
+    // message and session ids become keys of plain objects on the content
+    // row: a name that collides with Object.prototype would be read as
+    // something it is not. opencode mints ids with a prefix; this is the
+    // trust boundary for anything else.
+    // (an item may carry no session id at all: prefs and diff items do not)
     for (const it of rest) {
+      if (unsafeId(it.data?.id) || unsafeId(it.sessionID) || unsafeId(it.data?.sessionID)) return [400, { ok: false, error: "invalid id" }]
+    }
+    const skeleton = new Map()
+    const msgs = new Map()
+    for (const it of rest) {
+      if (it.type === "message" && it.data?.id) {
+        const named = it.sessionID ?? it.data?.sessionID
+        let sid = named || control.sessionID || ""
+        if (!named) {
+          // a delete that names no session can only be placed for a
+          // message the window knows; a sealed one would be recorded
+          // under the wrong session and stay listed where it lives
+          const known = stored?.winMeta?.[it.data.id]?.[0]
+          if (it.del && !known) return [400, { ok: false, error: "a delete names its session" }]
+          if (known) sid = known
+        }
+        if (unsafeId(sid)) return [400, { ok: false, error: "invalid id" }]
+        msgs.set(it.data.id, { sid, id: it.data.id, item: it, del: !!it.del })
+        continue
+      }
       const key = itemKey(it)
       if (!key) continue
       const shard = "i:" + key
-      const prev = ops.get(shard)
+      const prev = skeleton.get(shard)
       if (prev) {
         prev.it = it
         prev.del = !!it.del
       } else {
-        ops.set(shard, { shard, it, del: !!it.del })
+        skeleton.set(shard, { shard, it, del: !!it.del })
       }
     }
-    // An item the share already holds byte for byte is not a write. Every
-    // plugin activation backfills the whole session and a lost ack replays
-    // its chunk, so without this a re-attach cost one row per message and a
-    // full refold on every open viewer. Skipped ops still fold the index
-    // (a tuple can be missing while its row is not). A deleted message id
-    // is final on both hosts, so a stale replay of one stays dead.
-    const stored = new Map()
-    const opKeys = [...ops.keys()]
-    for (let i = 0; i < opKeys.length; i += 128) {
-      for (const [k, v] of await this.state.storage.get(opKeys.slice(i, i + 128))) stored.set(k, v)
-    }
-    for (const op of ops.values()) {
-      const s = stored.get(op.shard)
-      if (!s || typeof s !== "object") continue
-      if (s.d === 1) {
-        // a stale upsert of a deleted message, or the same tombstone again
-        if (op.del || op.it.type === "message") {
-          op.skip = true
-          if (!op.del) op.dead = true // never folded back into the index
-        }
-      } else if (!op.del && sameItem(s.i, op.it)) {
-        op.skip = true
-      }
-    }
-    const puts = new Map()
-    const hardDels = []
-    const cascadePrefixes = []
-    for (const op of ops.values()) {
-      if (op.skip) continue
-      // both shapes carry the tombstone item: full renders skip d-rows,
-      // delta readers re-emit the tombstone verbatim
-      puts.set(op.shard, op.del ? { d: 1, r: rev, i: op.it } : { r: rev, i: op.it })
-      if (op.del && op.it.type === "message" && op.it.data?.id) {
-        // cascade ONLY on full-message deletes: opencode's cleanup removes
-        // the message without per-part events, so its legacy v1 part shards
-        // must not linger. Gating on del matters: an unconditional cascade
-        // also runs one storage.list per upserted message, 200 sequential
-        // lists per backfill chunk, which dominates apply cost.
-        cascadePrefixes.push("i:part/" + op.it.data.id + "/")
-      }
-    }
-    for (const prefix of cascadePrefixes) {
-      let cursor
-      do {
-        const page = await this.state.storage.list({ prefix, cursor })
-        for (const k of page.keys()) hardDels.push(k)
-        cursor = page.list_complete ? undefined : page.cursor
-      } while (cursor)
-    }
+    const statusChanged = !!body.status && STATUSES.has(body.status) && body.status !== (current.status ?? "live")
     // the governor reads its context before anything is written: past its
     // fair share with slack, a frame carrying items is refused until a
-    // retry (a status-only frame is one meta row and always lands)
-    const gov = await this.governCtx(meta)
-    const statusChanged = !!body.status && STATUSES.has(body.status) && body.status !== (meta.status ?? "live")
-    if (puts.size && overFair(gov.rows, gov.fair, true)) {
-      return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]
-    }
-    let rowWrites = 1 // the meta write below
-    if (puts.size) await putBatched(this.state.storage, puts)
-    rowWrites += puts.size
-    if (hardDels.length) await deleteBatched(this.state.storage, hardDels)
-    rowWrites += hardDels.length
-    // message index (ordered id list per session, the paging authority):
-    // fold this frame's message ops in. A session indexed for the first
-    // time is built from storage in bounded pages before the fold. The
-    // row is written only when the fold changed something structural
-    // (membership, role, tools, preview, a size drift past the
-    // threshold): a streaming message's byte count otherwise rewrites a
-    // whole session's index every flush.
-    const touched = new Set()
-    for (const op of ops.values()) {
-      if (op.it?.type !== "message") continue
-      const sid = op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? ""
-      if (sid) touched.add(sid)
-    }
-    // A settle lands the exact sizes at a turn boundary: a status CHANGE,
-    // or the plugin's own mark on the last chunk of a boundary that
-    // spanned several chunks (the status changed on the first). A status
-    // repeated on every chunk of one flush is not a boundary per chunk.
-    const settle = body.settle === true || statusChanged
-    let indexWrites = 0
-    for (const sid of touched) {
-      const k = indexKey(sid)
-      let list = await this.state.storage.get(k)
-      if (list === undefined) {
-        // the build's own puts are rows too: a governor that ignored them
-        // would undercount every share's first write
-        list = await this.buildIndexChunked(sid, (n) => { rowWrites += n }, true)
+    // retry (a status-only frame is one row and always lands). The
+    // context works on a copy of the hot scalars: a refusal writes nothing.
+    const hot0 = hotOf(current)
+    const gov = await this.governCtx(hot0)
+    let out
+    try {
+      out = await this.state.storage.transaction(async (tx) => {
+      const io = countingIo(tx)
+      // a share still on an older layout moves to the content row inside
+      // this write: afterwards it is new, never half. The migration itself
+      // lands the share (its rows are writes), whatever the frame changed.
+      const migrating = !(stored && stored.layout === LAYOUT)
+      const work = migrating ? forkLive((await migrateLegacy(tx, control, hot0, io)).live) : forkLive(stored)
+      Object.assign(work, hot0)
+      const rev = (work.rev ?? 0) + 1
+      const changed = []
+      // skeleton items: a stored row that is byte-identical is not a write
+      // (a session item's time.updated alone is not a change either)
+      const skKeys = [...skeleton.keys()]
+      const storedSk = new Map()
+      for (let i = 0; i < skKeys.length; i += 128) {
+        for (const [k, v] of await tx.get(skKeys.slice(i, i + 128))) storedSk.set(k, v)
       }
-      let persist = settle
-      for (const op of ops.values()) {
-        if (op.it?.type !== "message" || op.dead) continue
-        if ((op.it.sessionID ?? op.it.data?.sessionID ?? meta.sessionID ?? "") !== sid) continue
-        const r = indexApply(list, op.it, op.del, JSON.stringify(op.it).length)
-        if (r.changed && !r.sizeOnly) persist = true
+      for (const op of skeleton.values()) {
+        const s = storedSk.get(op.shard)
+        if (s && typeof s === "object") {
+          if (s.d === 1) {
+            if (op.del) continue // the same tombstone again
+          } else if (!op.del && sameItem(s.i, op.it)) {
+            continue
+          }
+        }
+        await io.put(op.shard, op.del ? { d: 1, r: rev, i: op.it } : { r: rev, i: op.it })
+        changed.push(op.it)
       }
-      if (persist) {
-        await this.state.storage.put(k, list)
-        rowWrites++
-        indexWrites++
+      // legacy v1 part shards die with their message: opencode's cleanup
+      // removes the message without per-part events. Gated on a real
+      // delete: an unconditional cascade runs one list per message.
+      const hardDels = []
+      for (const op of msgs.values()) {
+        if (!op.del) continue
+        let cursor
+        do {
+          const page = await tx.list({ prefix: "i:part/" + op.id + "/", cursor })
+          for (const k of page.keys()) hardDels.push(k)
+          const complete = page.listComplete ?? page.list_complete
+          cursor = complete ? undefined : page.cursor
+        } while (cursor)
       }
+      if (hardDels.length) await io.delete(hardDels)
+      const ops = []
+      for (const op of msgs.values()) {
+        const json = JSON.stringify(op.item)
+        ops.push({ sid: op.sid, id: op.id, item: op.item, del: op.del, json, h: op.del ? "" : await hashJson(json) })
+      }
+      const r = await applyMessages(tx, work, ops, rev, io)
+      const sealed = await sealIfNeeded(tx, work, io)
+      if (work.gc.length) {
+        await io.delete(work.gc)
+        work.gc = []
+      }
+      // what the frame changed besides the share's layout; a pure
+      // migration writes rows but moves no rev (nothing a viewer holds
+      // changed) and broadcasts nothing
+      const content = changed.length > 0 || r.changed.length > 0 || sealed > 0 || statusChanged || summariesDirty || privChanged
+      const landed = migrating || content
+      // past its fair share with slack, a frame that would write is refused
+      // here, on what it would REALLY write (a frame whose items are all
+      // stored already costs nothing and must not park the plugin); the
+      // throw rolls the transaction back, so nothing of it lands
+      if (landed && (skeleton.size || msgs.size) && overFair(gov.rows, gov.fair, true)) throw new FairRefusal()
+      const base = { paused: !!control.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }
+      if (!landed) {
+        // nothing to land: no row, no rev, no broadcast. The ack still
+        // carries what the plugin reads from every ack.
+        const hintMs = hintMsFor((work.govReqs ?? 0) + this.reqCount, gov.reqFair, work.govHintMs ?? 0)
+        return [200, { ok: true, rev: work.rev ?? 0, noop: true, status: displayStatus({ paused: control.paused, status: work.status }), ...base, pace: paceAdvice(this.factor, hintMs), ...(body.root ? { gov: this.govInfo(gov, work) } : {}) }]
+      }
+      const rev2 = content ? rev : (work.rev ?? 0)
+      work.rev = rev2
+      work.lastActive = Date.now()
+      work.pluginSeen = Date.now()
+      if (statusChanged) work.status = body.status
+      // the governor's counters ride the hot row; their state (factor,
+      // demand sample, the request count and the hint stage it ratcheted)
+      // leaves on it for whichever instance wakes next
+      const metaPut = summariesDirty || privChanged ? 1 : 0
+      const wrote = io.rows + 1 + metaPut
+      work.govRows = gov.rows + wrote
+      work.govReqs = (work.govReqs ?? 0) + this.reqCount
+      work.govHintMs = hintMsFor(work.govReqs, gov.reqFair, work.govHintMs ?? 0)
+      const pace = this.governUpdate(gov, wrote, work)
+      if (metaPut) {
+        // the control row has writers off this chain (pause, freeze, auth):
+        // only the two fields this frame changed land, on the row as it is
+        // NOW, so a change that landed while this frame was prepared is
+        // never reverted
+        const fresh = await tx.get("meta")
+        if (fresh) {
+          if (summariesDirty) fresh.summaries = summaries
+          if (privChanged) fresh.private = priv
+          control.summaries = fresh.summaries
+          control.private = fresh.private
+          await io.put("meta", fresh)
+        }
+      }
+      await io.put("live", work)
+      return [200, { ok: true, rev: rev2, noop: !content, ...(migrating ? { migrated: true } : {}), status: displayStatus({ paused: control.paused, status: work.status }), ...base, pace, ...(body.root ? { gov: this.govInfo(gov, work) } : {}), _changed: content ? [...changed, ...r.changed] : undefined }]
+      })
+    } catch (e) {
+      if (e instanceof FairRefusal) return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]
+      throw e
     }
-    // nothing to land: no row, no rev, no broadcast. The ack still carries
-    // what the plugin reads from every ack (pause state, viewers, pace).
-    if (!puts.size && !hardDels.length && !indexWrites && !statusChanged && !summariesDirty && !privChanged) {
-      this.setGate(meta)
-      const hintMs = hintMsFor((meta.govReqs ?? 0) + this.reqCount, gov.reqFair, meta.govHintMs ?? 0)
-      return [200, { ok: true, rev: meta.rev ?? 0, noop: true, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor, hintMs), ...(body.root ? { gov: this.govInfo(gov, meta) } : {}) }]
+    if (out[1] && !out[1].noop) {
+      this.reqCount = 0
+      this.setGate(control)
+      const { _changed, ...ack } = out[1]
+      await this.broadcast({ op: "frame", status: ack.status, rev: ack.rev, items: redactItems(_changed, control.private) })
+      return [out[0], ack]
     }
-    meta.rev = rev
-    meta.lastActive = Date.now()
-    meta.pluginSeen = Date.now()
-    if (statusChanged) meta.status = body.status
-    this.setGate(meta)
-    if (summariesDirty && Object.keys(summaries).length) { meta.summaries = summaries; }
-    // the governor's counters ride this very write; its state (factor,
-    // demand sample, the request count and the hint stage it ratcheted)
-    // leaves on it for whichever instance wakes next
-    meta.govRows = gov.rows + rowWrites
-    meta.govReqs = (meta.govReqs ?? 0) + this.reqCount
-    this.reqCount = 0
-    meta.govHintMs = hintMsFor(meta.govReqs, gov.reqFair, meta.govHintMs ?? 0)
-    const pace = this.governUpdate(gov, rowWrites, meta)
-    this.govCtxRows = meta.govRows
-    await this.state.storage.put("meta", meta)
-    const batch = [...ops.values()].filter((op) => !op.skip).map((op) => op.it)
-    await this.broadcast({ op: "frame", status: displayStatus(meta), rev, items: redactItems(batch, meta.private) })
-    // `paused` rides every ack: a steady-state socket never re-inits, so
-    // an out-of-band unpause (the osh console, a PATCH) would otherwise
-    // go unnoticed until the next reconnect. The plugin reconciles on it.
-    return [200, { ok: true, rev, status: displayStatus(meta), paused: !!meta.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace, ...(body.root ? { gov: this.govInfo(gov, meta) } : {}) }]
+    return out
   }
 
   /** The governor's numbers for a root-token ack. */
-  govInfo(gov, meta) {
-    return { rows: Math.round(meta.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((meta.govReqs ?? 0) + this.reqCount) }
+  govInfo(gov, hot) {
+    return { rows: Math.round(hot.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((hot.govReqs ?? 0) + this.reqCount) }
   }
 
   /** One-time session summaries for shares created before summaries were
@@ -2716,21 +2959,6 @@ export class ShareDO {
 }
 
 const STATUSES = new Set(["live", "completed", "error", "interrupted"])
-
-// DO storage ops cap at 128 keys per call — batch the shards.
-// NOTE: per-key sequential puts, NOT put(Map): the Map form resolves ok
-// but persists NOTHING in workerd 4.151/wrangler 4.151 local dev
-// (empirically isolated via /data?dbg=put — direct put landed, Map-form
-// entries vanished). Correctness over micro-batching, everywhere.
-async function putBatched(storage, map) {
-  for (const [k, v] of map) await storage.put(k, v)
-}
-
-async function deleteBatched(storage, keys) {
-  for (let i = 0; i < keys.length; i += 128) {
-    await storage.delete(keys.slice(i, i + 128))
-  }
-}
 
 // Server-side key derivation — the client never decides its own key.
 function itemKey(item) {
