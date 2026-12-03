@@ -592,12 +592,20 @@ function liveSource(ctx: any): Source {
       const isFirst = firstFrame
       firstFrame = false
       if (frame.paged && frame.error) {
-        // an old-server shape for a share past its single-response
-        // ceiling: that server cannot stream this share. The catch-up
-        // fetch is the live path until it is upgraded, so the close below
-        // retries the socket at the ladder's slowest step
-        wsBackoff = WS_BACKOFF_MS.length - 1
+        // the viewer missed more than one response can carry (a share
+        // past the single-response ceiling, away for long): the page
+        // starts over from a paged boot instead of retrying a `since` the
+        // server will refuse again
         try { ws?.close() } catch {}
+        reboot()
+        return
+      }
+      // a paged boot the server chose because the delta was too large to
+      // send: the page restarts clean (a merge would keep what was deleted
+      // while it was away)
+      if (frame.reboot === true) {
+        try { ws?.close() } catch {}
+        reboot()
         return
       }
       if (isFirst && frame.kind === "paged") {
@@ -766,6 +774,24 @@ function liveSource(ctx: any): Source {
     try { ws?.close() } catch {}
   }
 
+  /** Start over from a paged boot: the viewer missed more than one
+   * response can carry, and no delta can bring it current. Once in 15s:
+   * a page that cannot boot paged either shows the notice instead of
+   * reloading in a loop. */
+  const reboot = () => {
+    const key = `osh:reboot:${shareID}`
+    let last = 0
+    try {
+      last = Number(sessionStorage.getItem(key) ?? 0)
+      sessionStorage.setItem(key, String(Date.now()))
+    } catch {}
+    if (Date.now() - last < 15000) {
+      setLiveLost(true)
+      return
+    }
+    location.reload()
+  }
+
   /** One catch-up fetch: the first load, a dropped socket, a returning
    * tab or a manual refresh. Never on a timer of its own (a 5s poll was
    * 17k requests a day per viewer). */
@@ -795,10 +821,12 @@ function liveSource(ctx: any): Source {
         cleanup()
         return
       }
-      // a share past the single-response ceiling answers a delta read with
-      // 413 (the scan would read every row): its stream rides the socket,
-      // which retries on its own ladder
-      if (res.status === 413) return
+      // a delta read past the single-response ceiling: nothing short of a
+      // fresh boot brings the page current
+      if (res.status === 413) {
+        reboot()
+        return
+      }
       const body = await res.json()
       // Two shapes by request: without `since` the answer is the FULL
       // live set — replace, so items deleted while we were disconnected

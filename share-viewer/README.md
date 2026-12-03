@@ -64,7 +64,7 @@ Deploying is nothing special: `wrangler deploy` in `share-worker/` picks up `../
 |---|---|
 | `src/entry.tsx` | pre-paint settings read (no theme flash), mount |
 | `src/app.tsx` | page shell, the classic/reader chrome, branding, search + j/k |
-| `src/data-source.ts` | live vs local sources, WS attach + poll fallback, auth flow, smart-sync merge |
+| `src/data-source.ts` | live vs local sources, WS attach + reconnect catch-up (no polling; a catch-up too large to send restarts the page from a paged boot), auth flow, smart-sync merge |
 | `src/fold.ts` | item merging, revert-pointer folding, the `Data[]` contract |
 | `src/timeline-v2.tsx` | the virtualized continuous timeline (keyed rows, snapshot restore) |
 | `src/section-window.tsx` | two-level virtualization for the composed views |
