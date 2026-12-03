@@ -2008,7 +2008,7 @@ function createEngine(deps) {
     return chunks;
   };
   const chunkItems = (items, maxItems, maxBytes) => chunkedFrames(items, maxItems, maxBytes).map((c) => c.items);
-  const syncFrameStr = (itemsJson, status, seq, settle) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${settle ? ',"settle":true' : ""}}`;
+  const syncFrameStr = (itemsJson, status, seq) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}}`;
   const wsSendRaw = (r, s) => {
     if (debugEvents)
       log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`);
@@ -2026,10 +2026,10 @@ function createEngine(deps) {
       return wsSendRaw(r, f.wire);
     const itemsJson = JSON.stringify(f.items);
     if (f.items.length <= 200 && itemsJson.length <= 512 * 1024) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.settle));
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq));
     }
-    const parts = chunkedFrames(f.items, 200, 512 * 1024);
-    parts.forEach((c, i) => wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.settle && i === parts.length - 1)));
+    for (const c of chunkedFrames(f.items, 200, 512 * 1024))
+      wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq));
     return true;
   };
   const announceUrl = (st, r) => {
@@ -2874,6 +2874,7 @@ function createEngine(deps) {
   };
   const frameFrom = (st) => {
     stampsPass(st);
+    rebuildHinted(st);
     const items = Array.from(st.queue.values());
     st.queue.clear();
     for (let i = 0;i < items.length; i++) {
@@ -2945,13 +2946,12 @@ function createEngine(deps) {
       if (r.frozenRemote || r.quotaRemote)
         continue;
       if (chunks.length) {
-        chunks.forEach((c, i) => {
+        for (const c of chunks) {
           const seq = ++nextSeq;
-          const last = i === chunks.length - 1;
-          const cf = { items: c.items, status: f.status, seq, settle: chunks.length > 1 && last ? true : undefined, wire: syncFrameStr(c.json, f.status, seq, chunks.length > 1 && last) };
+          const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) };
           r.pending.push(cf);
           spoolAppend(st, r, cf);
-        });
+        }
       } else {
         const seq = ++nextSeq;
         const cf = { items: [], status: f.status, seq };
@@ -3038,7 +3038,7 @@ function createEngine(deps) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...cred.credential ? { authorization: `Bearer ${cred.credential}` } : {} },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...chunks.length > 1 && ci === chunks.length - 1 ? { settle: true } : {} }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
         signal: AbortSignal.timeout(15000)
       }).catch(() => null);
       if (!res || !res.ok) {
@@ -3222,13 +3222,14 @@ function createEngine(deps) {
   const HINT_BYTES = 64 * 1024;
   const HINT_ENTRY_MAX = 256 * 1024;
   const trackHint = (st, entry) => {
-    if (!entry || entry.item.type !== "message" || !st.hintOn)
+    if (!entry || entry.item.type !== "message")
       return;
     st.hintItems.set(entry.key, entry.item);
-    st.hintDirty.add(entry.key);
     const mid = entry.item.data?.id;
     if (typeof mid === "string")
       st.hintByMsg.set(mid, entry.key);
+    if (st.hintOn)
+      st.hintDirty.add(entry.key);
   };
   const ingestDelta = (st, sid, p) => {
     const messageID = typeof p.messageID === "string" ? p.messageID : "";
@@ -3239,8 +3240,7 @@ function createEngine(deps) {
     if (!e?.info || !part || !delta || p.field !== "text" || typeof part.text !== "string")
       return;
     part.text += delta;
-    if (st.hintOn)
-      st.hintDelta.set(messageID, sid);
+    st.hintDelta.set(messageID2, sid);
   };
   const ingestV2Delta = (st, sid, p) => {
     if (!st.hintOn)
@@ -3293,8 +3293,13 @@ function createEngine(deps) {
         });
       }
       const entry = itemFor("message", res.message, sid);
-      if (entry)
-        trackHint(st, redactEntry(st, entry));
+      if (!entry)
+        continue;
+      const clean = redactEntry(st, entry);
+      st.hintItems.set(clean.key, clean.item);
+      st.hintByMsg.set(mid, clean.key);
+      if (st.hintOn)
+        st.hintDirty.add(clean.key);
     }
   };
   const hintDiff = (base, cur, sid) => {
