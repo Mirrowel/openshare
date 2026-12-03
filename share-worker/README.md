@@ -10,12 +10,19 @@ their content embedded (opencode v2 session shapes), keyed-merge
 last-write-wins, keys derived server-side) — live and archived sessions
 are the same bytes and render with the same viewer.
 
-Storage scales with session size: each item lives under its own DO
-storage key (`item/<key>`), tombstones cascade to their parts' shards,
-and `/data` plus the WS first frame are rendered once per revision into
-an isolate-memory cache. A viewer that just loaded `/data` may open the
-WS with `?since=<rev>` — when the rev is unchanged the worker answers
-with an empty frame instead of re-sending the full item set.
+Storage is priced per row (Cloudflare bills one row per key written,
+whatever its size), so a share keeps two rows of its own: a small control
+row (`meta`: auth, pause, title, TTL, private facts) and one content row
+(`live`) that every persisted sync rewrites once, whatever the frame
+changed. Messages live on that content row in a window and, once the
+window fills, in frozen rows of about 2 MB per session that are never
+edited (a changed or deleted message gets a new row and the old one goes
+in the same sync); the message index is derived from both. A sync that
+lands nothing (a plugin activation resending the session it already
+shares, a replayed chunk) answers `noop` and writes no row. A viewer
+that just loaded `/data` may open the WS with `?since=<rev>` — when the
+rev is unchanged the worker answers with an empty frame instead of
+re-sending anything. Details: [Storage layout](#storage-layout).
 
 ## Deploy
 
@@ -88,13 +95,15 @@ until 00:00 UTC. The accounting is simple:
   own object (billed 1/20 of a request), never a forwarded request;
 - reads are cheap (5M rows/day free) and viewer traffic is nearly free
   (hibernating sockets, free outgoing pushes, `?since` deltas answer
-  ~200 bytes when nothing changed, a dropped socket polls every 15s).
+  ~200 bytes when nothing changed; nothing polls: a viewer without a
+  socket catches up once per reconnect or tab focus).
 
-Ten users running three agents each, nonstop and unwatched, spend about
-31k rows a day; a realistic 8-hour day with a fifth of it watched about
-27k. A share's floor is **one row per changed item** - irreducible
-without storing multiple items per row (a batch-key layout would cut
-rows ~20x; it is planned as its own round).
+A persisted sync costs **one row** whatever it carries (three changed
+messages or thirty), so ten users running three agents each spend about
+17k rows a day on a 4-hours-watched schedule, most of it one row per
+sync. A first share of a 2,500-message session costs about 400 rows
+(mostly the session, model and system-prompt items, one row each); a
+plugin re-attach costs none.
 
 ### Write governor
 
@@ -103,8 +112,8 @@ free 100k less room for the auth object, the sweeper's ticks, share
 registrations and the row deletes of expiring shares):
 
 - each share counts its own rows per apply; the counter and the
-  governor's state ride the meta write the apply already pays for, so
-  they survive the object's eviction between events at no extra row;
+  governor's state ride the content-row write the apply pays for anyway,
+  so they survive the object's eviction between events at no extra row;
 - the budget is split across the shares active in the last 6 hours (a
   share notes the sweeper when its last note is older; the sweeper
   recounts every 5 minutes and publishes the count to KV only when it
@@ -391,6 +400,66 @@ in-page, preserving scroll; ctrl/cmd-click opens a new tab). Sub-pages
 render the same view bound to the child session, with their own
 title/version/model.
 
+## Storage layout
+
+A share's rows on the worker (`share-worker/store.mjs` holds the pure
+logic; `worker.js` the frame chain around it):
+
+| row | holds | written |
+| --- | --- | --- |
+| `meta` | the control row: secret, auth, pause, title, TTL, private facts, per-session summaries | by the owner paths (auth, opts, attach), never by a sync unless a session summary or a private fact changed |
+| `live` | the content row: rev, status, presence, the governor's counters, the message **window**, the frozen-row lists, the next row number | once per persisted sync, by the frame chain only, inside the sync's transaction |
+| `m:<sid>:<n>` | a frozen row: up to about 2 MB of message bodies of one session, each id once, with a content hash per message | once; a row is never edited (see below) |
+| `ix:<sid>:<b>` | index bucket `b` of a session: at most 4 000 wire tuples `[id, created, bytes, role, tools, preview]`, each id's frozen row number, and the permanent delete markers | when the window seals or a sealed message is deleted |
+| `i:<type>/…` | every non-message item (session, model, prefs, diff, system prompt, tools) and legacy part shards: one key each | once, unless the item changes |
+
+- **Window.** Every message a sync changes lands in the content row's
+  window, each id once (a streaming message is replaced, never
+  appended). Readers merge the buckets' tuples with the window's (the
+  window wins) and subtract pending deletes, so the index a page walks is
+  always exact.
+- **Seal.** Past about 2 MB the window seals per session: new messages
+  go into fresh frozen rows (oldest first), changed sealed messages get
+  their row rewritten under a new number, the tuples fold into the
+  buckets, and the window empties. The seal is part of the sync's
+  transaction, so a reader never sees a half-sealed share.
+- **No body outlives its message.** A deleted or changed message that
+  already sits in a frozen row rewrites that row without (or with) it
+  under a new number and deletes the old key in the same sync; only the
+  delete marker stays (for the share's life). Nothing is compacted later
+  because nothing is left behind.
+- **One transaction per sync.** A frame lands whole or not at all; a
+  plugin that died before the ack replays the same chunk and reaches the
+  same state (identical items are skipped by content hash, a deleted id
+  is final, pending or sealed). The object's frame chain runs every sync,
+  the finalize flip and the removal, so no two of them interleave.
+- **Reads off the chain.** A page or a delta is cut from one snapshot of
+  the content row; when a sync lands while it is built, it is cut once
+  more (bounded), so nothing a viewer holds is ever skipped. A delta that
+  would read more than the single-response ceiling is refused (413) or,
+  on the socket, replaced by a paged boot the viewer restarts from.
+- **Ids are keys.** Message and session ids become keys of plain-object
+  maps on the content row, so a name that collides with
+  `Object.prototype` (`constructor`, `__proto__`, ...) is refused with
+  400 on sync, create and `session=` reads. opencode mints ids with a
+  prefix; nothing else needs another shape.
+- **Cost.** A sync that changes anything writes the content row, plus
+  one row per changed non-message item, plus a seal's rows when the
+  window is full. A sync that changes nothing writes nothing.
+- **Older shares** (written when every message had its own key) read
+  exactly as before and move to this layout inside their next sync, in
+  one pass that streams the old rows (never holding more than one frozen
+  row in memory) and deletes them; the rows that pass costs are counted
+  like any write, and the ack says `migrated: true`. A sync that changes
+  nothing else still migrates (every plugin re-attach replays the whole
+  share) without moving the rev. A share that is never written again is
+  never migrated. The move is one way: a previous worker version reads a
+  migrated share as empty, so do not roll the worker back past this
+  layout (roll forward instead).
+
+The Bun server keeps its SQLite tables (no row billing there) and the
+same wire protocol.
+
 ## Worker API
 
 - `GET /api/share/:id/ws` — viewer socket (hibernating; auth cookie).
@@ -413,7 +482,10 @@ title/version/model.
   applied, so only that chunk retires from the client's spool. The token
   may also arrive as a first `auth` frame instead of the query string
   (keeps it out of proxy logs; `/health` advertises `frameAuth`).
-  The socket is the plugin's presence: closing it arms the finalize
+  A sync that changes nothing answers `noop: true` (same rev, no row,
+  no broadcast): every plugin activation resends the session it shares,
+  and a lost ack replays its chunk. Past its fair share with slack, only
+  a frame that would actually write is refused. The socket is the plugin's presence: closing it arms the finalize
   clock, so no cadence needs keepalive writes. The init create frame may
   carry `meta` (free-form string labels, max 20 keys / 64-char names /
   500-char values) - stored on the share and shown in the admin shares
@@ -421,7 +493,7 @@ title/version/model.
   resolved read-gate state after the exchange - so a client that asked
   for a gate can detect a half-pair no-op instead of assuming protection.
 - Viewer-aware cadence: every ack and init-ok carries `viewers` (open
-  viewer sockets plus a polling reader inside 15s) and `joins` (the
+  viewer sockets; a viewer without one is not a viewer) and `joins` (the
   object's viewer-attach counter: a viewer that re-wires leaves the
   count unchanged and still needs its snapshot); a viewer attaching or
   leaving pushes `{op:"viewers", n, joins}` to the plugin. The plugin
@@ -437,7 +509,10 @@ title/version/model.
   del:true, data:{id}}` / part variant) — the worker deletes the keyed
   item and broadcasts the tombstone so live viewers drop it. Message
   tombstones cascade-delete that message's parts (opencode's undo
-  cleanup removes messages without per-part events).
+  cleanup removes messages without per-part events). A deleted message
+  id is final: a later replay of it stays dead, and its delete marker
+  (a few dozen bytes, no body) stays on the share so a viewer that
+  reconnects days later still receives the delete.
 - HTTP fallback: `POST /api/share/<hex-suffix>` (Bearer user token or
   CREATE_TOKEN; anonymous ownerless allowed on public servers; the URL
   suffix is required by routing but ignored, the share id is generated

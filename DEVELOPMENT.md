@@ -41,10 +41,10 @@ Tiers, each one bounded-scheduler wave (`scripts/run-matrix.mjs <tier>`; waves m
 
 | Command | Runs | Wave |
 |---|---|---|
-| `npm test` (= `test:fast`) | the dev loop: unit, index, paging, auth, v2-mock, manual-core. Every backend is the Bun server (no wrangler, no workerd) and at most 4 suites run at once | ~33s |
+| `npm test` (= `test:fast`) | the dev loop: unit, store, index, paging, auth, v2-mock, manual-core. Every backend is the Bun server (no wrangler, no workerd) and at most 4 suites run at once | ~35s |
 | `npm run test:quick` | the CI gate: the fast tier + regression (three-variant parity) + tui-flow, the shared worker on wrangler | ~60s |
 | `npm run test:serve` | the real-host shards on demand: allmode, engine1, engine2, fanout, enroll a/b/public | ~100s |
-| `npm run test:full` | everything on wrangler, the production runtime — the pre-push gate | ~115s |
+| `npm run test:full` | everything on wrangler, the production runtime, plus the layout migration suite — the pre-push gate | ~125s |
 
 A wave over its budget (about 30% above the measured figure) fails the run. `OPENSHARE_MATRIX_CONCURRENCY` caps the scheduler window, `OPENSHARE_MATRIX_BACKEND=bun` puts an explicit suite list on the Bun shared worker, `OPENSHARE_SUITE_TIMING=1` prints boot-phase timings, `OSH_MATRIX_BUDGET_S` overrides the budget (0 disables).
 
@@ -52,6 +52,7 @@ A wave over its budget (about 30% above the measured figure) fails the run. `OPE
 |---|---|
 | unit | the pure in-process blocks against `dist`: contract tombstone shape, config layering and enums, task-prompt pairing and the system-prompt similarity rule, the backfill page walk (v1/v2 cursors, stall guard), redaction |
 | regression | parity: legacy single file == standalone build == package (== package-dir via file:// URL) |
+| store | the worker's content-row store (`share-worker/store.mjs`) against an in-memory storage with rollback: window, seal, copy-on-write rows, buckets, permanent delete markers, the migration of every older layout, and a failure injected at every write of a sealing sync (rollback + converging replay) |
 | tui-reactivity (`ci:package`) | the compiled TUI dialogs against the real @opentui renderer: menu selection repaints, info-dialog keyboard focus moves and enter activates it, prompt round-trips, size picker applies — catches the "painted once, never repaints" class mock-host flow tests cannot see (family-plugin discipline) |
 | manual (core/allmode/engine shards) | dormancy, flag/backfill, unshare, re-share, read-auth opts, all-mode gating, undo tombstones, completed debounce, turn sockets, finalize, queued-prompt ordering (S13) |
 | tui-flow | share/manager flows, config write targets, enrollment, admin console, gone detection, size prefs |
@@ -62,6 +63,7 @@ A wave over its budget (about 30% above the measured figure) fails the run. `OPE
 | big (×backends) | scale: ~3k items incl. MB-size parts through sharded storage — full `/data`, zero stuck revs |
 | cli / npm-e2e (on demand) | real `opencode run` with the CI bundle / package; the published npm package by registry spec (`node scripts/npm-e2e.mjs` — no npm alias by design: on-demand only) |
 | index / paging (×backends) | the paged-read contract: page budgets and the cursor walk, seek and forward pages, the per-session index and previews, the boot-index tuple cap, the unpaged 413 ceiling (wrangler), tombstones through `since`, pause status transitions |
+| migration (full tier, wrangler) | end to end on the real runtime: a share written by the PREVIOUS layout's worker (checked out from git) is read unchanged by the current one, moves to the content row on its first write, and reads identically afterwards; skipped on a shallow checkout |
 | viewer (`share-viewer`, `npm run test:viewer`) | the built viewer in a real browser against the local rig — see **Browser probe** below; not in the plugin matrix |
 
 What runs where: CI (`.github/workflows/ci.yml`) runs the **quick gate** on every push/PR — validate (typecheck + build + pack dry-run) then a `tests` job running `npm run test:quick` with the opencode CLI (pinned in the workflow) and wrangler (share-plugin devDependency) on the runner. The full matrix (fanout, enroll shards, big, engine shards) stays a local-before-push obligation: the quick gate covers the critical lanes, the full wave is the pre-release ritual.

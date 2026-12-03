@@ -221,7 +221,7 @@ All flows and the sidebar chip: [plugin README — TUI](share-plugin/README.md#t
 
 ## The viewer
 
-Each share serves a self-contained page at `<worker>/s/<id>` (subagent sub-pages at `/s/<id>/<N>`). The page live-updates over WebSocket with smart sync (your scroll and expansion state survive every update), falls back to polling, and never requires a refresh. Twelve views render over one virtualized SDK — a multi-thousand-message share costs the same DOM as a small one. Search matches prompts and responses, focus mode isolates one turn, deep links point at any message, and every view exports the session as an import-ready JSON. Any share can also be frozen into one offline HTML file - see [Take it with you](#take-it-with-you-snapshots).
+Each share serves a self-contained page at `<worker>/s/<id>` (subagent sub-pages at `/s/<id>/<N>`). The page live-updates over WebSocket with smart sync (your scroll and expansion state survive every update), catches up when the connection returns, and never requires a refresh. Twelve views render over one virtualized SDK — a multi-thousand-message share costs the same DOM as a small one. Search matches prompts and responses, focus mode isolates one turn, deep links point at any message, and every view exports the session as an import-ready JSON. Any share can also be frozen into one offline HTML file - see [Take it with you](#take-it-with-you-snapshots).
 
 The tour, settings, and internals: [viewer README](share-viewer/README.md).
 
