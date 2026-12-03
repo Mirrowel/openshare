@@ -1101,17 +1101,25 @@ try {
       })
       // the join flush lands the turn so far: the pre-join chunks ride it
       const joined = await waitFor(() => (frames.some((f) => (f.items ?? []).some((i) => i.type === "message" && i.data?.type === "assistant" && (i.data?.content ?? []).some((c) => c?.text?.includes("chunk1")))) ? frames : undefined), "S18: the join flush carries the pre-join text", 15000)
-      const rev0 = joined.at(-1).rev
+      // the JOIN flush is the frame that first carries the streamed text; by
+      // the time this polls, the turn may already have ended and landed a
+      // later frame, so the last frame is not necessarily the join
+      const hasJoin = (f) => (f.items ?? []).some((i) => i.type === "message" && i.data?.type === "assistant" && (i.data?.content ?? []).some((c) => c?.text?.includes("chunk1")))
+      const rev0 = frames.find(hasJoin).rev
       const before = (await (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()).rev
-      check("S18: a viewer joining mid-turn lands the text streamed before the join", rev0 > 0 && before === rev0, `rev ${rev0}`)
+      check("S18: a viewer joining mid-turn lands the text streamed before the join", rev0 > 0 && before >= rev0, `rev ${rev0}`)
+      // the text rides the JOIN flush itself (the first full frame after
+      // the attach), not the turn's end flush: a turn that ended before
+      // the viewer joined cannot show this and is reported as such
+      check("S18: the join flush itself carries the text streamed before the join", frames.find((f) => f.kind !== "paged")?.rev === rev0, `join frame rev ${frames.find((f) => f.kind !== "paged")?.rev}, text at rev ${rev0}`)
       await waitFor(() => (hints.length >= 3 ? hints : undefined), "S18: hints while the turn runs", 30000)
       const grown = hints.map((h) => h.e.map(textOf).join(""))
       const midRev = (await (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()).rev
       const all = grown.join("")
       check("S18: a watched turn streams hints to the viewer", hints.length >= 3, `${hints.length} hints`)
-      check("S18: the hints carry the turn's text as it grows", all.includes("chunk") && grown.at(-1).length > 0, `${grown.filter((t) => t).length} text-bearing hints, ${all.length} chars`)
+      check("S18: the hints carry the turn's text as it grows", all.includes("chunk") && grown.some((x) => x.length > 0), `${grown.filter((t) => t).length} text-bearing hints, ${all.length} chars`)
       const frameRevs = frames.map((f) => f.rev)
-      check("S18: every hint extends a rev the viewer was persisted, none moved it", hints.every((h) => frameRevs.includes(h.rev)) && hints.some((h) => h.rev === rev0) && midRev >= rev0, `hint revs ${[...new Set(hints.map((h) => h.rev))].join(",")} frame revs ${[...new Set(frameRevs)].join(",")}`)
+      check("S18: every hint extends a rev the viewer was persisted, none moved it", hints.every((h) => frameRevs.includes(h.rev) && h.rev >= rev0) && midRev >= rev0, `hint revs ${[...new Set(hints.map((h) => h.rev))].join(",")} frame revs ${[...new Set(frameRevs)].join(",")}`)
       check("S18: a secret printed mid-stream is redacted in the hints", !JSON.stringify(hints).includes("AKIA") && JSON.stringify(hints).includes("redacted"), JSON.stringify(hints).match(/redacted[^"]{0,30}/)?.[0] ?? "(no redaction marker seen)")
       viewer.close()
       await p

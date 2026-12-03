@@ -2494,6 +2494,11 @@ export function createEngine(deps: EngineDeps): Engine {
     // (child prompts are created during the task call, well inside the
     // flush debounce), and any re-enqueued message lands in this frame
     stampsPass(st)
+    // token deltas only note their message; normalize them NOW, so a
+    // flush that no hint tick ran for yet (a viewer's join in turn mode,
+    // the first mid-turn persist) carries the text as written so far
+    // instead of the part's last whole update
+    rebuildHinted(st)
     const items = Array.from(st.queue.values())
     st.queue.clear()
     // a message the hint stream grew past its queued snapshot (v1 token
@@ -2956,18 +2961,25 @@ export function createEngine(deps: EngineDeps): Engine {
    * arrive is persisted instead of hinted. */
   const HINT_ENTRY_MAX = 256 * 1024
 
+  /** Track a message item for the hint stream and for flushes: a flush
+   * substitutes the newest tracked copy for the queued snapshot (a grown
+   * snapshot or a later whole item), so a whole item always replaces what
+   * was tracked, hints on or off. Only the dirty set needs hints on. */
   const trackHint = (st: SessionState, entry: ItemEntry | undefined) => {
-    if (!entry || entry.item.type !== "message" || !st.hintOn) return
+    if (!entry || entry.item.type !== "message") return
     st.hintItems.set(entry.key, entry.item)
-    st.hintDirty.add(entry.key)
     const mid = (entry.item.data as { id?: unknown } | undefined)?.id
     if (typeof mid === "string") st.hintByMsg.set(mid, entry.key)
+    if (st.hintOn) st.hintDirty.add(entry.key)
   }
 
   /** v1 token delta: the part's text grows in place. The merged part
    * always grows (a flush mid-turn then persists the text as written so
-   * far, not the last whole-part update); the hint side only notes the
-   * message, which the next tick normalizes once instead of per token. */
+   * far, not the last whole-part update); the message is only noted here
+   * and normalized once before the next hint tick or flush, not per
+   * token. Noted whether or not anyone watches: a viewer's join flush is
+   * the first flush of an unwatched turn, and it must carry the text
+   * streamed before the join. */
   const ingestDelta = (st: SessionState, sid: string, p: Record<string, unknown>) => {
     const messageID = typeof p.messageID === "string" ? p.messageID : ""
     const partID = typeof p.partID === "string" ? p.partID : ""
@@ -2976,7 +2988,7 @@ export function createEngine(deps: EngineDeps): Engine {
     const delta = typeof p.delta === "string" ? p.delta : ""
     if (!e?.info || !part || !delta || p.field !== "text" || typeof part.text !== "string") return
     part.text += delta
-    if (st.hintOn) st.hintDelta.set(messageID, sid)
+    st.hintDelta.set(messageID, sid)
   }
 
   /** v2 stream delta (`session.text.delta` / `session.reasoning.delta`,
@@ -3013,8 +3025,10 @@ export function createEngine(deps: EngineDeps): Engine {
     st.hintDirty.add(key)
   }
 
-  /** Bring the delta-grown messages up to date in the hint stream (one
-   * normalization and trust pass per tick and message). */
+  /** Bring the delta-grown messages up to date (one normalization and
+   * trust pass per tick or flush and message). The grown snapshot rides
+   * the next flush as that message (frameFrom substitutes it), hints on
+   * or off; only the hint stream's dirty set depends on hints being on. */
   const rebuildHinted = (st: SessionState) => {
     if (!st.hintDelta.size) return
     const due = [...st.hintDelta]
@@ -3033,7 +3047,11 @@ export function createEngine(deps: EngineDeps): Engine {
         })
       }
       const entry = itemFor("message", res.message as Record<string, unknown>, sid)
-      if (entry) trackHint(st, redactEntry(st, entry))
+      if (!entry) continue
+      const clean = redactEntry(st, entry)
+      st.hintItems.set(clean.key, clean.item)
+      st.hintByMsg.set(mid, clean.key)
+      if (st.hintOn) st.hintDirty.add(clean.key)
     }
   }
 
