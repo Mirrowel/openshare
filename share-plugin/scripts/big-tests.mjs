@@ -141,27 +141,36 @@ try {
   // ---- B4: tombstone cascade at scale ------------------------------------
   const casMsg = { type: "message", data: { id: "msg_cas", role: "assistant", sessionID: "ses_big" } }
   const casParts = Array.from({ length: 50 }, (_, i) => ({ type: "part", data: { id: `prt_cas_${i}`, messageID: "msg_cas", type: "text", text: `cascade ${i}` } }))
+  // a look-alike id: a pattern match (`_` is a wildcard to LIKE, which
+  // also ignores case) would take its part with the cascade
+  const lookMsg = { type: "message", data: { id: "msg-cas", role: "assistant", sessionID: "ses_big" } }
+  const lookPart = { type: "part", data: { id: "prt_look_0", messageID: "msg-cas", type: "text", text: "look-alike" } }
   const before = ((await req(W, "GET", `/api/share/${ID}/data`, { timeoutMs: 60000 })).json?.data ?? []).length
-  const r4 = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [casMsg, ...casParts] } })
+  const r4 = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [casMsg, ...casParts, lookMsg, lookPart] } })
   ok("B4 cascade fixture staged", r4.json?.ok === true)
   const mid = ((await req(W, "GET", `/api/share/${ID}/data`, { timeoutMs: 60000 })).json?.data ?? []).length
-  ok("B4 staged count exact", mid === before + 51, `${before} -> ${mid}`)
+  ok("B4 staged count exact", mid === before + 53, `${before} -> ${mid}`)
   const r4b = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [{ type: "message", data: { id: "msg_cas" }, del: true }] } })
   ok("B4 tombstone accepted", r4b.json?.ok === true)
   const after = (await req(W, "GET", `/api/share/${ID}/data`, { timeoutMs: 60000 })).json
   const afterItems = after.data ?? []
   ok("B4 cascade removed message + all 50 parts", afterItems.length === mid - 51 && !afterItems.some((i) => i?.data?.id === "msg_cas") && !afterItems.some((i) => String(i?.data?.id ?? "").startsWith("prt_cas_")), `${mid} -> ${afterItems.length}`)
+  ok("B4 the cascade is an exact prefix: a look-alike message and its part stay", afterItems.some((i) => i?.data?.id === "msg-cas") && afterItems.some((i) => i?.data?.id === "prt_look_0"))
   ok("B4 status still queryable", after.status === "live" || after.status === "completed", after.status)
 
   // ---- B5: per-frame last-wins ordering ----------------------------------
   const X = { type: "message", data: { id: "msg_lw_X", role: "user", sessionID: "ses_big" } }
   const Y = { type: "message", data: { id: "msg_lw_Y", role: "user", sessionID: "ses_big" } }
+  // X carries a legacy part: a frame that deletes and re-sends X in one
+  // go leaves both (the cascade runs for final deletes only)
+  const r5p = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [X, { type: "part", data: { id: "prt_lw_X_0", messageID: "msg_lw_X", type: "text", text: "x part" } }] } })
+  ok("B5 X staged with a part", r5p.json?.ok === true)
   const r5a = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [{ ...X, del: true }, X] } })
   ok("B5 tombstone-then-upsert accepted", r5a.json?.ok === true)
   const r5b = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [Y, { ...Y, del: true }] } })
   ok("B5 upsert-then-tombstone accepted", r5b.json?.ok === true)
   const d5 = (await req(W, "GET", `/api/share/${ID}/data`, { timeoutMs: 60000 })).json?.data ?? []
-  ok("B5 last-wins: X live, Y gone", d5.some((i) => i?.data?.id === "msg_lw_X") && !d5.some((i) => i?.data?.id === "msg_lw_Y"))
+  ok("B5 last-wins: X live with its part, Y gone", d5.some((i) => i?.data?.id === "msg_lw_X") && d5.some((i) => i?.data?.id === "prt_lw_X_0") && !d5.some((i) => i?.data?.id === "msg_lw_Y"))
 
   // ---- B6: status settles via sync ----------------------------------------
   const r6 = await req(W, "POST", `/api/share/${ID}/sync`, { body: { secret: SECRET, data: [], status: "completed" } })

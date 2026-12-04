@@ -751,8 +751,18 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     // existed must still rebuild once: its older rows are not indexed
     const firstMessages = !db.query("SELECT 1 AS x FROM items WHERE shareId = ? AND key LIKE 'message/%' LIMIT 1").get(shareId)
     let indexed = 0
+    // one action per key, last arrival wins (worker parity): a frame
+    // holding [tombstone X, X] leaves X live, writes no tombstone, and an
+    // unchanged X writes nothing. Keys come from the fitted items: an
+    // oversize item may lose the fields its raw key was built from
+    const collapsed = new Map<string, unknown>()
     for (const raw of rest) {
-      const it = (raw as { del?: boolean }).del ? raw : fitItem(raw)
+      const fitted = (raw as { del?: boolean })?.del ? raw : fitItem(raw)
+      const key = itemKey(fitted)
+      if (key) collapsed.set(key, fitted)
+    }
+    const cascades: string[] = []
+    for (const it of collapsed.values()) {
       const key = itemKey(it)
       if (!key) continue
       // upserts and deletes both keep a ROW: rev + del power the /data
@@ -761,6 +771,9 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       // filter del rows, delta readers re-emit the tombstone verbatim
       const del = (it as { del?: boolean }).del ? 1 : 0
       const itemJson = JSON.stringify(it)
+      // cascade for every final delete, written or already dead: a part a
+      // later stale chunk re-added dies with its message (worker parity)
+      if (del && (it as { type?: string }).type === "message" && (it as { data?: { id?: string } }).data?.id) cascades.push((it as { data: { id: string } }).data.id)
       // an item the share already holds byte for byte is not a write
       // (worker parity): every plugin activation backfills the whole
       // session, and a stale replay of a deleted message stays dead
@@ -783,15 +796,16 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
         }
       }
       batch.push(it)
-      if (del && (it as { type?: string }).type === "message" && (it as { data?: { id?: string } }).data?.id) {
-        // cascade: legacy v1 part shards die hard — the message marker
-        // supersedes them for delta readers
-        const prefix = `part/${(it as { data: { id: string } }).data.id}/`
-        const parts = db.query("SELECT key, item FROM items WHERE shareId = ? AND key LIKE ? AND del = 0").all(shareId, prefix + "%") as Array<{ key: string; item: string }>
-        for (const p of parts) {
-          db.query("DELETE FROM items WHERE shareId = ? AND key = ?").run(shareId, p.key)
-        }
-      }
+    }
+    // the cascade runs after the loop, as the worker orders it: legacy v1
+    // part shards die hard once their message is deleted, a part written
+    // earlier in this frame included. An exact prefix, not LIKE (an id
+    // holds `_`, a wildcard there); the length is taken in SQLite's own
+    // units, so an id outside the BMP compares the same on both sides
+    for (const id of cascades) {
+      const prefix = `part/${id}/`
+      const parts = db.query("SELECT key FROM items WHERE shareId = ? AND substr(key, 1, length(?)) = ? AND del = 0").all(shareId, prefix, prefix) as Array<{ key: string }>
+      for (const p of parts) db.query("DELETE FROM items WHERE shareId = ? AND key = ?").run(shareId, p.key)
     }
     if (firstMessages && indexed > 0) db.query("INSERT OR IGNORE INTO msg_index_meta (shareId, builtAt, schema) VALUES (?, ?, ?)").run(shareId, Date.now(), INDEX_SCHEMA)
     const status = body.status && STATUSES.has(body.status) ? body.status : share.status
