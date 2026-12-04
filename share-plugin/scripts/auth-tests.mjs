@@ -118,7 +118,14 @@ function wsSession(url, token) {
     })
   const lastInit = async () => log.filter((f) => f.op === "init").at(-1)
   const logOf = (op) => log.filter((f) => f.op === op)
-  return { open, openAt, send, wait, waitNext, close, lastInit, logOf }
+  /** A frame sent as-is, for what the server must refuse before it
+   * parses anything. */
+  const raw = (text) => {
+    try {
+      ws.send(text)
+    } catch {}
+  }
+  return { open, openAt, send, raw, wait, waitNext, close, lastInit, logOf }
 }
 
 // The HTTP create route requires a hex URL suffix (POST /api/share/<hex>);
@@ -548,6 +555,41 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     ok("T24b2 root delete works", (await req(W1, "DELETE", `/api/share/${seqShare.id}`, { token: CREATE_TOKEN })).json?.ok === true)
     const after = (await req(W1, "GET", "/api/admin/shares", { token: CREATE_TOKEN })).json?.shares ?? []
     ok("T24b3 seq share gone", !after.some((s) => s.id === seqShare.id))
+  }
+
+  // T46 — a refusal the frame itself causes is final and says so, and the
+  // chunk that ends a session backfill seals the write window. The plugin
+  // used to take every error for a transport failure and replay a refused
+  // frame forever.
+  {
+    const w = wsSession(W1, CREATE_TOKEN)
+    w.send({ op: "init", create: { sessionID: "ses_t46" } })
+    await w.wait("init")
+    // past both servers' socket cap (4M worker, 8M Bun), refused unparsed
+    const cap = BACKEND === "bun" ? 8_000_000 : 4_000_000
+    w.raw(JSON.stringify({ op: "sync", seq: 1, items: [{ type: "message", data: { id: "msg_t46_huge", text: "x".repeat(cap + 100) } }] }))
+    const tooLarge = await w.wait("error")
+    ok("T46 a frame past the socket cap is refused as final, with a reason", tooLarge.error === "payload too large" && tooLarge.reason === "too_large" && tooLarge.fatal === true, JSON.stringify(tooLarge))
+    w.raw("{not json")
+    const badJson = await w.waitNext("error")
+    ok("T46 an unparsable frame is refused as final too", badJson.reason === "bad_json" && badJson.fatal === true, JSON.stringify(badJson))
+    w.send({ op: "sync", seq: 7, items: [{ type: "message", sessionID: "ses_t46", data: { id: "constructor", type: "user", time: { created: 1 }, text: "x" } }] })
+    const badFrame = await w.wait("nack")
+    ok("T46 a frame the server will never take is refused as final and names itself", badFrame.seq === 7 && badFrame.ok === false && badFrame.fatal === true && badFrame.reason === "bad_frame", JSON.stringify(badFrame))
+    // the seal: rows are the worker's bill, and a root socket's ack carries them
+    const wrangler = BACKEND !== "bun"
+    const msg = (i) => ({ type: "message", sessionID: "ses_t46", data: { id: `msg_t46_${i}`, type: "assistant", time: { created: i }, content: [{ type: "text", text: "s".repeat(2000) + i }] } })
+    w.send({ op: "sync", seq: 10, items: [msg(1), msg(2)] })
+    const a = await w.wait("ack")
+    w.send({ op: "sync", seq: 11, items: [msg(3)], seal: true })
+    const b = await w.waitNext("ack")
+    ok("T46 a sealing chunk lands and costs one frozen row and its bucket over a plain sync", b.seq === 11 && b.rev === a.rev + 1 && (!wrangler || b.gov?.rows - a.gov?.rows === 3), `${JSON.stringify(b.gov)} after ${JSON.stringify(a.gov)}`)
+    w.send({ op: "sync", seq: 12, items: [msg(3)], seal: true })
+    const c = await w.waitNext("ack")
+    ok("T46 a replayed sealing chunk that lands nothing writes nothing", c.seq === 12 && c.noop === true && c.rev === b.rev && (!wrangler || c.gov?.rows === b.gov?.rows), JSON.stringify(c))
+    w.close()
+    const share = (await req(W1, "GET", "/api/admin/shares", { token: CREATE_TOKEN })).json?.shares?.find((s) => s.sessionID === "ses_t46")
+    if (share) await req(W1, "DELETE", `/api/share/${share.id}`, { token: CREATE_TOKEN })
   }
 
   // T42 - the plugin socket belongs to ONE share, and the socket-only

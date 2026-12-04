@@ -192,9 +192,10 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes } from "./store.mjs"
+import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget } from "./store.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
+import { fitItem } from "../tools/fit-item.mjs"
 
 /** The governor's tick: how often the sweeper re-counts the day's active
  * shares (one alarm row each) and how long a share trusts the count. */
@@ -492,12 +493,12 @@ export default {
         // byte budget, so 8MB covers every legit body (plus envelope) —
         // anything bigger is a hostile/buggy client. Refuse before parsing.
         const text = await req.text()
-        if (text.length > 8_000_000) return json(413, { error: "payload too large" })
+        if (text.length > 8_000_000) return json(413, { error: "payload too large", reason: "too_large", fatal: true })
         const body = (() => { try { return JSON.parse(text) } catch { return {} } })()
         const ident = await resolveIdentity(env, req, body)
         const r = await shareStub(env, id).fetch("https://do/sync", {
           method: "POST",
-          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status }),
+          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status, seal: body.seal === true }),
         })
         return json(r.status, await r.json())
       }
@@ -880,7 +881,6 @@ async function pbkdf2(value, salt) {
 // it: a whole-share render of a large session exceeded the isolate's
 // memory limit (23 MB of items peaked at 170 MB).
 // ---------------------------------------------------------------------------
-const MAX_ITEM_JSON = 1_500_000
 /** Whole-share renders (unpaged /data, WS first frame, snapshot) stop
  * here; larger shares answer 413 and are read paged. A whole-share
  * render peaks near 7x the serialized size in isolate memory (a 23 MB
@@ -898,39 +898,6 @@ const PRESENCE_STALE_MS = 24 * 3600 * 1000
  * slot is missing and the share is rebuilt once. New rows maintain their
  * index at sync, so the marker never expires. */
 const INDEX_BUILT = "idxbuilt"
-
-// Clip the largest string fields (deep) until the item fits the shard cap.
-// The share is a view artifact, not a source of truth — a visible
-// truncation marker beats a dead share. Falls back to a stub if the
-// structure refuses to fit (in practice unreachable: halving ≥1024-char
-// strings converges).
-function fitItem(it) {
-  let s = JSON.stringify(it)
-  if (s.length <= MAX_ITEM_JSON) return it
-  const clone = structuredClone(it)
-  const clips = []
-  const walk = (obj) => {
-    if (!obj || typeof obj !== "object") return
-    if (Array.isArray(obj)) { for (const v of obj) walk(v); return }
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof v === "string" && v.length > 1024) clips.push({ obj, key: k, len: v.length })
-      else if (v && typeof v === "object") walk(v)
-    }
-  }
-  walk(clone)
-  clips.sort((a, b) => b.len - a.len)
-  for (let round = 0; round < 4 && JSON.stringify(clone).length > MAX_ITEM_JSON; round++) {
-    for (const c of clips) {
-      c.obj[c.key] = c.obj[c.key].slice(0, Math.max(1024, Math.floor(c.obj[c.key].length / 2))) + "\n…[openshare: field truncated for share]"
-      if (JSON.stringify(clone).length <= MAX_ITEM_JSON) break
-    }
-  }
-  if (JSON.stringify(clone).length > MAX_ITEM_JSON) {
-    return { type: it.type, sessionID: it.sessionID, data: { id: it.data?.id }, _oshDropped: "oversize" }
-  }
-  clone._oshTruncated = true
-  return clone
-}
 
 export class ShareDO {
   constructor(state, env) {
@@ -1189,8 +1156,13 @@ export class ShareDO {
     return this.enqueue(() =>
       this.pluginFrame(ws, message).catch((e) => {
         // a thrown handler must still answer: the plugin would otherwise
-        // wait out its handshake deadline on a silent socket
-        try { ws.send(JSON.stringify({ op: "error", error: e?.message || String(e) })) } catch {}
+        // wait out its handshake deadline on a silent socket. The frame's
+        // seq rides along, so the plugin counts the failure on that frame
+        try {
+          let seq
+          try { seq = JSON.parse(message)?.seq } catch {}
+          ws.send(JSON.stringify({ op: "error", error: e?.message || String(e), reason: "internal", ...(typeof seq === "number" ? { seq } : {}) }))
+        } catch {}
       }),
     )
   }
@@ -1261,8 +1233,8 @@ export class ShareDO {
     // the invocation's CPU on its parse. Twice a sync chunk's budget
     // (share-plugin SYNC_FRAME_BYTES, 2 MB): every chunk and an oversize
     // single item pass, a hostile frame does not
-    if (String(message).length > 4_000_000) return send({ op: "error", error: "payload too large" })
-    try { frame = JSON.parse(message) } catch { return send({ op: "error", error: "bad json" }) }
+    if (String(message).length > 4_000_000) return send({ op: "error", error: "payload too large", reason: "too_large", fatal: true })
+    try { frame = JSON.parse(message) } catch { return send({ op: "error", error: "bad json", reason: "bad_json", fatal: true }) }
     const st = this.sockState(ws)
     // frame auth: the token rides the socket instead of the query string
     if (frame.op === "auth") {
@@ -1319,10 +1291,14 @@ export class ShareDO {
       return
     }
     if (frame.op === "sync") {
-      const [, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
+      const [code, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status, seal: frame.seal === true })
       // echo the client frame seq: the plugin tracks pending per-chunk
-      // and clears exactly what was acked
-      return send({ op: out.ok ? "ack" : "nack", ...out, seq: frame.seq })
+      // and clears exactly what was acked. A refusal the frame itself
+      // causes (its shape can never land) says so: the plugin sets the
+      // frame aside instead of replaying it forever. The other refusals
+      // are standing states with their own handling (gone, paused, gate,
+      // quota, fair share).
+      return send({ op: out.ok ? "ack" : "nack", ...out, seq: frame.seq, ...(code === 400 || code === 413 ? { reason: code === 413 ? "too_large" : "bad_frame", fatal: true } : {}) })
     }
     if (frame.op === "delete") {
       // this socket handler already runs inside the frame chain: the
@@ -1661,31 +1637,36 @@ export class ShareDO {
    * whole-share read, as it always did, but on the frame chain and in
    * one transaction: a share whose first sync is migrating it to the
    * content row at the same time must not be written twice. */
-  async migrateBlobOnRead() {
-    await this.enqueue(() =>
-      this.state.storage.transaction(async (tx) => {
-        const legacy = await tx.get("items")
-        if (legacy === undefined) return
-        const live = await tx.get("live")
-        if (live && live.layout === LAYOUT) {
-          await tx.delete("items") // the sync's migration left nothing to move
-          return
-        }
-        for (const [k, v] of Object.entries(legacy)) await tx.put("i:" + k, v)
-        await tx.delete("items")
-        // a paged read that ran before this saw no message rows and may
-        // have marked an empty index as built: it rebuilds from the rows
-        const stale = []
-        let cursor
-        do {
-          const page = await tx.list({ prefix: "idx:", cursor })
-          for (const k of page.keys()) stale.push(k)
-          const complete = page.listComplete ?? page.list_complete
-          cursor = complete ? undefined : page.cursor
-        } while (cursor)
-        await tx.delete(["idxbuilt", ...stale])
-      }),
-    )
+  async migrateBlobOnRead(tx) {
+    // a caller inside its own transaction hands it over and the move
+    // joins it: a transaction() started from within another is not allowed
+    if (tx) return this.migrateBlobIn(tx)
+    await this.enqueue(() => this.state.storage.transaction((t) => this.migrateBlobIn(t)))
+  }
+
+  async migrateBlobIn(tx) {
+    {
+      const legacy = await tx.get("items")
+      if (legacy === undefined) return
+      const live = await tx.get("live")
+      if (live && live.layout === LAYOUT) {
+        await tx.delete("items") // the sync's migration left nothing to move
+        return
+      }
+      for (const [k, v] of Object.entries(legacy)) await tx.put("i:" + k, v)
+      await tx.delete("items")
+      // a paged read that ran before this saw no message rows and may
+      // have marked an empty index as built: it rebuilds from the rows
+      const stale = []
+      let cursor
+      do {
+        const page = await tx.list({ prefix: "idx:", cursor })
+        for (const k of page.keys()) stale.push(k)
+        const complete = page.listComplete ?? page.list_complete
+        cursor = complete ? undefined : page.cursor
+      } while (cursor)
+      await tx.delete(["idxbuilt", ...stale])
+    }
   }
 
   /** Build every session's index from the message rows, in bounded
@@ -1803,29 +1784,6 @@ export class ShareDO {
     return { items: redactItems(items, meta.private), cursor: page.cursor, total: list.length }
   }
 
-  /** The share's current rev, from whichever row carries it. */
-  async currentRev() {
-    const got = await this.state.storage.get(["meta", "live"])
-    const live = got.get("live")
-    if (live && live.layout === LAYOUT) return live.rev ?? 0
-    return got.get("meta")?.rev ?? 0
-  }
-
-  /** A viewer's first frame, built against the share as it is NOW. The
-   * frame comes from one hot-row snapshot; when a sync lands while it is
-   * built, it is built once more (bounded), so no commit can fall between
-   * the snapshot and the frame. Returns null for a share that is gone. */
-  async stableFirstFrame(url) {
-    let out = null
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const { meta, live } = await this.load()
-      if (!meta) return null
-      out = { frame: await this.firstFrame(url, meta, live), rev: meta.rev ?? 0 }
-      if ((await this.currentRev()) === out.rev) return out
-    }
-    return out
-  }
-
   /** The first frame's handshake. Cases (delta frames only for clients
    * that ANNOUNCED capability - an old cached bundle treats any non-empty
    * first frame as the full set and would prune everything not in a
@@ -1838,7 +1796,7 @@ export class ShareDO {
    *   else (no delta, or since > rev) -> FULL frame - since > rev means
    *                   the server rewound/recreated and the viewer MUST
    *                   prune what no longer exists */
-  async firstFrame(url, meta, live) {
+  async firstFrame(url, meta, live, tx) {
     const sinceRaw = url.searchParams.get("since")
     const since = sinceRaw === null ? NaN : Number(sinceRaw)
     const wantsDelta = url.searchParams.get("delta") === "1"
@@ -1862,7 +1820,7 @@ export class ShareDO {
       // block rides along.
       const sid = meta.sessionID ?? ""
       // the oldest layout becomes keyed rows before the index is built
-      if (!live) await this.migrateBlobOnRead()
+      if (!live) await this.migrateBlobOnRead(tx)
       const body = await this.messagePage(meta, live, sid, null, false, pageBudget("first"))
       const skeleton = await this.skeletonItems(meta)
       // every session's index rides the first frame: subagent pages
@@ -1965,24 +1923,53 @@ export class ShareDO {
         this.state.acceptWebSocket(pair[1], ["plugin"])
         return new Response(null, { status: 101, webSocket: pair[0] })
       }
-      const gate = await this.load()
-      if (!gate.meta) return new Response("gone", { status: 404 })
-      if (gate.meta.auth) {
-        // browsers authenticate the WS with the session cookie
-        const token = (req.headers.get("cookie") ?? "").split(";")
-          .map((c) => c.trim().split("="))
-          .filter(([k]) => k === `osh_${this.state.id.name}`)
-          .map(([, ...v]) => v.join("="))[0] ?? ""
-        if (!(await this.validToken(token))) return new Response("auth required", { status: 401 })
-      }
-      // the first frame is built BEFORE the socket joins the audience:
-      // a frame built against a share state older than the viewer's
-      // `since` would be a silent gap (nothing polls any more)
-      const built = await this.stableFirstFrame(url)
-      if (!built) return new Response("gone", { status: 404 })
+      // browsers authenticate the WS with the session cookie
+      const cookie = (req.headers.get("cookie") ?? "").split(";")
+        .map((c) => c.trim().split("="))
+        .filter(([k]) => k === `osh_${this.state.id.name}`)
+        .map(([, ...v]) => v.join("="))[0] ?? ""
+      // the first frame is built and the socket accepted inside ONE
+      // transaction: the object takes no other event while it runs, so no
+      // sync can land between the frame's state and the socket joining the
+      // audience (a frame older than the viewer's `since` would be a
+      // silent gap: nothing polls any more). That one read of the content
+      // row serves the gate, the frame and the rev the frame carries.
       const pair = new WebSocketPair()
-      this.state.acceptWebSocket(pair[1], ["viewer"])
-      this.viewerJoins = (this.viewerJoins ?? 0) + 1
+      let gate = null
+      let frame = null
+      let refused = 0
+      await this.state.storage.transaction(async (tx) => {
+        try {
+          gate = await this.load()
+          if (!gate.meta) {
+            refused = 404
+            return
+          }
+          if (gate.meta.auth && !(await this.validToken(cookie))) {
+            refused = 401
+            return
+          }
+          frame = await this.firstFrame(url, gate.meta, gate.live, tx)
+        } catch {
+          refused = 500
+        }
+        if (!refused) {
+          this.state.acceptWebSocket(pair[1], ["viewer"])
+          this.viewerJoins = (this.viewerJoins ?? 0) + 1
+          try {
+            if (frame) pair[1].send(frame)
+          } catch {
+            // a viewer whose first frame did not land must not sit on a
+            // silent socket: closed, it reconnects and asks again
+            try {
+              pair[1].close(1011, "first frame failed")
+            } catch {}
+          }
+        }
+      })
+      if (refused === 404) return new Response("gone", { status: 404 })
+      if (refused === 401) return new Response("auth required", { status: 401 })
+      if (refused) return new Response("first frame failed", { status: 500 })
       this.notifyViewers()
       // viewer liveness for the private meta surface; write-throttled to
       // once a minute so reconnect storms cannot churn storage. Only that
@@ -2000,13 +1987,6 @@ export class ShareDO {
           }),
         )
       }
-      try {
-        // a sync that committed between the build and the accept broadcast
-        // to no socket here: build once more when the rev moved
-        let frame = built.frame
-        if ((await this.currentRev()) !== built.rev) frame = (await this.stableFirstFrame(url))?.frame ?? frame
-        if (frame) pair[1].send(frame)
-      } catch {}
       return new Response(null, { status: 101, webSocket: pair[0] })
     }
     if (path === "/init" && req.method === "POST") {
@@ -2187,39 +2167,43 @@ export class ShareDO {
       const body = await req.json()
       // through the frame chain like a socket sync: concurrent applies
       // otherwise read the same meta and overwrite each other's rev
-      const r = await this.enqueue(() => this.apply(body))
-      return json(r[0], r[1])
+      const [code, out] = await this.enqueue(() => this.apply(body))
+      // a refusal the request's own shape causes is final for it (same
+      // contract as the socket's nack)
+      return json(code, code === 400 || code === 413 ? { ...out, reason: code === 413 ? "too_large" : "bad_frame", fatal: true } : out)
     }
 
     if (path === "/data") {
-      const { meta, live } = await this.load()
-      if (!meta) return json(404, { data: [], status: "gone", rev: 0 })
-      if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) {
-        return json(401, { authRequired: true })
-      }
+      const token = url.searchParams.get("token") ?? ""
       // `since` handshake for a one-shot catch-up (same shape as the WS):
-      // unchanged rev answers an empty set; a CHANGED rev answers only
-      // the items touched since, so a viewer that lost its socket pays
-      // one small request instead of the whole share. NOTE: only when the
-      // caller actually PASSED since (Number(null) is 0, which would
+      // only when the caller PASSED it (Number(null) is 0, which would
       // collide with a fresh share's rev 0). A catch-up is not presence:
       // the viewer is not counted and nothing is armed.
       const sinceRaw = url.searchParams.get("since")
       if (sinceRaw !== null && Number.isFinite(Number(sinceRaw))) {
         const since = Number(sinceRaw)
-        // one catch-up read: a sync landing while it is built would leave
-        // a gap nothing polls for, so the delta is rebuilt once when the
-        // rev moved under it
-        for (let attempt = 0; attempt < 3; attempt++) {
+        // one transaction: the content row, the delta and the rev the
+        // answer carries come from ONE state of the share (no seal can
+        // move a row under the read, no sync can land inside it), and a
+        // sync landing after it is simply the next delta: the viewer asks
+        // again from the rev this answer carries
+        const [code, body] = await this.state.storage.transaction(async () => {
           const cur = await this.load()
-          if (!cur.meta) return json(404, { data: [], status: "gone", rev: 0 })
+          if (!cur.meta) return [404, { data: [], status: "gone", rev: 0 }]
+          if (cur.meta.auth && !(await this.validToken(token))) return [401, { authRequired: true }]
           const rev = cur.meta.rev ?? 0
-          if (since === rev) return json(200, { v: 2, data: [], status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}) })
+          const head = { v: 2, status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}) }
+          if (since === rev) return [200, { ...head, data: [] }]
           const delta = await this.itemsSince(since, cur.live, MAX_CACHE_JSON)
-          if (delta === null) return json(413, { error: "share exceeds the single-response limit", paged: true })
-          if ((await this.currentRev()) !== rev) continue
-          return json(200, { v: 2, data: redactItems(delta, cur.meta.private), status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}) })
-        }
+          if (delta === null) return [413, { error: "share exceeds the single-response limit", paged: true }]
+          return [200, { ...head, data: redactItems(delta, cur.meta.private) }]
+        })
+        return json(code, body)
+      }
+      const { meta, live } = await this.load()
+      if (!meta) return json(404, { data: [], status: "gone", rev: 0 })
+      if (meta.auth && !(await this.validToken(token))) {
+        return json(401, { authRequired: true })
       }
       // Paged read (`paged=1`): the skeleton plus the message index come
       // whole (a few KB); message bodies arrive one page at a time, newest
@@ -2645,15 +2629,18 @@ export class ShareDO {
     }
   }
 
-  /** One plugin frame, one transaction. The share's content lives on
-   * the content row (store.mjs): the frame's messages fold into its
-   * window, the window seals when full, and the row is written once
+  /** One plugin frame, one transaction, then as many bounded steps as
+   * its frozen-row work needs (store.mjs BLOCK_BUDGET). The share's
+   * content lives on the content row: the frame's messages fold into its
+   * window, the window seals when full or when the frame ends a session
+   * backfill (`seal`), and the row is written once per transaction
    * whatever the frame changed. Skeleton items keep a key each, behind a
    * guard that skips a row the share already holds byte for byte (every
    * plugin activation backfills the whole session; a lost ack replays its
    * chunk). A frame that lands nothing answers `noop`: no row, no rev, no
-   * broadcast. Death before the commit leaves the previous state and the
-   * plugin's replay recomputes the same result. */
+   * broadcast. Death before a commit leaves the previous state (or, for
+   * a later step, the state the step before committed) and the plugin's
+   * replay recomputes the same result. */
   async applyInner(body) {
     const control = await this.state.storage.get("meta")
     if (!control) return [404, { ok: false, error: "share not found" }]
@@ -2777,6 +2764,13 @@ export class ShareDO {
     // context works on a copy of the hot scalars: a refusal writes nothing.
     const hot0 = hotOf(current)
     const gov = await this.governCtx(hot0)
+    // the last chunk of a session backfill empties the window, so the
+    // content row a share rests on is small; a replay that lands nothing
+    // seals nothing
+    const forceSeal = body.seal === true
+    // this transaction's frozen-row budget (store.mjs): what exceeds it
+    // is left on the content row and finished by the steps below
+    const budget = newBudget()
     let out
     try {
       out = await this.state.storage.transaction(async (tx) => {
@@ -2787,6 +2781,9 @@ export class ShareDO {
       const migrating = !(stored && stored.layout === LAYOUT)
       const work = migrating ? forkLive((await migrateLegacy(tx, control, hot0, io)).live) : forkLive(stored)
       Object.assign(work, hot0)
+      // deletes an earlier step left behind (its object died between two
+      // steps) finish first, out of the same block budget
+      const drained = await drainDeferred(tx, work, io, budget)
       const rev = (work.rev ?? 0) + 1
       const changed = []
       // skeleton items: a stored row that is byte-identical is not a write
@@ -2828,8 +2825,12 @@ export class ShareDO {
         const json = JSON.stringify(op.item)
         ops.push({ sid: op.sid, id: op.id, item: op.item, del: op.del, json, h: op.del ? "" : await hashJson(json) })
       }
-      const r = await applyMessages(tx, work, ops, rev, io)
-      const sealed = await sealIfNeeded(tx, work, io)
+      const r = await applyMessages(tx, work, ops, rev, io, budget)
+      const sealNow = forceSeal && (changed.length > 0 || r.changed.length > 0 || migrating)
+      const sealed = await sealIfNeeded(tx, work, io, sealNow, budget)
+      // a forced seal that ran out of budget is owed to the steps: the
+      // window left behind may be too small for an unforced seal
+      if (sealNow) budget.owed = true
       if (work.gc.length) {
         await io.delete(work.gc)
         work.gc = []
@@ -2838,7 +2839,7 @@ export class ShareDO {
       // migration writes rows but moves no rev (nothing a viewer holds
       // changed) and broadcasts nothing
       const content = changed.length > 0 || r.changed.length > 0 || sealed > 0 || statusChanged || summariesDirty || privChanged
-      const landed = migrating || content
+      const landed = migrating || content || drained > 0
       // past its fair share with slack, a frame that would write is refused
       // here, on what it would REALLY write (a frame whose items are all
       // stored already costs nothing and must not park the plugin); the
@@ -2886,6 +2887,20 @@ export class ShareDO {
       if (e instanceof FairRefusal) return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]
       throw e
     }
+    // frozen-row work the frame's transaction could not finish runs on,
+    // one bounded transaction at a time until nothing is left: the object
+    // serves other requests between steps, and the ack waits for the last
+    if (budget.deferred) {
+      let more = true
+      let stepRows = 0
+      for (let step = 0; more && step < 64; step++) {
+        const s = await this.state.storage.transaction((tx) => this.finishStep(tx, budget.owed))
+        more = s.more
+        stepRows += s.rows
+      }
+      // the ack's numbers were built before the steps ran
+      if (out[1]?.gov) out[1].gov.rows += stepRows
+    }
     if (out[1] && !out[1].noop) {
       this.reqCount = 0
       this.setGate(control)
@@ -2894,6 +2909,29 @@ export class ShareDO {
       return [out[0], ack]
     }
     return out
+  }
+
+  /** One bounded step of a frame's leftover frozen-row work: the deletes
+   * still waiting for their rows, then the seal the frame started (a
+   * forced one runs to the end, an unforced one only while the window is
+   * over its threshold), at most BLOCK_BUDGET rows in all, then the
+   * content row. Each step is its own transaction, so the object serves
+   * other requests in between and a death between steps loses nothing
+   * (the next write drains first). */
+  async finishStep(tx, owed = false) {
+    const io = countingIo(tx)
+    const work = forkLive((await tx.get("live")) ?? {})
+    const budget = newBudget()
+    await drainDeferred(tx, work, io, budget)
+    if (!budget.deferred) await sealIfNeeded(tx, work, io, owed, budget)
+    if (work.gc.length) {
+      await io.delete(work.gc)
+      work.gc = []
+    }
+    const wrote = io.rows + 1
+    work.govRows = (work.govRows ?? 0) + wrote
+    await io.put("live", work)
+    return { more: budget.deferred, rows: wrote }
   }
 
   /** The governor's numbers for a root-token ack. */

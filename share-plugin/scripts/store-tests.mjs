@@ -2,7 +2,7 @@
 // Pure, against an in-memory store whose transaction rolls back on a
 // throw (the contract the worker's storage.transaction() gives):
 //    node scripts/store-tests.mjs
-import { applyMessages, sealIfNeeded, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
+import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
 import { pageBefore, pageKeys, indexKey as oldIndexKey } from "../../tools/share-index.mjs"
 
 let passed = 0
@@ -119,13 +119,37 @@ class Fake {
 
 const msg = (sid, i, text = "hello world") => ({ type: "message", sessionID: sid, data: { id: `msg_${sid}_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i }, content: [{ type: "text", text: `${text} ${i}` }] } })
 const del = (sid, i) => ({ type: "message", sessionID: sid, data: { id: `msg_${sid}_${i}` }, del: true })
-const ioOf = (s) => countingIo(s)
+/** Row-counting io that also counts the frozen rows (`m:` keys) one
+ * transaction writes. */
+const ioOf = (s) => {
+  const io = countingIo(s)
+  io.blockPuts = 0
+  const put = io.put
+  io.put = async (k, v) => {
+    if (String(k).startsWith("m:")) io.blockPuts++
+    return put(k, v)
+  }
+  return io
+}
 
-/** One sync: fold the items, seal when needed, collect garbage, put the hot row. */
-async function sync(storage, live, items, rev, { force = false } = {}) {
-  return storage.transaction(async (tx) => {
+/** One sync, as the worker runs it: the frame's transaction (deletes an
+ * earlier step left behind first, then the frame, then the seal), then
+ * bounded steps until nothing is deferred. `budget` is one transaction's
+ * block budget; `blockPuts` reports the frozen rows each transaction
+ * wrote; `steps: false` stops after the frame's transaction, as an
+ * object's death between steps would. */
+async function sync(storage, live0, items, rev, { force = false, budget = newBudget(), steps = true } = {}) {
+  const blockPuts = []
+  let live = live0
+  let out
+  // a forced seal that ran out of budget is finished by the steps (the
+  // window may be small enough that an unforced seal would leave it)
+  let owed = false
+  let deferred = await storage.transaction(async (tx) => {
     const io = ioOf(tx)
     const work = forkLive(live)
+    const b = { ...budget }
+    const drained = await drainDeferred(tx, work, io, b)
     // one op per id, last arrival wins (the worker collapses a frame the
     // same way before the store sees it)
     const ops = new Map()
@@ -133,17 +157,60 @@ async function sync(storage, live, items, rev, { force = false } = {}) {
       const json = JSON.stringify(it)
       ops.set(it.data.id, { sid: it.sessionID, id: it.data.id, item: it, del: !!it.del, json, h: await hashJson(json) })
     }
-    const r = await applyMessages(tx, work, [...ops.values()], rev, io)
-    const sealed = await sealIfNeeded(tx, work, io, force)
+    const r = await applyMessages(tx, work, [...ops.values()], rev, io, b)
+    const sealed = await sealIfNeeded(tx, work, io, force, b)
+    owed = force
     if (work.gc.length) {
       await io.delete(work.gc)
       work.gc = []
     }
-    const landed = r.changed.length > 0 || r.rows + sealed > 0
+    const landed = r.changed.length > 0 || r.rows + sealed > 0 || drained > 0
     if (landed) await io.put("live", work)
-    return { ...r, sealed, live: landed ? work : live, rows: io.rows }
+    live = landed ? work : live
+    out = { ...r, sealed, rows: io.rows }
+    blockPuts.push(io.blockPuts)
+    return b.deferred
   })
+  while (deferred && steps) {
+    deferred = await storage.transaction(async (tx) => {
+      const io = ioOf(tx)
+      const work = forkLive(live)
+      const b = { ...budget }
+      await drainDeferred(tx, work, io, b)
+      if (!b.deferred) await sealIfNeeded(tx, work, io, owed, b)
+      if (work.gc.length) {
+        await io.delete(work.gc)
+        work.gc = []
+      }
+      await io.put("live", work)
+      live = work
+      blockPuts.push(io.blockPuts)
+      return b.deferred
+    })
+  }
+  return { ...out, live, blockPuts }
 }
+
+/** One message op as the worker hands it to the store. */
+const opOf = async (it) => {
+  const json = JSON.stringify(it)
+  return { sid: it.sessionID, id: it.data.id, item: it, del: !!it.del, json, h: await hashJson(json) }
+}
+/** The store calls of one transaction, run directly (for orders the
+ * worker never produces): fold, seal, garbage, content row. */
+const direct = async (s, live, ops, rev, { seal = false, budget = newBudget() } = {}) =>
+  s.transaction(async (tx) => {
+    const io = ioOf(tx)
+    const work = forkLive(live)
+    await applyMessages(tx, work, ops, rev, io, budget)
+    await sealIfNeeded(tx, work, io, seal, budget)
+    if (work.gc.length) {
+      await io.delete(work.gc)
+      work.gc = []
+    }
+    await io.put("live", work)
+    return work
+  })
 
 const R = "ses_root"
 const rowsOfLive = (live, sid) => live.rows[sid]
@@ -672,6 +739,87 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   const reclamped = await sessionIndex(s, live, R, clampCache)
   ok("S36 a rebuild recounts its tuples from zero at the lowest", clampCache.tuples === reclamped.tuples.length && clampCache.entries.size === 1, `${clampCache.tuples} tuples for ${reclamped.tuples.length}`)
   ok("S36 every cached read equalled a fresh build", mismatches === 0, `${mismatches}/${reads} reads differ`)
+}
+
+// ---- bounded steps --------------------------------------------------------
+// A transaction holds the whole object and the object dies near 128 MB of
+// writes in one commit, so a frame may rewrite at most its block budget
+// of frozen rows per transaction; the rest is finished by later steps.
+
+/** `n` frozen rows of one session, `perRow` sealed messages each (a
+ * forced seal per row). */
+async function rowsEach(n, perRow) {
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  for (let r = 0; r < n; r++) {
+    live = (await sync(s, live, Array.from({ length: perRow }, (_, j) => msg(R, r * perRow + j + 1, "x".repeat(400))), r + 1, { force: true })).live
+  }
+  return { s, live }
+}
+const oneRowEach = (n) => rowsEach(n, 1)
+const ids = async (s, live) => (await fullMessages(s, live)).items.map((i) => i.data.id).sort()
+const waiting = (live) => Object.values(live.winDel).filter((m) => m.n !== undefined).length
+const two = () => ({ left: 2, deferred: false })
+
+{
+  // five rows of two: deleting one message per row rewrites every row
+  const { s, live: sealed } = await rowsEach(5, 2)
+  const victims = [1, 3, 5, 7, 9]
+  const survivors = ["msg_ses_root_2", "msg_ses_root_4", "msg_ses_root_6", "msg_ses_root_8", "msg_ses_root_10"].sort()
+  const tombstones = victims.map((i) => del(R, i))
+  const a = await sync(s, sealed, tombstones, 100, { budget: two(), steps: false })
+  ok("B1 the frame's transaction rewrites only what its block budget allows", same(a.blockPuts, [2]) && waiting(a.live) === 3, `${a.blockPuts} rewrites, ${waiting(a.live)} deferred`)
+  ok("B1 between steps every deleted message is already gone for readers", same(await ids(s, a.live), survivors) && (await deltaSince(s, a.live, 99)).filter((i) => i.del).length === 5)
+  const b = await sync(s, a.live, [msg(R, 20)], 101, { budget: two() })
+  ok("B1 the next write finishes what a dead step left, within its budget", same(b.blockPuts, [2, 1]) && waiting(b.live) === 0 && same(await ids(s, b.live), [...survivors, "msg_ses_root_20"].sort()), `${b.blockPuts}`)
+  ok("B1 a replay of the tombstones after the steps changes nothing", (await sync(s, b.live, tombstones, 102)).rows === 0)
+}
+{
+  const { s, live: sealed } = await rowsEach(5, 2)
+  const victims = [1, 3, 5, 7, 9]
+  const a = await sync(s, sealed, victims.map((i) => del(R, i)), 100, { budget: two() })
+  ok("B1 run to the end, every transaction stays within the budget", same(a.blockPuts, [2, 2, 1]), `${a.blockPuts}`)
+  const rows = [...s.map.entries()].filter(([k]) => k.startsWith("m:"))
+  ok("B1 run to the end, no deleted body survives in any row and nothing waits", waiting(a.live) === 0 && a.live.gc.length === 0 && rows.length === 5 && !rows.some(([, row]) => victims.some((i) => row.items[`msg_${R}_${i}`])), `${rows.length} rows`)
+}
+{
+  const N = 40
+  const { s, live: sealed } = await rowsEach(N, 2)
+  const victims = Array.from({ length: N }, (_, i) => i * 2 + 1)
+  const a = await sync(s, sealed, victims.map((i) => del(R, i)), 100)
+  ok("B1 at the shipped budget, 40 rows delete in transactions of at most BLOCK_BUDGET rewrites", a.blockPuts.every((n) => n <= BLOCK_BUDGET) && same(a.blockPuts, [16, 16, 8]) && (await ids(s, a.live)).length === N && ![...s.map.values()].some((v) => v?.items && victims.some((i) => v.items[`msg_${R}_${i}`])), `${a.blockPuts}`)
+}
+{
+  const { s, live: sealed } = await oneRowEach(9)
+  const items = [1, 3, 5, 7, 9].map((i) => msg(R, i, `changed ${i}`))
+  const a = await sync(s, sealed, items, 100, { force: true, budget: two(), steps: false })
+  ok("B2 a forced seal rewrites only what the budget allows and leaves the rest in the window", same(a.blockPuts, [2]) && Object.keys(a.live.win).length === 3, `${a.blockPuts}, ${Object.keys(a.live.win).length} waiting`)
+  const idx = await sessionIndex(s, a.live, R)
+  const bodies = await bodiesFor(s, a.live, R, idx.tuples, idx)
+  ok("B2 between steps readers see every changed message as changed", bodies.missing === 0 && bodies.items.filter((i) => i.data.content[0].text.startsWith("changed")).length === 5 && idx.tuples.length === 9)
+  const b = await sync(s, a.live, [], 101, { force: true, budget: two() })
+  ok("B2 a later seal finishes the waiting rows within the budget", same(b.blockPuts, [2, 1]) && Object.keys(b.live.win).length === 0, `${b.blockPuts}`)
+  ok("B2 once every row is rewritten, a replay of the changes is a no-op", (await sync(s, b.live, items, 102)).rows === 0)
+  const { s: s2, live: sealed2 } = await oneRowEach(9)
+  const c = await sync(s2, sealed2, items, 100, { force: true, budget: two() })
+  ok("B2 run to the end, the steps finish the forced seal", same(c.blockPuts, [2, 2, 1]) && Object.keys(c.live.win).length === 0 && (await sync(s2, c.live, items, 101)).rows === 0, `${c.blockPuts}, ${Object.keys(c.live.win).length} in the window`)
+}
+{
+  // two rows of two messages: what a delete waiting for its row means
+  // for the next rewrite of that row
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 3), msg(R, 4)], 2, { force: true })).live
+  const none = () => ({ left: 0, deferred: false })
+  live = (await sync(s, live, [del(R, 1)], 3, { budget: none(), steps: false })).live
+  ok("B3 a delete with no budget left waits for its row", waiting(live) === 1 && s.map.get(segKey(R, 1)).items.msg_ses_root_1 !== undefined && same(await ids(s, live), ["msg_ses_root_2", "msg_ses_root_3", "msg_ses_root_4"]))
+  live = await direct(s, live, [await opOf(msg(R, 2, "changed 2"))], 4, { seal: true })
+  ok("B3 a seal that rewrites the row takes the waiting delete with it", waiting(live) === 0 && live.winDel.msg_ses_root_1?.n === undefined && ![...s.map.values()].some((v) => v?.items?.msg_ses_root_1) && same(await ids(s, live), ["msg_ses_root_2", "msg_ses_root_3", "msg_ses_root_4"]) && (await fullMessages(s, live)).items.find((i) => i.data.id === "msg_ses_root_2").data.content[0].text === "changed 2 2")
+  live = (await sync(s, live, [del(R, 3)], 5, { budget: none(), steps: false })).live
+  live = await direct(s, live, [await opOf(del(R, 4))], 6)
+  ok("B4 an immediate rewrite of the row takes the waiting delete with it", waiting(live) === 0 && same(await ids(s, live), ["msg_ses_root_2"]) && ![...s.map.keys()].some((k) => k === segKey(R, 2)))
+  ok("B4 the markers of both deletes outlive their rows", (await deltaSince(s, live, 4)).filter((i) => i.del).map((i) => i.data.id).sort().join() === "msg_ses_root_3,msg_ses_root_4")
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

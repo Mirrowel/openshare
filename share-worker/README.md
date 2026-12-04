@@ -421,23 +421,44 @@ logic; `worker.js` the frame chain around it):
 - **Seal.** Past about 2 MB the window seals per session: new messages
   go into fresh frozen rows (oldest first), changed sealed messages get
   their row rewritten under a new number, the tuples fold into the
-  buckets, and the window empties. The seal is part of the sync's
-  transaction, so a reader never sees a half-sealed share.
+  buckets, and the window empties. The plugin also asks for a seal with
+  `"seal": true` on the last chunk of a session backfill (plugin start,
+  re-share, a server joining), so the row a share rests on is small
+  again; a replay that lands nothing seals nothing. The seal is part of
+  the sync's transaction, so a reader never sees a half-sealed share.
 - **No body outlives its message.** A deleted or changed message that
   already sits in a frozen row rewrites that row without (or with) it
   under a new number and deletes the old key in the same sync; only the
   delete marker stays (for the share's life). Nothing is compacted later
   because nothing is left behind.
-- **One transaction per sync.** A frame lands whole or not at all; a
+- **Bounded transactions per sync.** A step lands whole or not at all; a
   plugin that died before the ack replays the same chunk and reaches the
   same state (identical items are skipped by content hash, a deleted id
   is final, pending or sealed). The object's frame chain runs every sync,
-  the finalize flip and the removal, so no two of them interleave.
-- **Reads off the chain.** A page or a delta is cut from one snapshot of
-  the content row; when a sync lands while it is built, it is cut once
-  more (bounded), so nothing a viewer holds is ever skipped. A delta that
-  would read more than the single-response ceiling is refused (413) or,
-  on the socket, replaced by a paged boot the viewer restarts from.
+  the finalize flip and the removal, so no two of them interleave. A
+  transaction holds the whole object while it runs and the object dies
+  near 128 MB of writes in one commit, so one transaction rewrites at
+  most 16 frozen rows (`BLOCK_BUDGET`). A frame that touches more leaves
+  the rest recorded on the content row: a delete becomes a pending
+  marker that still names its row (the message is gone for every reader
+  at once), a changed sealed message stays in the window. The worker then
+  runs the leftover in further transactions of the same size and answers
+  the frame after the last; the next write finishes anything a death
+  between steps left.
+- **Reads inside one transaction.** A page, a catch-up delta and a
+  viewer's first frame are each built inside one transaction, so no sync
+  lands while they are built and each parses the content row once. A
+  delta that would read more than the single-response ceiling is refused
+  (413) or, on the socket, replaced by a paged boot the viewer restarts
+  from.
+- **Refusals that are final.** A frame the server can never take (a
+  400: an id that collides with `Object.prototype`, a delete naming no
+  session) and a body past the size cap are refused with `fatal: true`
+  and a `reason` (`bad_frame`, `too_large`, `bad_json`) on the socket's
+  nack or error frame and on the HTTP status. The plugin sets such a
+  frame aside (kept on disk, reported on the chip) instead of replaying
+  it. Every other refusal is a standing state with its own handling:
+  gone, paused, frozen, quota, fair share.
 - **Ids are keys.** Message and session ids become keys of plain-object
   maps on the content row, so a name that collides with
   `Object.prototype` (`constructor`, `__proto__`, ...) is refused with
@@ -445,7 +466,9 @@ logic; `worker.js` the frame chain around it):
   prefix; nothing else needs another shape.
 - **Cost.** A sync that changes anything writes the content row, plus
   one row per changed non-message item, plus a seal's rows when the
-  window is full. A sync that changes nothing writes nothing.
+  window is full or a backfill ended (one frozen row and one bucket per
+  session that got new messages, once). A sync that changes nothing
+  writes nothing.
 - **Older shares** (written when every message had its own key) read
   exactly as before and move to this layout inside their next sync, in
   one pass that streams the old rows (never holding more than one frozen

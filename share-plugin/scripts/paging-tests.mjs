@@ -463,6 +463,81 @@ try {
     await req(W, "DELETE", `/api/share/${ID8}`, { body: { secret: S8 } })
   }
 
+  // ---- P22 the chunk that ends a session backfill seals ------------------
+  // The plugin marks the last chunk of a backfill `seal`: the server then
+  // moves its write window into frozen rows at once, so the content row a
+  // share rests on is small. That costs one frozen row and one bucket; a
+  // replay that lands nothing seals nothing. Rows are the worker's bill.
+  {
+    const R10 = "ses_pg_seal"
+    const created10 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R10 } })
+    const ID10 = created10.json?.id ?? ""
+    const S10 = created10.json?.secret ?? ""
+    const msg10 = (i) => ({ type: "message", sessionID: R10, data: { id: `msg_pg_seal_${i}`, type: "assistant", time: { created: i }, content: [{ type: "text", text: "s".repeat(2000) + i }] } })
+    const sync10 = (data, extra = {}) => req(W, "POST", `/api/share/${ID10}/sync`, { token: CREATE_TOKEN, body: { data, ...extra } })
+    const wrangler = BACKEND === "wrangler"
+    const a = await sync10([msg10(1), msg10(2)], { status: "live" })
+    const b = await sync10([msg10(3)], { seal: true })
+    ok("P22 a sealing chunk lands, and costs one frozen row and its bucket over a plain sync", b.json?.ok === true && b.json?.rev === a.json?.rev + 1 && (!wrangler || b.json?.gov?.rows - a.json?.gov?.rows === 3), `${JSON.stringify(b.json?.gov)} after ${JSON.stringify(a.json?.gov)}`)
+    const c = await sync10([msg10(3)], { seal: true })
+    ok("P22 a replayed sealing chunk that lands nothing is a no-op", c.json?.noop === true && c.json?.rev === b.json?.rev && (!wrangler || c.json?.gov?.rows === b.json?.gov?.rows), JSON.stringify(c.json))
+    const page = await req(W, "GET", `/api/share/${ID10}/data?paged=1&budget=first`)
+    const ids = (page.json?.index?.messages?.[R10] ?? []).map((t) => t[0])
+    ok("P22 every message reads the same after the seal", page.json?.rev === b.json?.rev && ids.join() === "msg_pg_seal_1,msg_pg_seal_2,msg_pg_seal_3" && (page.json?.data ?? []).length === 3, `${ids}`)
+    await req(W, "DELETE", `/api/share/${ID10}`, { body: { secret: S10 } })
+  }
+
+  // ---- P23 a refusal the request's own shape causes is final -------------
+  // It says so (`fatal`, with a reason): the plugin sets such a frame
+  // aside instead of replaying it forever. Standing refusals (paused,
+  // quota, gone) keep their own handling and are never final.
+  {
+    const R11 = "ses_pg_fatal"
+    const created11 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R11 } })
+    const ID11 = created11.json?.id ?? ""
+    const S11 = created11.json?.secret ?? ""
+    const bad = await req(W, "POST", `/api/share/${ID11}/sync`, { body: { secret: S11, data: [{ type: "message", sessionID: R11, data: { id: "constructor", type: "user", time: { created: 1 }, text: "x" } }] } })
+    ok("P23 a frame that can never land is refused as final, with a reason", bad.status === 400 && bad.json?.fatal === true && bad.json?.reason === "bad_frame", `${bad.status} ${JSON.stringify(bad.json)}`)
+    const tooBig = await req(W, "POST", `/api/share/${ID11}/sync`, { body: { secret: S11, data: [{ type: "message", sessionID: R11, data: { id: "msg_pg_huge", type: "assistant", time: { created: 1 }, content: [{ type: "text", text: "h".repeat(8_100_000) }] } }] } })
+    ok("P23 a body past the request cap is refused as final too", tooBig.status === 413 && tooBig.json?.fatal === true && tooBig.json?.reason === "too_large", `${tooBig.status} ${JSON.stringify(tooBig.json)}`)
+    await req(W, "DELETE", `/api/share/${ID11}`, { body: { secret: S11 } })
+    const R12 = "ses_pg_standing"
+    const created12 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R12, paused: true } })
+    const standing = await req(W, "POST", `/api/share/${created12.json?.id}/sync`, { body: { secret: created12.json?.secret, data: [{ type: "message", sessionID: R12, data: { id: "msg_pg_standing_1", type: "user", time: { created: 1 }, text: "x" } }] } })
+    ok("P23 a standing refusal (a paused share) is never final", standing.status === 423 && standing.json?.fatal === undefined, `${standing.status} ${JSON.stringify(standing.json)}`)
+    await req(W, "DELETE", `/api/share/${created12.json?.id}`, { body: { secret: created12.json?.secret } })
+  }
+
+  // ---- P24 bounded transactions ------------------------------------------
+  // The object dies near 128 MB of writes in one commit, so one
+  // transaction rewrites at most BLOCK_BUDGET (16) frozen rows and the
+  // rest runs on in steps of the same size. Twenty rows to rewrite is
+  // the frame's transaction (16) plus one step (4). The bill proves both
+  // the bound and that no step runs empty: 20 new rows + 20 deleted keys
+  // + one bucket per transaction + one content row per transaction
+  // = 40 + 2 + 2.
+  {
+    const R13 = "ses_pg_steps"
+    const created13 = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: R13 } })
+    const ID13 = created13.json?.id ?? ""
+    const S13 = created13.json?.secret ?? ""
+    const msg13 = (i) => ({ type: "message", sessionID: R13, data: { id: `msg_pg_step_${i}`, type: "assistant", time: { created: i }, content: [{ type: "text", text: "t".repeat(2000) + i }] } })
+    const sync13 = (data, extra = {}) => req(W, "POST", `/api/share/${ID13}/sync`, { token: CREATE_TOKEN, body: { data, ...extra } })
+    const wrangler = BACKEND === "wrangler"
+    // twenty frozen rows of two messages: one sealing sync each
+    for (let i = 0; i < 20; i++) await sync13([msg13(i * 2 + 1), msg13(i * 2 + 2)], { seal: true })
+    const base = await sync13([], { status: "live" })
+    const oneGone = Array.from({ length: 20 }, (_, k) => ({ ...msg13(k * 2 + 1), del: true }))
+    const d = await sync13(oneGone)
+    const page = await req(W, "GET", `/api/share/${ID13}/data?paged=1&budget=first`)
+    const left = (page.json?.index?.messages?.[R13] ?? []).map((t) => t[0])
+    const everyOther = Array.from({ length: 20 }, (_, k) => `msg_pg_step_${k * 2 + 2}`).join()
+    ok("P24 a frame deleting from 20 frozen rows lands whole, in two bounded transactions, billing no empty step", d.json?.ok === true && d.json?.rev === base.json?.rev + 1 && left.join() === everyOther && (page.json?.data ?? []).length === 20 && (!wrangler || d.json?.gov?.rows - base.json?.gov?.rows === 44), `rows +${d.json?.gov?.rows - base.json?.gov?.rows}, ${left.length} left, ${JSON.stringify(d.json?.gov)}`)
+    const e = await sync13(oneGone)
+    ok("P24 replaying those deletes writes nothing", e.json?.noop === true && (!wrangler || e.json?.gov?.rows === d.json?.gov?.rows), JSON.stringify(e.json))
+    await req(W, "DELETE", `/api/share/${ID13}`, { body: { secret: S13 } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)

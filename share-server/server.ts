@@ -618,39 +618,6 @@ function writeGate(share: ShareRow, body: { secret?: string; ownerId?: string | 
 
 type Frame = { op?: string; items?: unknown[]; status?: string; [k: string]: unknown }
 
-// Contract-level item cap (~1.5MB, mirrors the CF worker's fitItem): no
-// single item may exceed it on ANY backend, so behavior is uniform.
-const MAX_ITEM_JSON = 1_500_000
-function fitItem<T>(it: T): T {
-  const s = JSON.stringify(it)
-  if (s.length <= MAX_ITEM_JSON) return it
-  const clone = structuredClone(it) as Record<string, unknown>
-  const clips: Array<{ obj: Record<string, unknown>; key: string }> = []
-  const walk = (obj: unknown) => {
-    if (!obj || typeof obj !== "object") return
-    if (Array.isArray(obj)) { for (const v of obj) walk(v); return }
-    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      if (typeof v === "string" && v.length > 1024) clips.push({ obj: obj as Record<string, unknown>, key: k })
-      else if (v && typeof v === "object") walk(v)
-    }
-  }
-  walk(clone)
-  clips.sort((a, b) => String(b.obj[b.key]).length - String(a.obj[a.key]).length)
-  for (let round = 0; round < 4 && JSON.stringify(clone).length > MAX_ITEM_JSON; round++) {
-    for (const c of clips) {
-      const v = String(c.obj[c.key])
-      c.obj[c.key] = v.slice(0, Math.max(1024, Math.floor(v.length / 2))) + "\n…[openshare: field truncated for share]"
-      if (JSON.stringify(clone).length <= MAX_ITEM_JSON) break
-    }
-  }
-  if (JSON.stringify(clone).length > MAX_ITEM_JSON) {
-    const raw = it as { type?: string; sessionID?: string; data?: { id?: string } }
-    return { type: raw.type, sessionID: raw.sessionID, data: { id: raw.data?.id }, _oshDropped: "oversize" } as unknown as T
-  }
-  ;(clone as Record<string, unknown>)._oshTruncated = true
-  return clone as T
-}
-
 function applySync(shareId: string, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null; viaSocket?: boolean; data?: unknown[]; status?: string }): { status: number; body: Record<string, unknown> } {
   const share = q.share(shareId)
   if (!share) return { status: 404, body: { ok: false, error: "share not found" } }
@@ -1191,11 +1158,12 @@ async function httpHandler(req: Request): Promise<Response> {
   }
   if (req.method === "POST" && op === "/sync") {
     const body = await bodyJson(req, 8_000_000)
-    if (body._tooLarge) return json(413, { error: "payload too large" })
+    if (body._tooLarge) return json(413, { error: "payload too large", reason: "too_large", fatal: true })
     const ident = await resolveIdentity(req, body)
     // built field by field: a client-supplied viaSocket would pass the gate
     const r = applySync(id, { secret: body.secret, ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status })
-    return json(r.status, r.body)
+    // a refusal the request's own shape causes is final for it (worker parity)
+    return json(r.status, r.status === 400 || r.status === 413 ? { ...r.body, reason: r.status === 413 ? "too_large" : "bad_frame", fatal: true } : r.body)
   }
   if (req.method === "GET" && op === "/meta") {
     // PRIVATE meta (summaries, owner, liveness): root or the share's
@@ -1982,6 +1950,7 @@ function htmlEscape(s: string): string {
 import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
 import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP, INDEX_SCHEMA, pageBudget } from "../tools/share-index.mjs"
+import { fitItem } from "../tools/fit-item.mjs"
 
 const ogPngCache = new Map<string, { rev: number; bytes: Uint8Array }>()
 
@@ -2266,9 +2235,9 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
   const run = async () => {
     // message-size cap before parse: a hostile socket posting a huge
     // frame must not burn CPU on the parse (engine WS chunks at ~2MB)
-    if (String(raw).length > 8_000_000) return send({ op: "error", error: "payload too large" })
+    if (String(raw).length > 8_000_000) return send({ op: "error", error: "payload too large", reason: "too_large", fatal: true })
     let frame: Frame
-    try { frame = JSON.parse(String(raw)) as Frame } catch { return send({ op: "error", error: "bad json" }) }
+    try { frame = JSON.parse(String(raw)) as Frame } catch { return send({ op: "error", error: "bad json", reason: "bad_json", fatal: true }) }
     // frame auth: the token rides the socket instead of the query string
     if (frame.op === "auth") {
       data.token = typeof frame.token === "string" ? frame.token : ""
@@ -2319,10 +2288,12 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
       return
     }
     if (frame.op === "sync") {
-      // WS sync frames carry `items`; the HTTP apply path takes `data`
+      // WS sync frames carry `items`; the HTTP apply path takes `data`.
+      // A refusal the frame's own shape causes is final for it (worker
+      // parity): the plugin sets it aside instead of replaying it
       const r = applySync(data.shareId, { ...data.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
       // echo the client frame seq: the plugin clears pending per-chunk
-      return send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: frame.seq })
+      return send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: frame.seq, ...(r.status === 400 || r.status === 413 ? { reason: r.status === 413 ? "too_large" : "bad_frame", fatal: true } : {}) })
     }
     if (frame.op === "delete") {
       const share = q.share(data.shareId)
@@ -2333,8 +2304,9 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
     send({ op: "error", error: "unknown op" })
   }
   // a thrown handler must still answer: the plugin would otherwise wait
-  // out its handshake deadline on a silent socket
-  enqueue(data.shareId, run).catch((e) => send({ op: "error", error: (e as Error)?.message || String(e) }))
+  // out its handshake deadline on a silent socket. The frame's seq rides
+  // along, so the plugin counts the failure on that frame
+  enqueue(data.shareId, run).catch((e) => send({ op: "error", error: (e as Error)?.message || String(e), reason: "internal", ...(typeof frame?.seq === "number" ? { seq: frame.seq } : {}) }))
 }
 
 /** The plugin's socket died without a goodbye (worker parity). Queued
