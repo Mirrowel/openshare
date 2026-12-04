@@ -4,8 +4,11 @@
  * could pack hundreds of large tool outputs into one frame that exceeds a
  * server's receive cap and dies wholesale; worker apply is
  * keyed-idempotent, so chunks just bump rev, and status rides each chunk
- * (last write wins).
+ * (last write wins). An item past the item cap is clipped here, before it
+ * is chunked (fit-item.ts): it could never land as it is.
  */
+
+import { fitWithJson } from "./fit-item.js"
 
 /** One chunk's item budget. */
 export const SYNC_FRAME_ITEMS = 500
@@ -31,8 +34,8 @@ export function chunkedFrames(items: unknown[], maxItems: number, maxBytes: numb
   let cur: unknown[] = []
   let curJson: string[] = []
   let curBytes = 0
-  for (const it of items) {
-    const j = JSON.stringify(it) ?? "null"
+  for (const raw of items) {
+    const { item: it, json: j } = fitWithJson(raw)
     // + 1: the separator before every item after the first
     if (cur.length && (cur.length >= maxItems || curBytes + j.length + 1 > maxBytes)) {
       chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" })

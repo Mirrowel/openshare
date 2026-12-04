@@ -42,7 +42,7 @@
 //  - The plugin strips this key from everything it syncs — the write
 //    secret must never reach viewers.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { createHash, randomBytes } from "node:crypto"
 import { isAbsolute, join } from "node:path"
@@ -106,6 +106,14 @@ export type SessionOpts = {
 }
 
 type Binding = { id: string; secret: string; rev: number; url: string }
+
+/** One chunk-frame a remote holds until the server acks it. `seal` marks
+ * the last chunk of a session backfill: the server empties its write
+ * window after applying it. */
+type PendingFrame = { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; seal?: true }
+
+/** Unanswered sends of ONE frame in a row before it is set aside. */
+const FRAME_STRIKES = 3
 
 /** One server's transport state within a session's fan-out: its share,
  * socket handshake, spooled frames and socket policy are independent of
@@ -172,7 +180,19 @@ type RemoteState = {
   /** identity dead-end for THIS server (frozen owner, unenrollable
    * private server): stop reconnecting it; other servers unaffected. */
   authBlocked: boolean
-  pending: Array<{ items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }> // chunk-frames awaiting ack (spool; wire = prebuilt frame string)
+  pending: PendingFrame[] // chunk-frames awaiting ack (spool; wire = prebuilt frame string)
+  /** frames the server refused for good on this remote: set aside, kept
+   * on disk next to the queue, never replayed (see setAside) */
+  rejected: number
+  /** a frame is sent and unanswered: when the timer fires the socket is
+   * treated as lost (reconnect, replay). No server sits on a frame for
+   * long: the heaviest measured takes seconds */
+  ackTimer: ReturnType<typeof setTimeout> | null
+  /** unanswered or unclassified-refused sends per frame seq. Keyed by
+   * seq, not held on the frame: every reconnect reloads the queue from
+   * disk and with it new frame objects. An ack retires its frame's
+   * entry; at FRAME_STRIKES the frame is set aside. */
+  strikes: Map<number, number>
   frozenRemote?: boolean // server froze the owner mid-session: stop writing
   /** The server answered a write with "share paused". A standing state,
    * not a fault: nothing is logged or reconnected, and the local pause
@@ -211,6 +231,11 @@ type SessionState = {
   busy: boolean
   badSignal: boolean
   lastSentStatus: string | null
+  /** the next flush that carries items ends a session backfill: its last
+   * chunk tells the server to seal (the window then holds the whole
+   * backfill). Set when a backfill queued items; a flush with no items
+   * leaves it for the next one */
+  sealNext: boolean
   closed: boolean
   /** last create/attach refusal reason surfaced to the TUI (cleared on a
    * successful init-ok); rides the session binding so /share failures can
@@ -728,6 +753,9 @@ export function createEngine(deps: EngineDeps): Engine {
         connectQueued: false,
         authBlocked: false,
         pending: [],
+        rejected: 0,
+        ackTimer: null,
+        strikes: new Map(),
         announced: false,
         settleTimer: null,
         idleDropTimer: null,
@@ -920,6 +948,7 @@ export function createEngine(deps: EngineDeps): Engine {
     everConnected: false,
     merged: new Map(),
     sentHash: new Map(),
+    sealNext: false,
   })
 
   const refreshConfig = () => {
@@ -976,7 +1005,7 @@ export function createEngine(deps: EngineDeps): Engine {
       // through the same single-flight queue as everyone else.
       chain = chain
         .then(() => seedManualStatus(st))
-        .then(() => backfill(st, info))
+        .then(() => backfillForShare(st, info))
         .then(() => queueConnectAll(st))
         .catch((e) => logError("activation error", (e as Error)?.message || e))
     } else {
@@ -1210,7 +1239,7 @@ export function createEngine(deps: EngineDeps): Engine {
   }
   // hot path: appending one pending frame must not re-serialize the whole
   // queue (O(n^2) during backfill bursts) — append the line instead
-  const spoolAppend = (st: SessionState, r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }) => {
+  const spoolAppend = (st: SessionState, r: RemoteState, f: PendingFrame) => {
     try {
       appendFileSync(queuePath(st, r.url), (f.wire ?? JSON.stringify(f)) + "\n")
     } catch (e) {
@@ -1249,6 +1278,11 @@ export function createEngine(deps: EngineDeps): Engine {
         r.secret = meta.secret
         r.ackedRev = meta.ackedRev ?? 0
       }
+    } catch {}
+    // frames set aside in an earlier run stay counted: the chip keeps
+    // saying the share misses items
+    try {
+      r.rejected = readFileSync(queuePath(st, r.url) + ".rejected", "utf8").split("\n").filter((l) => l.trim()).length
     } catch {}
     try {
       if (existsSync(queuePath(st, r.url))) {
@@ -1340,9 +1374,9 @@ export function createEngine(deps: EngineDeps): Engine {
   const chunkItems = (items: unknown[], maxItems: number, maxBytes: number): unknown[][] =>
     chunkedFrames(items, maxItems, maxBytes).map((c) => c.items)
   /** the wire sync frame, built by concatenation over the prebuilt items
-   * JSON - byte-identical to JSON.stringify({op,items,status,seq}) */
-  const syncFrameStr = (itemsJson: string, status: string, seq: number | undefined) =>
-    `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}}`
+   * JSON - byte-identical to JSON.stringify({op,items,status,seq[,seal]}) */
+  const syncFrameStr = (itemsJson: string, status: string, seq: number | undefined, seal?: true) =>
+    `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${seal ? `,"seal":true` : ""}}`
   const wsSendRaw = (r: RemoteState, s: string) => {
     if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`)
     try {
@@ -1352,7 +1386,7 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     return true
   }
-  const sendSync = (r: RemoteState, f: { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean }) => {
+  const sendSync = (r: RemoteState, f: PendingFrame) => {
     if (!f.items.length) return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq })
     // prebuilt wire (the hot flush path): one serialization total
     if (f.wire) return wsSendRaw(r, f.wire)
@@ -1360,10 +1394,91 @@ export function createEngine(deps: EngineDeps): Engine {
     // oversize one (a pre-chunking spool line) needs re-splitting
     const itemsJson = JSON.stringify(f.items)
     if (f.items.length <= SYNC_FRAME_ITEMS && itemsJson.length <= SYNC_FRAME_BYTES) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq))
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.seal))
     }
-    for (const c of chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq))
+    const parts = chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+    for (const [i, c] of parts.entries()) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.seal && i === parts.length - 1 ? true : undefined))
     return true
+  }
+
+  /** Send one pending frame and arm the answer timer for it. */
+  const sendPending = (st: SessionState, r: RemoteState, f: PendingFrame) => {
+    const ok = sendSync(r, f)
+    if (ok) armAckTimer(st, r)
+    return ok
+  }
+
+  /** No answer to a sent frame for this long means the server cannot be
+   * trusted with it: the socket is dropped and the frames replayed. The
+   * heaviest frame the server takes measures in seconds; the default
+   * leaves room for a slow cold start. */
+  const ACK_TIMEOUT_MS = Math.max(250, Number(process.env.OPENSHARE_ACK_TIMEOUT_MS) || 60_000)
+  const clearAckTimer = (r: RemoteState) => {
+    if (r.ackTimer) {
+      clearTimeout(r.ackTimer)
+      r.ackTimer = null
+    }
+  }
+  /** Armed while a frame is in flight; an ack (or nothing left in flight)
+   * clears it. Firing counts a strike and drops the socket: the close
+   * listener reconnects, the handshake replays what is still pending. */
+  const armAckTimer = (st: SessionState, r: RemoteState) => {
+    if (r.ackTimer || st.closed) return
+    r.ackTimer = setTimeout(() => {
+      r.ackTimer = null
+      if (st.closed) return
+      logError(`ws ${r.url.slice(0, 24)}: no ack for ${r.pending.filter((p) => p.sent).length} frame(s) in ${Math.round(ACK_TIMEOUT_MS / 1000)}s`)
+      noteStrike(st, r)
+      if (st.closed) return
+      r.wsReady = false
+      r.connecting = false
+      try {
+        r.ws?.close(4000, "ack timeout")
+      } catch {}
+      if (!st.closed) scheduleReconnect(st, r)
+    }, ACK_TIMEOUT_MS)
+  }
+
+  /** The server keeps failing the frames in flight. `seq` names one it
+   * refused without a verdict: only that frame is struck, however many
+   * later frames it acks meanwhile. No seq means it answered nothing:
+   * every frame in flight is struck. At FRAME_STRIKES the oldest struck
+   * frame is set aside and the others start over, so a silent server costs
+   * one frame per FRAME_STRIKES rounds and the frames behind a refused
+   * one flow again. */
+  const noteStrike = (st: SessionState, r: RemoteState, seq?: number) => {
+    const inFlight = r.pending.filter((p) => p.sent)
+    if (!inFlight.length) return
+    // a frame that left the queue took its count with it
+    for (const s of r.strikes.keys()) if (!r.pending.some((p) => p.seq === s)) r.strikes.delete(s)
+    const named = typeof seq === "number" ? inFlight.find((p) => p.seq === seq) : undefined
+    const worst = named ?? inFlight[0]
+    if (worst.seq === undefined) return
+    for (const p of named ? [named] : inFlight) if (p.seq !== undefined) r.strikes.set(p.seq, (r.strikes.get(p.seq) ?? 0) + 1)
+    if ((r.strikes.get(worst.seq) ?? 0) < FRAME_STRIKES) return
+    r.strikes.clear()
+    setAside(st, r, worst, "no answer " + FRAME_STRIKES + " times")
+  }
+
+  /** Stop replaying a frame the server will not take: it leaves the
+   * queue, is appended to the queue's `rejected` file (kept, never sent
+   * again), and the chip turns red. Its items are missing from the share
+   * from here on; the log names them. */
+  const setAside = (st: SessionState, r: RemoteState, f: PendingFrame | undefined, why: string) => {
+    if (!f) return
+    r.pending = r.pending.filter((p) => p !== f)
+    r.rejected++
+    const summary = (f.items as Array<{ type?: unknown; data?: { id?: unknown } }>).map((it) => `${String(it?.type)}${it?.data?.id ? " " + String(it.data.id) : ""}`).slice(0, 8).join(", ")
+    logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} set aside (${why}) - the share is missing: ${summary || "nothing"}${f.items.length > 8 ? ", ..." : ""}`)
+    try {
+      const path = queuePath(st, r.url) + ".rejected"
+      const line = f.wire ?? JSON.stringify(f)
+      // bounded: a run of bad frames must not grow a file without end
+      if (existsSync(path) && statSync(path).size + line.length > 32 * 1024 * 1024) writeFileSync(path, "")
+      appendFileSync(path, line + "\n")
+    } catch {}
+    scheduleSpoolSave(st, r)
+    schedulePublish(st)
   }
 
 
@@ -1658,7 +1773,7 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       if (rearmed) {
         st.sentHash.clear()
-        chain = chain.then(() => backfill(st)).catch((e) => logError("re-share backfill error", (e as Error)?.message || e))
+        chain = chain.then(() => backfillForShare(st)).catch((e) => logError("re-share backfill error", (e as Error)?.message || e))
       }
     } catch {}
   }
@@ -1743,6 +1858,7 @@ export function createEngine(deps: EngineDeps): Engine {
         if (seq !== r.socketSeq) return
         r.wsReady = false
         r.connecting = false
+        clearAckTimer(r)
         schedulePublish(st)
         // a deliberate turn-mode drop must not trigger the reconnect
         // backoff loop — the next event reconnects on demand
@@ -2006,7 +2122,7 @@ export function createEngine(deps: EngineDeps): Engine {
             .catch((e) => logError("viewer flush error", (e as Error)?.message || e))
         } else if (r.pending.some((f) => !f.sent)) {
           // held chunks, nothing new queued: they leave now
-          chain = chain.then(() => sendUnsent(r)).catch((e) => logError("viewer flush error", (e as Error)?.message || e))
+          chain = chain.then(() => sendUnsent(st, r)).catch((e) => logError("viewer flush error", (e as Error)?.message || e))
         }
         if (st.queue.size) scheduleFlush(st)
       } else if (joined) {
@@ -2051,7 +2167,7 @@ export function createEngine(deps: EngineDeps): Engine {
       schedulePublish(st)
       // the frames built during the park are spooled and unsent: they
       // leave now, on the remote's own cadence from here
-      if (r.wsReady) sendUnsent(r)
+      if (r.wsReady) sendUnsent(st, r)
       else if (r.pending.some((f) => !f.sent)) scheduleFlush(st)
     }, Math.max(1000, retryMs))
   }
@@ -2311,7 +2427,15 @@ export function createEngine(deps: EngineDeps): Engine {
         // must not empty it behind the flush loop's back. A server-side
         // pause (nack) the local setting does not know about is the same
         // standing refusal: replaying it would only re-nack.
-        if (!st.paused && !r.pausedRemote) for (const f of r.pending) sendSync(r, f)
+        if (!st.paused && !r.pausedRemote) {
+          // sent, and marked so: a replayed frame is in flight like any
+          // other (the answer timer's strike count and a later flush read
+          // the mark)
+          for (const f of r.pending) {
+            f.sent = true
+            sendPending(st, r, f)
+          }
+        }
       } else if (st.queue.size) {
         flush(st)
       }
@@ -2324,7 +2448,7 @@ export function createEngine(deps: EngineDeps): Engine {
         // none of it, so a deduped join backfills nothing and the joined
         // share stays empty.
         st.sentHash.clear()
-        chain = chain.then(() => backfill(st)).catch((e) => logError("fan-out backfill error", (e as Error)?.message || e))
+        chain = chain.then(() => backfillForShare(st)).catch((e) => logError("fan-out backfill error", (e as Error)?.message || e))
       }
       return
     }
@@ -2336,6 +2460,9 @@ export function createEngine(deps: EngineDeps): Engine {
         reconcilePause(st, r, frame.paused, "ack")
         return
       }
+      // the server answered: the answer timer starts over (re-armed only
+      // while other frames are in flight)
+      clearAckTimer(r)
       r.ackedRev = (frame.rev as number) ?? r.ackedRev
       if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
       applyPace(st, r, frame.pace)
@@ -2358,6 +2485,7 @@ export function createEngine(deps: EngineDeps): Engine {
       } else {
         r.pending = []
       }
+      if (r.pending.some((p) => p.sent)) armAckTimer(st, r)
       // hints went out while this remote had a frame in flight: its
       // viewers missed them, so the next emission is a whole-item snapshot
       if (!r.pending.length && r.hintSeen !== st.hintEmits) r.snapshotNext = true
@@ -2372,6 +2500,24 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     if (frame.op === "nack" || frame.op === "error") {
       const errText = String(frame.error ?? "")
+      // a nack is an answer: the frame it names was not taken and is not
+      // in flight any more, whatever the server says about it below (an
+      // unpause, a retry or a viewer join sends it again)
+      if (frame.op === "nack") {
+        const named = typeof frame.seq === "number" ? r.pending.find((p) => p.seq === frame.seq) : undefined
+        if (named) named.sent = false
+        clearAckTimer(r)
+        if (r.pending.some((p) => p.sent)) armAckTimer(st, r)
+      }
+      // a final refusal names the frame the server will never take: set
+      // it aside at once. Its items stay missing from the share; the
+      // frames behind it flow again on the next replay
+      if (frame.fatal === true && typeof frame.seq === "number") {
+        setAside(st, r, r.pending.find((p) => p.seq === frame.seq), `server refused it: ${frame.reason ?? errText}`)
+        scheduleSpoolSave(st, r)
+        if (!r.pending.some((p) => p.sent)) clearAckTimer(r)
+        return
+      }
       if (frame.op === "nack") {
         // classify: the share dying server-side under a live socket
         // (sweeper TTL, admin delete, purge) surfaces as nacks — the
@@ -2425,9 +2571,13 @@ export function createEngine(deps: EngineDeps): Engine {
         }
       }
       logError(`${r.url}: worker refused frame:`, JSON.stringify(frame).slice(0, 200))
-      // the socket lost its handshake (worker-side eviction of the share
-      // object): force a reconnect — init attach replays pending
-      if (frame.op === "error" && r.wsReady && !st.closed) {
+      // nothing classifies this refusal, so it is not a standing state:
+      // count it on the frame it names (a server that keeps doing it loses
+      // that frame, see noteStrike) and force a reconnect - init attach
+      // replays what is pending. Without the reconnect a refused frame
+      // would sit "sent" and unanswered until the next unrelated drop
+      noteStrike(st, r, typeof frame.seq === "number" ? frame.seq : undefined)
+      if (r.wsReady && !st.closed) {
         r.wsReady = false
         try {
           r.ws?.close()
@@ -2515,14 +2665,14 @@ export function createEngine(deps: EngineDeps): Engine {
 
   /** Send the chunks a remote holds but has not sent yet (an earlier flush
    * built them while the remote's interval was still running). */
-  const sendUnsent = (r: RemoteState) => {
+  const sendUnsent = (st: SessionState, r: RemoteState) => {
     if (!r.wsReady) return
     r.lastFlushAt = Date.now()
     r.forceNext = false
     for (const f of r.pending) {
       if (f.sent) continue
       f.sent = true
-      sendSync(r, f)
+      sendPending(st, r, f)
     }
   }
 
@@ -2533,7 +2683,7 @@ export function createEngine(deps: EngineDeps): Engine {
       r.holdTimer = null
       chain = chain
         .then(() => {
-          if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote && !r.fairRemote) sendUnsent(r)
+          if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote && !r.fairRemote) sendUnsent(st, r)
         })
         .catch((e) => logError("hold flush error", (e as Error)?.message || e))
     }, Math.max(0, wait))
@@ -2549,20 +2699,26 @@ export function createEngine(deps: EngineDeps): Engine {
     // chunk-frames, so a partial ack can never erase unsent chunks (a
     // chunk-1 ack followed by socket death used to drop chunks 2..N).
     const chunks: Array<{ items: unknown[]; json: string }> = f.items.length ? chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES) : []
+    // the last chunk of the flush that drains a session backfill tells
+    // the server to seal (its window then holds the whole backfill); a
+    // flush without items leaves the mark for the next one
+    const sealAt = st.sealNext && chunks.length ? chunks.length - 1 : -1
+    if (sealAt >= 0) st.sealNext = false
     let httpWork: Promise<unknown> | undefined
     for (const r of st.remotes.values()) {
       if (r.frozenRemote || r.quotaRemote) continue // refused server-side; stop spooling
       if (chunks.length) {
-        for (const c of chunks) {
+        for (const [ci, c] of chunks.entries()) {
           const seq = ++nextSeq
-          const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) }
+          const seal = ci === sealAt ? (true as const) : undefined
+          const cf: PendingFrame = { items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) }
           r.pending.push(cf)
           spoolAppend(st, r, cf)
         }
       } else {
         // status-only frame (empty items): one chunk-less frame
         const seq = ++nextSeq
-        const cf = { items: [] as unknown[], status: f.status, seq }
+        const cf: PendingFrame = { items: [] as unknown[], status: f.status, seq }
         r.pending.push(cf)
         spoolAppend(st, r, cf)
       }
@@ -2596,7 +2752,7 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       cancelHold(r)
       if (r.wsReady) {
-        sendUnsent(r)
+        sendUnsent(st, r)
         continue
       }
       r.lastFlushAt = Date.now()
@@ -2640,6 +2796,7 @@ export function createEngine(deps: EngineDeps): Engine {
     const unkeyed: unknown[] = []
     let status: string | undefined
     const sentSeqs = new Set<number>()
+    let seal = false
     for (const f of r.pending) {
       for (const it of f.items as unknown[]) {
         const k = httpDedupeKey(it)
@@ -2648,6 +2805,7 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       if (f.status) status = f.status
       if (typeof f.seq === "number") sentSeqs.add(f.seq)
+      if (f.seal) seal = true
     }
     const items = [...byKey.values(), ...unkeyed]
     const cred = credOf(r.url)
@@ -2663,7 +2821,7 @@ export function createEngine(deps: EngineDeps): Engine {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...(cred.credential ? { authorization: `Bearer ${cred.credential}` } : {}) },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...(seal && ci === chunks.length - 1 ? { seal: true } : {}) }),
         signal: AbortSignal.timeout(15000),
       }).catch(() => null)
       if (!res || !res.ok) {
@@ -2671,6 +2829,27 @@ export function createEngine(deps: EngineDeps): Engine {
         if (res?.status === 429) {
           const body = (await res.json().catch(() => ({}))) as { fair?: boolean; retryMs?: number }
           if (body.fair === true) parkFair(st, r, Number(body.retryMs) || FAIR_RETRY_MS)
+        }
+        // a refusal the request's own shape causes is final for it (the
+        // socket's `fatal` nack, over HTTP). This request carries many
+        // frames merged, so the frames go again one by one: the ones the
+        // server takes land, only the ones it still refuses are set
+        // aside. A timeout or a 5xx says nothing about the frames: they stay
+        if (res && (res.status === 400 || res.status === 413)) {
+          const body = (await res.json().catch(() => ({}))) as { fatal?: boolean; reason?: string }
+          if (body.fatal === true) {
+            const headers = { "content-type": "application/json", ...(cred.credential ? { authorization: `Bearer ${cred.credential}` } : {}) }
+            for (const f of [...r.pending]) {
+              if (!sentSeqs.has(f.seq as number)) continue
+              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status }), signal: AbortSignal.timeout(15000) }).catch(() => null)
+              const answer = (one?.ok ? await one.json().catch(() => ({})) : {}) as { rev?: number }
+              if (one?.ok) {
+                r.ackedRev = answer.rev ?? r.ackedRev
+                r.pending = r.pending.filter((p) => p !== f)
+              } else if (one && (one.status === 400 || one.status === 413)) setAside(st, r, f, `server refused the frame: ${body.reason ?? one.status}`)
+            }
+            scheduleSpoolSave(st, r)
+          }
         }
         return
       }
@@ -2698,7 +2877,7 @@ export function createEngine(deps: EngineDeps): Engine {
     for (const r of st.remotes.values()) {
       if (!r.pending.length || r.fairRemote) continue
       if (r.wsReady) {
-        sendUnsent(r)
+        sendUnsent(st, r)
         continue
       }
       const viaHttp = flushViaHttp(st, r)
@@ -3227,6 +3406,7 @@ export function createEngine(deps: EngineDeps): Engine {
         socket: socket as "ws" | "http" | "down" | "connecting",
         error: r.collided ?? st.lastError ?? null,
         frozen: !!r.frozenRemote,
+        rejected: r.rejected,
         gov: r.gov ?? null,
       }
     })
@@ -4240,6 +4420,16 @@ export function createEngine(deps: EngineDeps): Engine {
 
     // seeded "completed" but history contains errors -> "error"
     if (st.status === "completed" && st.badSignal) st.status = "error"
+  }
+
+  /** A session backfill (plugin start, re-share, a server joining): the
+   * flush that sends what it queued ends with a seal, so the content row
+   * the share rests on is small again. A backfill that queued nothing
+   * (every item was already sent) seals nothing. A task child's own later
+   * load is not a backfill: marking it would seal once per task call. */
+  const backfillForShare = async (st: SessionState, info?: SessionInfo) => {
+    await backfill(st, info)
+    if (st.queue.size) st.sealNext = true
   }
 
   // ---- events ------------------------------------------------------------

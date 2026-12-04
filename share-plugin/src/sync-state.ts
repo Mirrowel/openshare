@@ -45,6 +45,9 @@ export type SyncServerState = {
   socket: "ws" | "http" | "down" | "connecting"
   error: string | null
   frozen: boolean
+  /** frames this server refused for good (set aside, kept on disk, never
+   * replayed): the share is missing their items */
+  rejected: number
   /** operator numbers; present only when the socket authenticated with the
    * server's admin token (the server decides, the engine passes it on) */
   gov: SyncGov | null
@@ -73,7 +76,7 @@ export function toneOf(state: SyncState | undefined, now = Infinity): Tone {
   if (!state || !state.servers.length) return "green"
   let blue = false
   for (const s of state.servers) {
-    if (s.error || s.frozen || s.socket === "down" || s.status === "error") return "red"
+    if (s.error || s.frozen || s.rejected > 0 || s.socket === "down" || s.status === "error") return "red"
     if (s.pace > 1.01 || (s.parkUntil && s.parkUntil > now)) blue = true
   }
   return blue ? "blue" : "green"
@@ -110,6 +113,7 @@ export function serverLines(s: SyncServerState, now: number): ChipLine[] {
   if (s.error) out.push({ text: `! ${s.error}`, tone: "red" })
   if (s.frozen) out.push({ text: "! frozen by the server - writes refused", tone: "red" })
   if (s.socket === "down") out.push({ text: "! server unreachable - retrying", tone: "red" })
+  if (s.rejected > 0) out.push({ text: `! ${s.rejected} frame${s.rejected === 1 ? "" : "s"} refused by the server - the share misses its items (see the log)`, tone: "red" })
   if (s.watched) out.push({ text: `watched - ${s.viewers} viewer${s.viewers === 1 ? "" : "s"}`, tone: "green" })
   const held = !!(s.parkUntil && s.parkUntil > now)
   out.push({ text: syncLine(s, now), tone: s.paused ? "warning" : held || s.pace > 1.01 ? "blue" : undefined })

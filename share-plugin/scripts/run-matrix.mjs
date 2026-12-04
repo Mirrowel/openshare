@@ -37,6 +37,8 @@ const ALL = [
   manualShard("allmode", 8930),
   manualShard("engine1", 8950),
   manualShard("engine2", 9010),
+  // its own shard: one engine behind a stalling proxy, timed in seconds
+  suite("manual-engine3", 9090, true, { OPENSHARE_MANUAL_SHARD: "engine3", OPENSHARE_STALL_PROXY_PORT: "9098" }),
   enrollShard("a", 8810),
   enrollShard("b", 9030),
   enrollShard("public", 9070),
@@ -73,7 +75,7 @@ const ALL = [
 const TIERS = {
   fast: ["unit-tests", "store-tests", "index-tests", "paging-tests", "auth-tests", "v2-mock-tests", "manual-core"],
   quick: ["unit-tests", "store-tests", "manual-core", "regression-tests", "tui-flow-tests", "v2-mock-tests", "auth-tests", "index-tests", "paging-tests"],
-  serve: ["manual-allmode", "manual-engine1", "manual-engine2", "fanout-tests", "tui-flow-tests", "regression-tests", "enroll-a", "enroll-b", "enroll-public"],
+  serve: ["manual-allmode", "manual-engine1", "manual-engine2", "manual-engine3", "fanout-tests", "tui-flow-tests", "regression-tests", "enroll-a", "enroll-b", "enroll-public"],
 }
 const args = process.argv.slice(2)
 const tier = args.length === 1 && TIERS[args[0]] ? args[0] : null
@@ -231,6 +233,7 @@ try {
   const costs = {
     "manual-engine2": 95,
     "manual-engine1": 80,
+    "manual-engine3": 45,
     "tui-flow-tests": 80,
     "fanout-tests": 55,
     "enroll-b": 50,

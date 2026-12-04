@@ -18,10 +18,10 @@
 //  S7 no urlFile:    manual mode never writes the urlFile
 
 import { randomBytes } from "node:crypto"
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { spawn } from "node:child_process"
 import {
   sleep,
@@ -331,6 +331,34 @@ try {
   } finally {
     await stopServe(serve2);
   }
+
+  // S20: a viewer's cold open on the worker. The first frame is built in
+  // the same transaction as the socket's accept: a throw in there fails
+  // the socket itself, which no HTTP read ever sees.
+  {
+    const R = "ses_s20_viewer"
+    const call = (method, path, body) =>
+      httpGet(`${WORKER_URL}${path}`, { method, headers: { "content-type": "application/json", authorization: `Bearer ${CREATE_TOKEN}` }, body: body === undefined ? undefined : JSON.stringify(body) })
+    const created = await (await call("POST", "/api/share/00", { sessionID: R })).json()
+    const synced = await call("POST", `/api/share/${created.id}/sync`, { data: [{ type: "message", sessionID: R, data: { id: "msg_s20_1", type: "user", time: { created: 1 }, text: "viewer open" } }], status: "live" })
+    check("S20: the share took its message", synced.status === 200, `${synced.status}`)
+    const first = await new Promise((resolve) => {
+      const viewer = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${created.id}/ws?paged=1`)
+      const timer = setTimeout(() => resolve({ error: "timeout" }), 8000)
+      viewer.onmessage = (ev) => {
+        clearTimeout(timer)
+        const frame = JSON.parse(String(ev.data))
+        resolve({ op: frame.op, kind: frame.kind, items: (frame.items ?? []).length })
+        viewer.close()
+      }
+      viewer.onerror = () => {
+        clearTimeout(timer)
+        resolve({ error: "the socket was refused" })
+      }
+    })
+    check("S20: a viewer's cold open gets its paged first frame", first.op === "frame" && first.kind === "paged" && first.items === 1, JSON.stringify(first))
+    await call("DELETE", `/api/share/${created.id}`, { secret: created.secret })
+  }
   } // end core shard
 
   if (shardRuns("allmode")) {
@@ -478,7 +506,8 @@ try {
   // - S9-S16 were silently absent from every matrix run
   const engineA = SHARD === "all" || SHARD === "engine" || SHARD === "engine1"
   const engineB = SHARD === "all" || SHARD === "engine" || SHARD === "engine2"
-  if (engineA || engineB) {
+  const engineC = SHARD === "all" || SHARD === "engine3"
+  if (engineA || engineB || engineC) {
   if (engineA) {
   // S9: undo tombstones — revert marks (viewer hides), the NEXT prompt
   // hard-deletes the reverted range (message.removed / part.removed).
@@ -898,7 +927,7 @@ try {
       const sid = await createAndPrompt(s15Serve, "pause probe")
       const url = (await waitFor(() => readUrlFile(s15UrlFile), "S15: share created")).trim().split("\n").at(-1)
       const id = url.split("/").pop()
-      const shareJson = async () => (await (await fetch(`${WORKER_URL}/api/share/${id}/data`)).json())
+      const shareJson = async () => (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()
       const userCount = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "user").length
       const base = await waitForShareData(id, (p) => (userCount(p) >= 1 ? p : undefined), "S15: baseline turn visible")
       const revBase = base.rev
@@ -971,7 +1000,7 @@ try {
       const sid = await createAndPrompt(s16Serve, "oob unpause probe")
       const url = (await waitFor(() => readUrlFile(s16UrlFile), "S16: share created")).trim().split("\n").at(-1)
       const id = url.split("/").pop()
-      const shareJson = async () => (await (await fetch(`${WORKER_URL}/api/share/${id}/data`)).json())
+      const shareJson = async () => (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()
       const userCount = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "user").length
       const base = await waitForShareData(id, (p) => (userCount(p) >= 1 ? p : undefined), "S16: baseline turn visible")
       // the baseline turn has late writers (its completed flush, the model's
@@ -1035,7 +1064,7 @@ try {
       const sid = await createAndPrompt(s17Serve, "turn-mode baseline")
       const url = (await waitFor(() => readUrlFile(s17UrlFile), "S17: share created")).trim().split("\n").at(-1)
       const id = url.split("/").pop()
-      const shareJson = async () => (await (await fetch(`${WORKER_URL}/api/share/${id}/data`)).json())
+      const shareJson = async () => (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()
       const userCount = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "user").length
       const replies = (p) => p.data.filter((i) => i.type === "message" && i.data?.type === "assistant" && (i.data?.content ?? []).some((c) => c?.type === "text" && c?.text)).length
       const base = await waitForShareData(id, (p) => (userCount(p) >= 1 && replies(p) >= 1 ? p : undefined), "S17: baseline turn landed")
@@ -1130,6 +1159,128 @@ try {
     }
   }
   } // end engineB
+  if (engineC) {
+  // S19: a frame the server never answers cannot stop the share. The
+  // engine talks to a proxy (scripts/stall-proxy.mjs) that completes every
+  // handshake and, on demand, swallows sync frames or refuses them for
+  // good. A sync with no answer inside the timeout is a strike: the
+  // socket is dropped and the frames replayed; on the third the oldest
+  // frame in flight is set aside (kept on disk, the chip turns red) and
+  // the share moves on. A final refusal sets its frame aside at once.
+  {
+    const proxyPort = Number(process.env.OPENSHARE_STALL_PROXY_PORT) > 0 ? Number(process.env.OPENSHARE_STALL_PROXY_PORT) : 8799
+    const proxy = spawn("bun", [here("stall-proxy.mjs"), String(proxyPort), WORKER_URL], { stdio: ["ignore", "pipe", "pipe"] })
+    let proxyLog = ""
+    proxy.stderr.on("data", (d) => (proxyLog += String(d)))
+    proxy.stdout.on("data", (d) => (proxyLog += String(d)))
+    const control = async (mode) => {
+      const r = await httpGet(`http://127.0.0.1:${proxyPort}/__stall`, mode ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }) } : {})
+      return r.ok ? r.json() : undefined
+    }
+    const s19Sandbox = join(suiteDir, "acktimeout")
+    const s19Project = join(s19Sandbox, "project")
+    mkdirSync(s19Project, { recursive: true })
+    const s19UrlFile = join(s19Sandbox, "share-url.txt")
+    const s19Spool = join(s19Sandbox, "spool")
+    let s19Serve
+    try {
+      await waitFor(control, "S19: proxy up", 10000)
+      // a short answer timeout keeps the three strikes inside seconds
+      s19Serve = await startServe({ name: "acktimeout", path: PKG }, s19Sandbox, s19Project, { OPENSHARE_URL_FILE: s19UrlFile, OPENSHARE_WORKER_URL: `http://127.0.0.1:${proxyPort}`, OPENSHARE_ACK_TIMEOUT_MS: "700" })
+      const sid = await createAndPrompt(s19Serve, "ack timeout baseline")
+      const url = (await waitFor(() => readUrlFile(s19UrlFile), "S19: share created")).trim().split("\n").at(-1)
+      const id = url.split("/").pop()
+      const share = async () => (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()
+      const base = await waitForShareData(id, (p) => (p.status === "completed" ? p : undefined), "S19: baseline turn landed")
+      // the chip's published state: rejected frames per server
+      const state = () => {
+        try {
+          return JSON.parse(readFileSync(join(s19Spool, `${sid}.sync-state.json`), "utf8"))
+        } catch {
+          return undefined
+        }
+      }
+      const rejected = () => state()?.servers?.reduce((n, s) => n + (s.rejected ?? 0), 0) ?? 0
+      const { toneOf } = await import(pathToFileURL(PKG.replace(/server\.js$/, "sync-state.js")).href)
+
+      // 1. the server goes silent on syncs
+      await control("stall")
+      await promptSession(s19Serve, sid, "stalled turn S19")
+      const aside = await waitFor(() => (rejected() >= 1 ? state() : undefined), "S19: the unanswered frame is set aside", 45000)
+      const kept = readdirSync(s19Spool).filter((f) => f.endsWith(".rejected")).map((f) => readFileSync(join(s19Spool, f), "utf8")).join("")
+      check("S19: after three unanswered sends the oldest frame is set aside and the chip is red", toneOf(aside) === "red" && kept.trim().split("\n").length === rejected(), `${rejected()} set aside, tone ${toneOf(aside)}`)
+      const noAck = s19Serve.output().split("\n").filter((l) => l.includes("no ack for")).length
+      const silent = (await control())?.stalled ?? 0
+      check("S19: while the server is silent the engine keeps dropping the socket and replaying", noAck >= 3 && silent >= 3, `${noAck} timeouts, ${silent} swallowed syncs`)
+      // 2. the server answers again: a new turn lands whole (the stalled
+      // turn's other frame was a status the share already had)
+      await control("pass")
+      await promptSession(s19Serve, sid, "moving on S19")
+      const moved = await waitForShareData(id, (p) => (p.status === "completed" && p.data.some((i) => JSON.stringify(i).includes("moving on S19")) ? p : undefined), "S19: the share moves on")
+      check("S19: once the server answers again the next turn lands and the share is not stuck", moved.rev > base.rev, `rev ${base.rev} -> ${moved.rev}`)
+      // 3. a final refusal ends its frame at once
+      const before = rejected()
+      await control("refuse")
+      await promptSession(s19Serve, sid, "refused turn S19")
+      await waitFor(async () => ((await control())?.refused >= 1 && rejected() > before ? true : undefined), "S19: a refused frame is set aside", 20000)
+      // the answer timer of a frame the proxy swallowed just before it let
+      // go may fire once more: wait until the count stands still
+      let timeouts = 0
+      for (let stable = 0, last = -1, waited = 0; waited < 8000; waited += 500) {
+        await sleep(500)
+        timeouts = s19Serve.output().split("\n").filter((l) => l.includes("no ack for")).length
+        stable = timeouts === last ? stable + 500 : 0
+        last = timeouts
+        if (stable >= 1500) break
+      }
+      const c = await control()
+      check("S19: a frame refused for good is set aside at once and never replayed", Object.values(c.refusedSeqs).every((n) => n === 1) && timeouts <= noAck + 1, `${c.refused} refusals over ${Object.keys(c.refusedSeqs).length} frames, timeouts ${noAck} -> ${timeouts}`)
+      // 4. and the share takes the next turn as if nothing happened
+      const settled = rejected()
+      await control("pass")
+      await promptSession(s19Serve, sid, "after refusal S19")
+      const after = await waitForShareData(id, (p) => (p.status === "completed" && p.data.some((i) => JSON.stringify(i).includes("after refusal S19")) ? p : undefined), "S19: the next turn lands")
+      check("S19: the next turn lands whole and nothing more is set aside", after.status === "completed" && rejected() === settled, `status ${after.status}, ${rejected() - settled} more set aside`)
+      // 5. a server that keeps failing ONE frame while it acks the frames
+      // behind it: the count is that frame's own, so no later ack starts
+      // it over (a count kept per server would never reach three)
+      const beforeJam = rejected()
+      await control("jam")
+      await promptSession(s19Serve, sid, "JAMMEPOISON failing frame S19")
+      let jammed
+      for (let stable = 0, last = "", waited = 0; waited < 25000; waited += 500) {
+        await sleep(500)
+        const c = await control()
+        const now = JSON.stringify([c.jammedSeqs, rejected()])
+        stable = now === last ? stable + 500 : 0
+        last = now
+        const tries = Object.values(c.jammedSeqs ?? {})
+        if (stable >= 2000 && tries.length >= 1 && tries.every((n) => n === 3) && rejected() === beforeJam + tries.length) {
+          jammed = c
+          break
+        }
+      }
+      check("S19: a frame the server keeps failing is set aside on its own third try, the acked frames beside it are kept", jammed !== undefined, `${JSON.stringify((await control()).jammedSeqs)}, ${rejected() - beforeJam} set aside`)
+      // 6. and the share moves on again
+      await control("pass")
+      await promptSession(s19Serve, sid, "after jam S19")
+      const afterJam = await waitForShareData(id, (p) => (p.status === "completed" && p.data.some((i) => JSON.stringify(i).includes("after jam S19")) ? p : undefined), "S19: the turn after the failing frame lands")
+      check("S19: the share moves on after the failing frame", afterJam.status === "completed", `status ${afterJam.status}`)
+    } catch (error) {
+      console.log("--- S19 serve [openshare] log ---")
+      console.log(s19Serve?.output().split("\n").filter((l) => l.includes("[openshare]")).slice(-70).join("\n") || "(none)")
+      console.log("--- S19 proxy log ---")
+      console.log(proxyLog.trim() || "(none)")
+      console.log(`--- S19 proxy counters: ${JSON.stringify(await control())}, share: ${JSON.stringify(await (async () => { try { const s = await share?.(); return { status: s?.status, rev: s?.rev, items: (s?.data ?? []).length } } catch { return null } })())}`)
+      throw error
+    } finally {
+      if (s19Serve) await stopServe(s19Serve)
+      try {
+        proxy.kill()
+      } catch {}
+    }
+  }
+  } // end engineC
   } // end engine shard
 } catch (error) {
   console.error("SUITE ERROR:", error.message)

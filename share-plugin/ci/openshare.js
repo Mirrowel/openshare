@@ -606,7 +606,7 @@ function resolveShareMode(cfg, input) {
 }
 
 // src/core.ts
-import { appendFileSync, existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { appendFileSync, existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join as join2 } from "node:path";
@@ -1068,6 +1068,51 @@ async function walkMessagePages(input) {
   return { messages: out, truncated: pages >= maxPages, pages };
 }
 
+// src/fit-item.ts
+var MAX_ITEM_JSON = 1500000;
+var MARKER = `
+…[openshare: field truncated for share]`;
+function fitWithJson(it, max = MAX_ITEM_JSON) {
+  const s = JSON.stringify(it) ?? "null";
+  if (s.length <= max)
+    return { item: it, json: s };
+  const clone = structuredClone(it);
+  const clips = [];
+  const walk = (obj) => {
+    if (!obj || typeof obj !== "object")
+      return;
+    if (Array.isArray(obj)) {
+      for (const v of obj)
+        walk(v);
+      return;
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === "string" && v.length > 1024)
+        clips.push({ obj, key: k, len: v.length });
+      else if (v && typeof v === "object")
+        walk(v);
+    }
+  };
+  walk(clone);
+  clips.sort((a, b) => b.len - a.len);
+  for (let round = 0;round < 4 && JSON.stringify(clone).length > max; round++) {
+    for (const c of clips) {
+      const cur = c.obj[c.key];
+      c.obj[c.key] = cur.slice(0, Math.max(1024, Math.floor(cur.length / 2))) + MARKER;
+      if (JSON.stringify(clone).length <= max)
+        break;
+    }
+  }
+  let item = clone;
+  if (JSON.stringify(clone).length > max) {
+    const o = it;
+    item = { type: o.type, sessionID: o.sessionID, data: { id: o.data?.id }, _oshDropped: "oversize" };
+  } else {
+    clone._oshTruncated = true;
+  }
+  return { item, json: JSON.stringify(item) };
+}
+
 // src/sync-frames.ts
 var SYNC_FRAME_ITEMS = 500;
 var SYNC_FRAME_BYTES = 2 * 1024 * 1024;
@@ -1077,8 +1122,8 @@ function chunkedFrames(items, maxItems, maxBytes) {
   let cur = [];
   let curJson = [];
   let curBytes = 0;
-  for (const it of items) {
-    const j = JSON.stringify(it) ?? "null";
+  for (const raw of items) {
+    const { item: it, json: j } = fitWithJson(raw);
     if (cur.length && (cur.length >= maxItems || curBytes + j.length + 1 > maxBytes)) {
       chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" });
       cur = [];
@@ -1224,6 +1269,7 @@ function activeRules(userPatterns) {
 }
 
 // src/core.ts
+var FRAME_STRIKES = 3;
 var NO_PACE = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity, hintMs: 0 };
 var DEFAULT_POLICY = {
   mode: "persistent",
@@ -1527,6 +1573,9 @@ function createEngine(deps) {
         connectQueued: false,
         authBlocked: false,
         pending: [],
+        rejected: 0,
+        ackTimer: null,
+        strikes: new Map,
         announced: false,
         settleTimer: null,
         idleDropTimer: null,
@@ -1688,7 +1737,8 @@ function createEngine(deps) {
     wroteBinding: false,
     everConnected: false,
     merged: new Map,
-    sentHash: new Map
+    sentHash: new Map,
+    sealNext: false
   });
   const refreshConfig = () => {
     const next = loadConfig(deps.pluginDir, deps.options);
@@ -1729,7 +1779,7 @@ function createEngine(deps) {
     deliverSavedRequests(sid);
     const gated = mode === "manual" || opts2?.gated === true;
     if (gated) {
-      chain = chain.then(() => seedManualStatus(st)).then(() => backfill(st, info)).then(() => queueConnectAll(st)).catch((e) => logError("activation error", e?.message || e));
+      chain = chain.then(() => seedManualStatus(st)).then(() => backfillForShare(st, info)).then(() => queueConnectAll(st)).catch((e) => logError("activation error", e?.message || e));
     } else {
       queueConnectAll(st);
     }
@@ -1948,6 +1998,10 @@ function createEngine(deps) {
       }
     } catch {}
     try {
+      r.rejected = readFileSync2(queuePath(st, r.url) + ".rejected", "utf8").split(`
+`).filter((l) => l.trim()).length;
+    } catch {}
+    try {
       if (existsSync2(queuePath(st, r.url))) {
         const disk = [];
         for (const line of readFileSync2(queuePath(st, r.url), "utf8").split(`
@@ -2013,7 +2067,7 @@ function createEngine(deps) {
     return true;
   };
   const chunkItems = (items, maxItems, maxBytes) => chunkedFrames(items, maxItems, maxBytes).map((c) => c.items);
-  const syncFrameStr = (itemsJson, status, seq) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}}`;
+  const syncFrameStr = (itemsJson, status, seq, seal) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${seal ? `,"seal":true` : ""}}`;
   const wsSendRaw = (r, s) => {
     if (debugEvents)
       log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`);
@@ -2031,11 +2085,82 @@ function createEngine(deps) {
       return wsSendRaw(r, f.wire);
     const itemsJson = JSON.stringify(f.items);
     if (f.items.length <= SYNC_FRAME_ITEMS && itemsJson.length <= SYNC_FRAME_BYTES) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq));
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.seal));
     }
-    for (const c of chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES))
-      wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq));
+    const parts = chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES);
+    for (const [i, c] of parts.entries())
+      wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.seal && i === parts.length - 1 ? true : undefined));
     return true;
+  };
+  const sendPending = (st, r, f) => {
+    const ok = sendSync(r, f);
+    if (ok)
+      armAckTimer(st, r);
+    return ok;
+  };
+  const ACK_TIMEOUT_MS = Math.max(250, Number(process.env.OPENSHARE_ACK_TIMEOUT_MS) || 60000);
+  const clearAckTimer = (r) => {
+    if (r.ackTimer) {
+      clearTimeout(r.ackTimer);
+      r.ackTimer = null;
+    }
+  };
+  const armAckTimer = (st, r) => {
+    if (r.ackTimer || st.closed)
+      return;
+    r.ackTimer = setTimeout(() => {
+      r.ackTimer = null;
+      if (st.closed)
+        return;
+      logError(`ws ${r.url.slice(0, 24)}: no ack for ${r.pending.filter((p) => p.sent).length} frame(s) in ${Math.round(ACK_TIMEOUT_MS / 1000)}s`);
+      noteStrike(st, r);
+      if (st.closed)
+        return;
+      r.wsReady = false;
+      r.connecting = false;
+      try {
+        r.ws?.close(4000, "ack timeout");
+      } catch {}
+      if (!st.closed)
+        scheduleReconnect(st, r);
+    }, ACK_TIMEOUT_MS);
+  };
+  const noteStrike = (st, r, seq) => {
+    const inFlight = r.pending.filter((p) => p.sent);
+    if (!inFlight.length)
+      return;
+    for (const s of r.strikes.keys())
+      if (!r.pending.some((p) => p.seq === s))
+        r.strikes.delete(s);
+    const named = typeof seq === "number" ? inFlight.find((p) => p.seq === seq) : undefined;
+    const worst = named ?? inFlight[0];
+    if (worst.seq === undefined)
+      return;
+    for (const p of named ? [named] : inFlight)
+      if (p.seq !== undefined)
+        r.strikes.set(p.seq, (r.strikes.get(p.seq) ?? 0) + 1);
+    if ((r.strikes.get(worst.seq) ?? 0) < FRAME_STRIKES)
+      return;
+    r.strikes.clear();
+    setAside(st, r, worst, "no answer " + FRAME_STRIKES + " times");
+  };
+  const setAside = (st, r, f, why) => {
+    if (!f)
+      return;
+    r.pending = r.pending.filter((p) => p !== f);
+    r.rejected++;
+    const summary = f.items.map((it) => `${String(it?.type)}${it?.data?.id ? " " + String(it.data.id) : ""}`).slice(0, 8).join(", ");
+    logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} set aside (${why}) - the share is missing: ${summary || "nothing"}${f.items.length > 8 ? ", ..." : ""}`);
+    try {
+      const path = queuePath(st, r.url) + ".rejected";
+      const line = f.wire ?? JSON.stringify(f);
+      if (existsSync2(path) && statSync2(path).size + line.length > 32 * 1024 * 1024)
+        writeFileSync2(path, "");
+      appendFileSync(path, line + `
+`);
+    } catch {}
+    scheduleSpoolSave(st, r);
+    schedulePublish(st);
   };
   const announceUrl = (st, r) => {
     if (r.announced)
@@ -2266,7 +2391,7 @@ function createEngine(deps) {
       }
       if (rearmed) {
         st.sentHash.clear();
-        chain = chain.then(() => backfill(st)).catch((e) => logError("re-share backfill error", e?.message || e));
+        chain = chain.then(() => backfillForShare(st)).catch((e) => logError("re-share backfill error", e?.message || e));
       }
     } catch {}
   };
@@ -2329,6 +2454,7 @@ function createEngine(deps) {
           return;
         r.wsReady = false;
         r.connecting = false;
+        clearAckTimer(r);
         schedulePublish(st);
         if (r.intentionalClose) {
           r.intentionalClose = false;
@@ -2538,7 +2664,7 @@ function createEngine(deps) {
             flush(st);
           }).catch((e) => logError("viewer flush error", e?.message || e));
         } else if (r.pending.some((f) => !f.sent)) {
-          chain = chain.then(() => sendUnsent(r)).catch((e) => logError("viewer flush error", e?.message || e));
+          chain = chain.then(() => sendUnsent(st, r)).catch((e) => logError("viewer flush error", e?.message || e));
         }
         if (st.queue.size)
           scheduleFlush(st);
@@ -2581,7 +2707,7 @@ function createEngine(deps) {
       r.quotaUntil = undefined;
       schedulePublish(st);
       if (r.wsReady)
-        sendUnsent(r);
+        sendUnsent(st, r);
       else if (r.pending.some((f) => !f.sent))
         scheduleFlush(st);
     }, Math.max(1000, retryMs));
@@ -2779,15 +2905,18 @@ function createEngine(deps) {
       }
       spoolSave(st, r);
       if (r.pending.length) {
-        if (!st.paused && !r.pausedRemote)
-          for (const f of r.pending)
-            sendSync(r, f);
+        if (!st.paused && !r.pausedRemote) {
+          for (const f of r.pending) {
+            f.sent = true;
+            sendPending(st, r, f);
+          }
+        }
       } else if (st.queue.size) {
         flush(st);
       }
       if (wasFanoutCreate) {
         st.sentHash.clear();
-        chain = chain.then(() => backfill(st)).catch((e) => logError("fan-out backfill error", e?.message || e));
+        chain = chain.then(() => backfillForShare(st)).catch((e) => logError("fan-out backfill error", e?.message || e));
       }
       return;
     }
@@ -2796,6 +2925,7 @@ function createEngine(deps) {
         reconcilePause(st, r, frame.paused, "ack");
         return;
       }
+      clearAckTimer(r);
       r.ackedRev = frame.rev ?? r.ackedRev;
       if (frame.viewers !== undefined)
         setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined);
@@ -2813,6 +2943,8 @@ function createEngine(deps) {
       } else {
         r.pending = [];
       }
+      if (r.pending.some((p) => p.sent))
+        armAckTimer(st, r);
       if (!r.pending.length && r.hintSeen !== st.hintEmits)
         r.snapshotNext = true;
       reconcilePause(st, r, frame.paused, "ack");
@@ -2822,6 +2954,21 @@ function createEngine(deps) {
     }
     if (frame.op === "nack" || frame.op === "error") {
       const errText = String(frame.error ?? "");
+      if (frame.op === "nack") {
+        const named = typeof frame.seq === "number" ? r.pending.find((p) => p.seq === frame.seq) : undefined;
+        if (named)
+          named.sent = false;
+        clearAckTimer(r);
+        if (r.pending.some((p) => p.sent))
+          armAckTimer(st, r);
+      }
+      if (frame.fatal === true && typeof frame.seq === "number") {
+        setAside(st, r, r.pending.find((p) => p.seq === frame.seq), `server refused it: ${frame.reason ?? errText}`);
+        scheduleSpoolSave(st, r);
+        if (!r.pending.some((p) => p.sent))
+          clearAckTimer(r);
+        return;
+      }
       if (frame.op === "nack") {
         if (/not found|gone/i.test(errText)) {
           logError(`${r.url}: share vanished server-side (nack: ${errText}) - recreating`);
@@ -2857,7 +3004,8 @@ function createEngine(deps) {
         }
       }
       logError(`${r.url}: worker refused frame:`, JSON.stringify(frame).slice(0, 200));
-      if (frame.op === "error" && r.wsReady && !st.closed) {
+      noteStrike(st, r, typeof frame.seq === "number" ? frame.seq : undefined);
+      if (r.wsReady && !st.closed) {
         r.wsReady = false;
         try {
           r.ws?.close();
@@ -2915,7 +3063,7 @@ function createEngine(deps) {
       r.holdTimer = null;
     }
   };
-  const sendUnsent = (r) => {
+  const sendUnsent = (st, r) => {
     if (!r.wsReady)
       return;
     r.lastFlushAt = Date.now();
@@ -2924,7 +3072,7 @@ function createEngine(deps) {
       if (f.sent)
         continue;
       f.sent = true;
-      sendSync(r, f);
+      sendPending(st, r, f);
     }
   };
   const armHold = (st, r) => {
@@ -2935,7 +3083,7 @@ function createEngine(deps) {
       r.holdTimer = null;
       chain = chain.then(() => {
         if (!st.closed && !st.paused && !r.frozenRemote && !r.quotaRemote && !r.fairRemote)
-          sendUnsent(r);
+          sendUnsent(st, r);
       }).catch((e) => logError("hold flush error", e?.message || e));
     }, Math.max(0, wait));
   };
@@ -2946,14 +3094,18 @@ function createEngine(deps) {
     if (!f)
       return;
     const chunks = f.items.length ? chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES) : [];
+    const sealAt = st.sealNext && chunks.length ? chunks.length - 1 : -1;
+    if (sealAt >= 0)
+      st.sealNext = false;
     let httpWork;
     for (const r of st.remotes.values()) {
       if (r.frozenRemote || r.quotaRemote)
         continue;
       if (chunks.length) {
-        for (const c of chunks) {
+        for (const [ci, c] of chunks.entries()) {
           const seq = ++nextSeq;
-          const cf = { items: c.items, status: f.status, seq, wire: syncFrameStr(c.json, f.status, seq) };
+          const seal = ci === sealAt ? true : undefined;
+          const cf = { items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) };
           r.pending.push(cf);
           spoolAppend(st, r, cf);
         }
@@ -2980,7 +3132,7 @@ function createEngine(deps) {
       }
       cancelHold(r);
       if (r.wsReady) {
-        sendUnsent(r);
+        sendUnsent(st, r);
         continue;
       }
       r.lastFlushAt = Date.now();
@@ -3023,6 +3175,7 @@ function createEngine(deps) {
     const unkeyed = [];
     let status;
     const sentSeqs = new Set;
+    let seal = false;
     for (const f of r.pending) {
       for (const it of f.items) {
         const k = httpDedupeKey(it);
@@ -3035,6 +3188,8 @@ function createEngine(deps) {
         status = f.status;
       if (typeof f.seq === "number")
         sentSeqs.add(f.seq);
+      if (f.seal)
+        seal = true;
     }
     const items = [...byKey.values(), ...unkeyed];
     const cred = credOf(r.url);
@@ -3043,7 +3198,7 @@ function createEngine(deps) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...cred.credential ? { authorization: `Bearer ${cred.credential}` } : {} },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...seal && ci === chunks.length - 1 ? { seal: true } : {} }),
         signal: AbortSignal.timeout(15000)
       }).catch(() => null);
       if (!res || !res.ok) {
@@ -3051,6 +3206,24 @@ function createEngine(deps) {
           const body = await res.json().catch(() => ({}));
           if (body.fair === true)
             parkFair(st, r, Number(body.retryMs) || FAIR_RETRY_MS);
+        }
+        if (res && (res.status === 400 || res.status === 413)) {
+          const body2 = await res.json().catch(() => ({}));
+          if (body2.fatal === true) {
+            const headers = { "content-type": "application/json", ...cred.credential ? { authorization: `Bearer ${cred.credential}` } : {} };
+            for (const f of [...r.pending]) {
+              if (!sentSeqs.has(f.seq))
+                continue;
+              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status }), signal: AbortSignal.timeout(15000) }).catch(() => null);
+              const answer = one?.ok ? await one.json().catch(() => ({})) : {};
+              if (one?.ok) {
+                r.ackedRev = answer.rev ?? r.ackedRev;
+                r.pending = r.pending.filter((p) => p !== f);
+              } else if (one && (one.status === 400 || one.status === 413))
+                setAside(st, r, f, `server refused the frame: ${body2.reason ?? one.status}`);
+            }
+            scheduleSpoolSave(st, r);
+          }
         }
         return;
       }
@@ -3070,7 +3243,7 @@ function createEngine(deps) {
       if (!r.pending.length || r.fairRemote)
         continue;
       if (r.wsReady) {
-        sendUnsent(r);
+        sendUnsent(st, r);
         continue;
       }
       const viaHttp = flushViaHttp(st, r);
@@ -3490,6 +3663,7 @@ function createEngine(deps) {
         socket,
         error: r.collided ?? st.lastError ?? null,
         frozen: !!r.frozenRemote,
+        rejected: r.rejected,
         gov: r.gov ?? null
       };
     });
@@ -4369,6 +4543,11 @@ function createEngine(deps) {
     }
     if (st.status === "completed" && st.badSignal)
       st.status = "error";
+  };
+  const backfillForShare = async (st, info) => {
+    await backfill(st, info);
+    if (st.queue.size)
+      st.sealNext = true;
   };
   const debugEvents = !!process.env.OPENSHARE_DEBUG_EVENTS;
   const trackChild = (sid, info) => {

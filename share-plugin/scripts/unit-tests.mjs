@@ -7,6 +7,8 @@
 //     system-prompt similarity rule
 //   - backfill: the history page walk (v1 cursor, v2 cursor, stall guard)
 //   - redact: detectors, user rules, tildization, zero-copy
+//   - sync-frames / fit-item: the chunk budgets, and the item cap the
+//     plugin clips to before sending (a port of the servers' clip)
 // Env vars are set and restored around the config block and XDG is
 // redirected there (dist/config.js reads the settings home on load).
 
@@ -512,6 +514,8 @@ try {
   check("tone: a turn that ended in an error is red", toneOf(state([{ ...base, status: "error" }])) === "red")
   check("tone: red on any server outranks blue on another", toneOf(state([{ ...base, pace: 4 }, { ...base, frozen: true }])) === "red")
   check("tone: no state reads green (nothing to alarm about)", toneOf(undefined) === "green")
+  check("tone: a frame the server refused for good is red", toneOf(state([{ ...base, rejected: 1 }])) === "red")
+  check("lines: refused frames say so, once for any count", serverLines({ ...base, rejected: 2 }, 0).some((l) => l.tone === "red" && l.text.startsWith("! 2 frames refused by the server")) && serverLines(base, 0).every((l) => !/refused/.test(l.text)))
 
   const quiet = lines(base)
   check("lines: an unwatched share shows no watched line and no hints", !quiet.some((l) => /watched|hints/.test(l)), JSON.stringify(quiet))
@@ -555,6 +559,7 @@ try {
 // caps are read from the two server sources)
 try {
   const { SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES, SYNC_HTTP_BYTES, chunkedFrames } = await import(pathToFileURL(join(here(".."), "dist", "sync-frames.js")).href)
+  const { MAX_ITEM_JSON } = await import(pathToFileURL(join(here(".."), "dist", "fit-item.js")).href)
   const check = (name, cond, detail) => {
     console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || detail === undefined ? "" : ` :: ${detail}`}`)
     if (!cond) failures.push(name)
@@ -569,7 +574,7 @@ try {
   const bunSrc = readFileSync(join(here(".."), "..", "share-server", "server.ts"), "utf8")
   const caps = {
     "worker socket": capOf(workerSrc, /async pluginFrame\(ws, message\) \{[\s\S]*?String\(message\)\.length > ([\d_]+)/, "worker socket"),
-    "worker http": capOf(workerSrc, /if \(text\.length > ([\d_]+)\) return json\(413, \{ error: "payload too large" \}\)/, "worker http"),
+    "worker http": capOf(workerSrc, /if \(text\.length > ([\d_]+)\) return json\(413, \{ error: "payload too large"/, "worker http"),
     "bun socket": capOf(bunSrc, /function pluginMessage\([\s\S]*?String\(raw\)\.length > ([\d_]+)/, "bun socket"),
     "bun http": capOf(bunSrc, /op === "\/sync"\) \{[\s\S]*?bodyJson\(req, ([\d_]+)\)/, "bun http"),
   }
@@ -592,8 +597,15 @@ try {
   const fit = Math.floor(SYNC_FRAME_BYTES / (edgeLen + 1))
   const atEdge = chunkedFrames(Array.from({ length: SYNC_FRAME_ITEMS }, (_, i) => edgeItem(i)), SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
   check("frames: a chunk is the most items whose JSON and separators fit the budget", fit < SYNC_FRAME_ITEMS && atEdge[0].items.length === fit && atEdge[0].json.length <= SYNC_FRAME_BYTES + 2 && atEdge[1].items.length === SYNC_FRAME_ITEMS - fit, `${edgeLen} x ${SYNC_FRAME_ITEMS}: first ${atEdge[0].items.length}, json ${atEdge[0].json.length}`)
-  const oversize = chunkedFrames([tiny(1), big(9, 3000), tiny(2)], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
-  check("frames: an item larger than the whole budget rides alone", oversize.map((c) => c.items.length).join("/") === "1/1/1" && oversize[1].items[0].data.id === "b9" && oversize[1].json.length > SYNC_FRAME_BYTES, oversize.map((c) => c.items.length).join("/"))
+  // an item past the item cap is clipped before it is chunked: the server
+  // would clip it the same way on arrival, and unclipped it made a frame
+  // the server refuses and the plugin replays forever
+  const huge = big(9, 3000)
+  const hugeBefore = JSON.stringify(huge)
+  const clipped = chunkedFrames([tiny(1), huge, tiny(2)], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+  const fitted = clipped.flatMap((c) => c.items).find((it) => it.data.id === "b9")
+  check("frames: an item past the item cap is clipped to it, flagged, and its source left alone", fitted !== huge && fitted._oshTruncated === true && JSON.stringify(fitted).length <= MAX_ITEM_JSON && fitted.data.text.endsWith("[openshare: field truncated for share]") && JSON.stringify(huge) === hugeBefore, `${JSON.stringify(fitted).length} chars, source ${hugeBefore.length}`)
+  check("frames: with every item within the cap no chunk can pass the byte budget", clipped.every((c) => c.json.length <= room), clipped.map((c) => c.json.length).join("/"))
   check("frames: a chunk with the envelope room never crosses it", [...byCount, ...byBytes, ...atEdge].every((c) => c.items.length === 1 || c.json.length <= room))
   // two items of exactly half the budget: their items alone fit one
   // chunk, the separator between them does not
@@ -601,11 +613,46 @@ try {
   const half = { ...halfBase, data: { ...halfBase.data, text: "w".repeat(SYNC_FRAME_BYTES / 2 - JSON.stringify(halfBase).length) } }
   const halves = chunkedFrames([{ ...half, data: { ...half.data, id: "h1" } }, { ...half, data: { ...half.data, id: "h2" } }], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
   check("frames: the separator counts against the byte budget", JSON.stringify(half).length === SYNC_FRAME_BYTES / 2 && halves.length === 2, `${JSON.stringify(half).length} each, ${halves.length} chunks`)
-  check("frames: each chunk's prebuilt JSON is exactly its items", [...byCount, ...byBytes, ...oversize].every((c) => JSON.stringify(c.items) === c.json))
+  check("frames: each chunk's prebuilt JSON is exactly its items", [...byCount, ...byBytes, ...clipped].every((c) => JSON.stringify(c.items) === c.json))
   check("frames: nothing in, nothing out", chunkedFrames([], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES).length === 0)
 } catch (e) {
   console.log("FAIL sync-frames block:", String(e.message || e))
   failures.push("sync-frames: block crashed")
+}
+
+// fit-item: the plugin's port of the servers' item cap (tools/fit-item.mjs,
+// what the worker and the Bun server import). The plugin clips BEFORE
+// sending, so the stored result is the same only if both clip alike.
+try {
+  const { fitItem: pluginFit, fitWithJson, MAX_ITEM_JSON } = await import(pathToFileURL(join(here(".."), "dist", "fit-item.js")).href)
+  const { fitItem: serverFit } = await import(pathToFileURL(join(here(".."), "..", "tools", "fit-item.mjs")).href)
+  const check = (name, cond, detail) => {
+    console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || detail === undefined ? "" : ` :: ${detail}`}`)
+    if (!cond) failures.push(name)
+  }
+  const nested = {
+    type: "message",
+    sessionID: "ses_fit",
+    data: {
+      id: "msg_fit",
+      content: [{ type: "tool", state: { input: { path: "C:\\long\\path\\file.ts", cmd: "c".repeat(5000) }, output: "o".repeat(9000), metadata: { note: "n".repeat(2500) } } }, { type: "text", text: "t".repeat(1200) }],
+      summary: "s".repeat(1100),
+    },
+  }
+  const nestedBefore = JSON.stringify(nested)
+  // the same item at caps that need one clip, several rounds, and a stub
+  const same = [nested, { type: "message", data: { id: "m" } }, { type: "prefs", data: { a: "x".repeat(4000), b: ["y".repeat(3000), { c: "z".repeat(2000) }] } }]
+    .flatMap((f) => [MAX_ITEM_JSON, 9000, 3000, 60].map((cap) => JSON.stringify(pluginFit(f, cap)) === JSON.stringify(serverFit(f, cap)) || `cap ${cap}`))
+    .filter((x) => x !== true)
+  check("fit: the plugin clips an item exactly as the servers do, at every cap", same.length === 0, same.join(", "))
+  check("fit: an item that fits is returned untouched", pluginFit(nested) === nested && fitWithJson(nested).item === nested)
+  check("fit: the longest strings go first and the item is flagged", pluginFit(nested, 9000)._oshTruncated === true && JSON.stringify(pluginFit(nested, 9000)).length <= 9000)
+  check("fit: a structure that cannot fit becomes the stub", pluginFit({ type: "message", data: { id: "m", ...Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`k${i}`, "v"])) } }, 60)._oshDropped === "oversize")
+  check("fit: the source item is never mutated", JSON.stringify(nested) === nestedBefore)
+  check("fit: an item that fits serializes once, and its JSON is the wire form", fitWithJson(nested).json === nestedBefore)
+} catch (e) {
+  console.log("FAIL fit-item block:", String(e.message || e))
+  failures.push("fit-item: block crashed")
 }
 
 if (checks === 0) failures.push("no checks ran")
