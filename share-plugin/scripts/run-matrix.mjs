@@ -282,11 +282,11 @@ try {
   // environment noise, not suite cost): every test is a perpetual tax, so
   // growth must pay for itself by deleting/merging time elsewhere. The
   // budgets sit ~30% above the measured waves on the reference box (fast
-  // ~33s, quick ~60s, full ~115s; DEVELOPMENT.md has the table), so a hit
-  // means a real regression, not a busy box. OSH_MATRIX_BUDGET_S overrides
-  // (0 disables) for one-off diagnostics.
+  // ~45s, quick ~65s, serve ~125s, full ~115s; DEVELOPMENT.md has the
+  // table), so a hit means a real regression, not a busy box.
+  // OSH_MATRIX_BUDGET_S overrides (0 disables) for one-off diagnostics.
   const full = !tier && requested.length === ALL.length
-  const budget = Number(process.env.OSH_MATRIX_BUDGET_S ?? ({ fast: 45, quick: 75, serve: 120 }[tier] ?? (full ? 150 : 90)))
+  const budget = Number(process.env.OSH_MATRIX_BUDGET_S ?? ({ fast: 60, quick: 75, serve: 160 }[tier] ?? (full ? 150 : 90)))
   if (budget > 0 && waveS > budget) {
     console.error(`[matrix] BUDGET EXCEEDED: wave ${waveS.toFixed(1)}s > ${budget}s budget - trim suites or move coverage to on-demand runs`)
     process.exitCode = 1

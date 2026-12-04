@@ -41,9 +41,9 @@ Tiers, each one bounded-scheduler wave (`scripts/run-matrix.mjs <tier>`; waves m
 
 | Command | Runs | Wave |
 |---|---|---|
-| `npm test` (= `test:fast`) | the dev loop: unit, store, index, paging, auth, v2-mock, manual-core. Every backend is the Bun server (no wrangler, no workerd) and at most 4 suites run at once | ~35s |
+| `npm test` (= `test:fast`) | the dev loop: unit, store, index, paging, auth, v2-mock, manual-core. Every backend is the Bun server (no wrangler, no workerd) and at most 4 suites run at once | ~45s |
 | `npm run test:quick` | the CI gate: the fast tier + regression (three-variant parity) + tui-flow, the shared worker on wrangler | ~60s |
-| `npm run test:serve` | the real-host shards on demand: allmode, engine1, engine2, engine3, fanout, enroll a/b/public | ~100s |
+| `npm run test:serve` | the real-host shards on demand: allmode, engine1, engine2, engine3, fanout, enroll a/b/public | ~125s |
 | `npm run test:full` | everything on wrangler, the production runtime, plus the layout migration suite — the pre-push gate | ~125s |
 
 A wave over its budget (about 30% above the measured figure) fails the run. `OPENSHARE_MATRIX_CONCURRENCY` caps the scheduler window, `OPENSHARE_MATRIX_BACKEND=bun` puts an explicit suite list on the Bun shared worker, `OPENSHARE_SUITE_TIMING=1` prints boot-phase timings, `OSH_MATRIX_BUDGET_S` overrides the budget (0 disables).
