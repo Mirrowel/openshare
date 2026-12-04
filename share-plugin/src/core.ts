@@ -1280,9 +1280,30 @@ export function createEngine(deps: EngineDeps): Engine {
       }
     } catch {}
     // frames set aside in an earlier run stay counted: the chip keeps
-    // saying the share misses items
+    // saying the share misses items. Their lines are also the ones a
+    // crash between the two files can leave in the queue: never loaded.
+    // The count is taken from the file on every connect (the queue is
+    // reloaded then), so it is set, never added
+    const setAsideLines = new Set<string>()
+    const setAsideSeqs = new Set<number>()
+    // the seq sits at a line's end (`...,"seq":12}` or `...,"seq":12,"seal":true}`)
+    const lineSeq = (line: string) => {
+      const m = line.slice(-64).match(/"seq":(\d+)/)
+      return m ? Number(m[1]) : undefined
+    }
     try {
-      r.rejected = readFileSync(queuePath(st, r.url) + ".rejected", "utf8").split("\n").filter((l) => l.trim()).length
+      for (const line of readFileSync(queuePath(st, r.url) + ".rejected", "utf8").split("\n")) {
+        if (!line.trim()) continue
+        setAsideLines.add(line)
+        const n = lineSeq(line)
+        // a new frame must never reuse a set-aside frame's seq: its line
+        // would read as one of theirs at the next load
+        if (n !== undefined) {
+          setAsideSeqs.add(n)
+          if (n >= nextSeq) nextSeq = n + 1
+        }
+      }
+      r.rejected = setAsideLines.size
     } catch {}
     try {
       if (existsSync(queuePath(st, r.url))) {
@@ -1295,6 +1316,9 @@ export function createEngine(deps: EngineDeps): Engine {
         const disk: Array<{ items: unknown[]; status: string; seq?: number }> = []
         for (const line of readFileSync(queuePath(st, r.url), "utf8").split("\n")) {
           if (!line.trim()) continue
+          if (setAsideLines.has(line)) continue
+          const n = lineSeq(line)
+          if (n !== undefined && setAsideSeqs.has(n)) continue
           try {
             disk.push(JSON.parse(line))
           } catch {
@@ -1309,6 +1333,10 @@ export function createEngine(deps: EngineDeps): Engine {
         for (const f of disk) {
           if (typeof f.seq !== "number") f.seq = ++nextSeq
           else if (f.seq >= nextSeq) nextSeq = f.seq + 1
+          // a frame on disk was never sent on THIS run's socket: a line
+          // saved with the in-memory mark would otherwise be skipped by
+          // every drain and wait for a strike it did not earn
+          delete (f as { sent?: boolean }).sent
         }
         // a failed append means the disk queue can be SHORTER than
         // memory — the disk is only authoritative when every append
@@ -1342,11 +1370,23 @@ export function createEngine(deps: EngineDeps): Engine {
         clearTimeout(r.spoolSaveTimer)
         r.spoolSaveTimer = null
       }
-      rmSync(metaPath(st, r.url), { force: true })
-      rmSync(queuePath(st, r.url), { force: true })
-      // single-server-era files die with the session too
-      rmSync(legacyMetaPath(st), { force: true })
-      rmSync(legacyQueuePath(st), { force: true })
+    rmSync(metaPath(st, r.url), { force: true })
+    rmSync(queuePath(st, r.url), { force: true })
+    clearRejected(st, r)
+    // single-server-era files die with the session too
+    rmSync(legacyMetaPath(st), { force: true })
+    rmSync(legacyQueuePath(st), { force: true })
+    } catch {}
+  }
+
+  /** A share replaced by a fresh one gives the frames set aside for the
+   * old one another chance (its backfill sends every item again): the old
+   * count, its strikes and its file must not outlive it. */
+  const clearRejected = (st: SessionState, r: RemoteState) => {
+    r.rejected = 0
+    r.strikes.clear()
+    try {
+      rmSync(queuePath(st, r.url) + ".rejected", { force: true })
     } catch {}
   }
 
@@ -1426,10 +1466,11 @@ export function createEngine(deps: EngineDeps): Engine {
     if (r.ackTimer || st.closed) return
     r.ackTimer = setTimeout(() => {
       r.ackTimer = null
-      if (st.closed) return
+      // a remote retired between arming and firing (opted out) is gone
+      if (st.closed || st.remotes.get(r.url) !== r) return
       logError(`ws ${r.url.slice(0, 24)}: no ack for ${r.pending.filter((p) => p.sent).length} frame(s) in ${Math.round(ACK_TIMEOUT_MS / 1000)}s`)
       noteStrike(st, r)
-      if (st.closed) return
+      if (st.closed || !r.pending.some((p) => p.sent)) return
       r.wsReady = false
       r.connecting = false
       try {
@@ -1447,17 +1488,17 @@ export function createEngine(deps: EngineDeps): Engine {
    * one frame per FRAME_STRIKES rounds and the frames behind a refused
    * one flow again. */
   const noteStrike = (st: SessionState, r: RemoteState, seq?: number) => {
-    const inFlight = r.pending.filter((p) => p.sent)
-    if (!inFlight.length) return
     // a frame that left the queue took its count with it
     for (const s of r.strikes.keys()) if (!r.pending.some((p) => p.seq === s)) r.strikes.delete(s)
-    const named = typeof seq === "number" ? inFlight.find((p) => p.seq === seq) : undefined
-    const worst = named ?? inFlight[0]
-    if (worst.seq === undefined) return
-    for (const p of named ? [named] : inFlight) if (p.seq !== undefined) r.strikes.set(p.seq, (r.strikes.get(p.seq) ?? 0) + 1)
-    if ((r.strikes.get(worst.seq) ?? 0) < FRAME_STRIKES) return
+    // the refused frame is looked up among all pending frames: a nack
+    // marks the frame it names unsent before it gets here
+    const named = typeof seq === "number" ? r.pending.find((p) => p.seq === seq) : undefined
+    const struck = named ? [named] : r.pending.filter((p) => p.sent)
+    if (!struck.length) return
+    for (const p of struck) r.strikes.set(p.seq as number, (r.strikes.get(p.seq as number) ?? 0) + 1)
+    if ((r.strikes.get(struck[0].seq as number) ?? 0) < FRAME_STRIKES) return
     r.strikes.clear()
-    setAside(st, r, worst, "no answer " + FRAME_STRIKES + " times")
+    setAside(st, r, struck[0], "no answer " + FRAME_STRIKES + " times")
   }
 
   /** Stop replaying a frame the server will not take: it leaves the
@@ -1466,18 +1507,26 @@ export function createEngine(deps: EngineDeps): Engine {
    * from here on; the log names them. */
   const setAside = (st: SessionState, r: RemoteState, f: PendingFrame | undefined, why: string) => {
     if (!f) return
-    r.pending = r.pending.filter((p) => p !== f)
-    r.rejected++
     const summary = (f.items as Array<{ type?: unknown; data?: { id?: unknown } }>).map((it) => `${String(it?.type)}${it?.data?.id ? " " + String(it.data.id) : ""}`).slice(0, 8).join(", ")
-    logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} set aside (${why}) - the share is missing: ${summary || "nothing"}${f.items.length > 8 ? ", ..." : ""}`)
+    const path = queuePath(st, r.url) + ".rejected"
+    const line = f.wire ?? JSON.stringify(f)
+    // kept on disk first: a frame the disk cannot take stays queued, earns
+    // its strikes again and is set aside when the disk recovers
     try {
-      const path = queuePath(st, r.url) + ".rejected"
-      const line = f.wire ?? JSON.stringify(f)
       // bounded: a run of bad frames must not grow a file without end
       if (existsSync(path) && statSync(path).size + line.length > 32 * 1024 * 1024) writeFileSync(path, "")
       appendFileSync(path, line + "\n")
-    } catch {}
-    scheduleSpoolSave(st, r)
+    } catch {
+      logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} could not be set aside (${why}): the file did not take it, it stays queued`)
+      return
+    }
+    r.pending = r.pending.filter((p) => p !== f)
+    r.rejected++
+    logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} set aside (${why}) - the share is missing: ${summary || "nothing"}${f.items.length > 8 ? ", ..." : ""}`)
+    // the queue without the frame is written at once, not on the save
+    // timer: a crash between the two files would replay a frame that
+    // was declared never sent again
+    spoolSave(st, r)
     schedulePublish(st)
   }
 
@@ -1660,6 +1709,7 @@ export function createEngine(deps: EngineDeps): Engine {
     r.shareId = null
     r.secret = null
     r.ackedRev = 0
+    clearRejected(st, r)
     r.pendingId = null
     r.initWasAttach = false
     r.resync = false
@@ -1751,6 +1801,7 @@ export function createEngine(deps: EngineDeps): Engine {
         r.secret = null
         r.ackedRev = 0
         r.pending = []
+        clearRejected(st, r)
         r.announced = false
         queueConnect(st, r)
       }
@@ -1859,6 +1910,12 @@ export function createEngine(deps: EngineDeps): Engine {
         r.wsReady = false
         r.connecting = false
         clearAckTimer(r)
+        // frames the closed socket never answered are still unanswered: a
+        // deliberate drop (turn mode) waits for the next event to
+        // reconnect, but a server that stays silent must still be counted,
+        // so their timer starts over here. Not for a remote the owner just
+        // opted out of: its socket closes too, and nothing may bring it back
+        if (r.pending.some((p) => p.sent) && !st.closed && st.remotes.get(r.url) === r && !st.optOuts.has(r.url)) armAckTimer(st, r)
         schedulePublish(st)
         // a deliberate turn-mode drop must not trigger the reconnect
         // backoff loop — the next event reconnects on demand
@@ -2423,11 +2480,15 @@ export function createEngine(deps: EngineDeps): Engine {
       }
       spoolSave(st, r)
       if (r.pending.length) {
+        // this socket is new: frames replayed on it get a whole answer
+        // window, not what was left of the closed one's
+        clearAckTimer(r)
         // paused: pending stays queued (unpause drains) — the reconnect
         // must not empty it behind the flush loop's back. A server-side
         // pause (nack) the local setting does not know about is the same
-        // standing refusal: replaying it would only re-nack.
-        if (!st.paused && !r.pausedRemote) {
+        // standing refusal: replaying it would only re-nack. So are the
+        // other parks: their clear is what sends again
+        if (!st.paused && !r.pausedRemote && !r.fairRemote && !r.frozenRemote && !r.quotaRemote) {
           // sent, and marked so: a replayed frame is in flight like any
           // other (the answer timer's strike count and a later flush read
           // the mark)
@@ -2524,14 +2585,16 @@ export function createEngine(deps: EngineDeps): Engine {
         // socket is "healthy" so nothing else recovers it. Same reset as
         // the init-refused path: fresh create + content replay.
         if (/not found|gone/i.test(errText)) {
-          logError(`${r.url}: share vanished server-side (nack: ${errText}) - recreating`)
-          deleteAbandoned(r)
-          r.shareId = null
-          r.secret = null
-          r.ackedRev = 0
-          try {
-            r.ws?.close(4000, "share gone")
-          } catch {}
+              logError(`${r.url}: share vanished server-side (nack: ${errText}) - recreating`)
+              deleteAbandoned(r)
+              r.shareId = null
+              r.secret = null
+              r.ackedRev = 0
+              r.wsReady = false
+              clearRejected(st, r)
+              try {
+                r.ws?.close(4000, "share gone")
+              } catch {}
           if (!st.closed) queueConnect(st, r)
           return
         }
@@ -2664,9 +2727,11 @@ export function createEngine(deps: EngineDeps): Engine {
   }
 
   /** Send the chunks a remote holds but has not sent yet (an earlier flush
-   * built them while the remote's interval was still running). */
+   * built them while the remote's interval was still running). A parked
+   * remote (the owner's pause, or a server that paused, froze or rationed
+   * it) sends nothing until the park clears: the clear is what sends. */
   const sendUnsent = (st: SessionState, r: RemoteState) => {
-    if (!r.wsReady) return
+    if (!r.wsReady || st.paused || r.pausedRemote || r.fairRemote || r.frozenRemote || r.quotaRemote) return
     r.lastFlushAt = Date.now()
     r.forceNext = false
     for (const f of r.pending) {
@@ -2841,14 +2906,16 @@ export function createEngine(deps: EngineDeps): Engine {
             const headers = { "content-type": "application/json", ...(cred.credential ? { authorization: `Bearer ${cred.credential}` } : {}) }
             for (const f of [...r.pending]) {
               if (!sentSeqs.has(f.seq as number)) continue
-              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status }), signal: AbortSignal.timeout(15000) }).catch(() => null)
-              const answer = (one?.ok ? await one.json().catch(() => ({})) : {}) as { rev?: number }
+              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status, ...(f.seal ? { seal: true } : {}) }), signal: AbortSignal.timeout(15000) }).catch(() => null)
+              const answer = (one?.ok ? await one.json().catch(() => ({})) : {}) as { rev?: number; pace?: unknown }
               if (one?.ok) {
                 r.ackedRev = answer.rev ?? r.ackedRev
+                applyPace(st, r, answer.pace)
                 r.pending = r.pending.filter((p) => p !== f)
               } else if (one && (one.status === 400 || one.status === 413)) setAside(st, r, f, `server refused the frame: ${body.reason ?? one.status}`)
             }
             scheduleSpoolSave(st, r)
+            schedulePublish(st)
           }
         }
         return

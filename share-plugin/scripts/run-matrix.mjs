@@ -74,7 +74,7 @@ const ALL = [
 // is the full matrix on wrangler, the production runtime.
 const TIERS = {
   fast: ["unit-tests", "store-tests", "index-tests", "paging-tests", "auth-tests", "v2-mock-tests", "manual-core"],
-  quick: ["unit-tests", "store-tests", "manual-core", "regression-tests", "tui-flow-tests", "v2-mock-tests", "auth-tests", "index-tests", "paging-tests"],
+  quick: ["unit-tests", "store-tests", "manual-core", "manual-engine3", "regression-tests", "tui-flow-tests", "v2-mock-tests", "auth-tests", "index-tests", "paging-tests"],
   serve: ["manual-allmode", "manual-engine1", "manual-engine2", "manual-engine3", "fanout-tests", "tui-flow-tests", "regression-tests", "enroll-a", "enroll-b", "enroll-public"],
 }
 const args = process.argv.slice(2)
@@ -109,7 +109,7 @@ const portFree = (port) =>
     probe.listen(port, "127.0.0.1")
   })
 const plannedPorts = (offset) =>
-  active.flat().flatMap((s) => [Number(s.env.OPENSHARE_WORKER_PORT), Number(s.env.OPENSHARE_SERVE_PORT), Number(s.env.OPENSHARE_LLM_PORT)]).concat(SHARED).map((p) => p + offset)
+  active.flat().flatMap((s) => [Number(s.env.OPENSHARE_WORKER_PORT), Number(s.env.OPENSHARE_SERVE_PORT), Number(s.env.OPENSHARE_LLM_PORT), Number(s.env.OPENSHARE_STALL_PROXY_PORT)]).filter((p) => p > 0).concat(SHARED).map((p) => p + offset)
 let offset = 0
 while (!(await Promise.all(plannedPorts(offset).map(portFree))).every(Boolean) && offset < 2000) offset += 400
 if (offset) {
@@ -118,6 +118,7 @@ if (offset) {
     s.env.OPENSHARE_WORKER_PORT = String(Number(s.env.OPENSHARE_WORKER_PORT) + offset)
     s.env.OPENSHARE_SERVE_PORT = String(Number(s.env.OPENSHARE_SERVE_PORT) + offset)
     s.env.OPENSHARE_LLM_PORT = String(Number(s.env.OPENSHARE_LLM_PORT) + offset)
+    if (Number(s.env.OPENSHARE_STALL_PROXY_PORT) > 0) s.env.OPENSHARE_STALL_PROXY_PORT = String(Number(s.env.OPENSHARE_STALL_PROXY_PORT) + offset)
   }
 }
 const sharedPort = SHARED + offset

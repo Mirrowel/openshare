@@ -1183,10 +1183,22 @@ try {
     const s19UrlFile = join(s19Sandbox, "share-url.txt")
     const s19Spool = join(s19Sandbox, "spool")
     let s19Serve
+      const s19Failures = failures.length
+      // the engine's own words for whatever went wrong: on a thrown wait and on a failed check alike
+      const dump = async () => {
+        console.log("--- S19 serve [openshare] log ---")
+        console.log(s19Serve?.output().split("\n").filter((l) => l.includes("[openshare]")).slice(-90).join("\n") || "(none)")
+        console.log("--- S19 proxy log ---")
+        console.log(proxyLog.trim() || "(none)")
+        console.log(`--- S19 proxy counters: ${JSON.stringify(await control())}, share: ${JSON.stringify(await (async () => { try { const s = await share?.(); return { status: s?.status, rev: s?.rev, items: (s?.data ?? []).length } } catch { return null } })())}`)
+      }
     try {
       await waitFor(control, "S19: proxy up", 10000)
-      // a short answer timeout keeps the three strikes inside seconds
-      s19Serve = await startServe({ name: "acktimeout", path: PKG }, s19Sandbox, s19Project, { OPENSHARE_URL_FILE: s19UrlFile, OPENSHARE_WORKER_URL: `http://127.0.0.1:${proxyPort}`, OPENSHARE_ACK_TIMEOUT_MS: "700" })
+      // a short answer timeout keeps the three strikes inside seconds. It
+      // must still be longer than a loaded box takes to answer a frame:
+      // the engine gives up on every frame that went unanswered three
+      // times, good ones included, by design
+      s19Serve = await startServe({ name: "acktimeout", path: PKG }, s19Sandbox, s19Project, { OPENSHARE_URL_FILE: s19UrlFile, OPENSHARE_WORKER_URL: `http://127.0.0.1:${proxyPort}`, OPENSHARE_ACK_TIMEOUT_MS: "2500" })
       const sid = await createAndPrompt(s19Serve, "ack timeout baseline")
       const url = (await waitFor(() => readUrlFile(s19UrlFile), "S19: share created")).trim().split("\n").at(-1)
       const id = url.split("/").pop()
@@ -1208,7 +1220,9 @@ try {
       await promptSession(s19Serve, sid, "stalled turn S19")
       const aside = await waitFor(() => (rejected() >= 1 ? state() : undefined), "S19: the unanswered frame is set aside", 45000)
       const kept = readdirSync(s19Spool).filter((f) => f.endsWith(".rejected")).map((f) => readFileSync(join(s19Spool, f), "utf8")).join("")
-      check("S19: after three unanswered sends the oldest frame is set aside and the chip is red", toneOf(aside) === "red" && kept.trim().split("\n").length === rejected(), `${rejected()} set aside, tone ${toneOf(aside)}`)
+      // the file is appended at once and the state file is published 200 ms
+      // later: the file may be ahead of the published count, never behind
+      check("S19: after three unanswered sends the oldest frame is set aside and the chip is red", toneOf(aside) === "red" && kept.trim().split("\n").length >= rejected(), `${rejected()} set aside, tone ${toneOf(aside)}`)
       const noAck = s19Serve.output().split("\n").filter((l) => l.includes("no ack for")).length
       const silent = (await control())?.stalled ?? 0
       check("S19: while the server is silent the engine keeps dropping the socket and replaying", noAck >= 3 && silent >= 3, `${noAck} timeouts, ${silent} swallowed syncs`)
@@ -1224,14 +1238,17 @@ try {
       await promptSession(s19Serve, sid, "refused turn S19")
       await waitFor(async () => ((await control())?.refused >= 1 && rejected() > before ? true : undefined), "S19: a refused frame is set aside", 20000)
       // the answer timer of a frame the proxy swallowed just before it let
-      // go may fire once more: wait until the count stands still
+      // go may fire once more, and a refused turn keeps producing frames
+      // for a while: wait until the timeouts, the set-aside count and the
+      // proxy's refusals all stand still
       let timeouts = 0
-      for (let stable = 0, last = -1, waited = 0; waited < 8000; waited += 500) {
+      for (let stable = 0, last = "", waited = 0; waited < 12000; waited += 500) {
         await sleep(500)
         timeouts = s19Serve.output().split("\n").filter((l) => l.includes("no ack for")).length
-        stable = timeouts === last ? stable + 500 : 0
-        last = timeouts
-        if (stable >= 1500) break
+        const now = JSON.stringify([timeouts, rejected(), (await control()).refused])
+        stable = now === last ? stable + 500 : 0
+        last = now
+        if (stable >= 2000) break
       }
       const c = await control()
       check("S19: a frame refused for good is set aside at once and never replayed", Object.values(c.refusedSeqs).every((n) => n === 1) && timeouts <= noAck + 1, `${c.refused} refusals over ${Object.keys(c.refusedSeqs).length} frames, timeouts ${noAck} -> ${timeouts}`)
@@ -1266,12 +1283,9 @@ try {
       await promptSession(s19Serve, sid, "after jam S19")
       const afterJam = await waitForShareData(id, (p) => (p.status === "completed" && p.data.some((i) => JSON.stringify(i).includes("after jam S19")) ? p : undefined), "S19: the turn after the failing frame lands")
       check("S19: the share moves on after the failing frame", afterJam.status === "completed", `status ${afterJam.status}`)
+      if (failures.length > s19Failures) await dump()
     } catch (error) {
-      console.log("--- S19 serve [openshare] log ---")
-      console.log(s19Serve?.output().split("\n").filter((l) => l.includes("[openshare]")).slice(-70).join("\n") || "(none)")
-      console.log("--- S19 proxy log ---")
-      console.log(proxyLog.trim() || "(none)")
-      console.log(`--- S19 proxy counters: ${JSON.stringify(await control())}, share: ${JSON.stringify(await (async () => { try { const s = await share?.(); return { status: s?.status, rev: s?.rev, items: (s?.data ?? []).length } } catch { return null } })())}`)
+      await dump()
       throw error
     } finally {
       if (s19Serve) await stopServe(s19Serve)
