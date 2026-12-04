@@ -2,7 +2,7 @@
 // Pure, against an in-memory store whose transaction rolls back on a
 // throw (the contract the worker's storage.transaction() gives):
 //    node scripts/store-tests.mjs
-import { applyMessages, sealIfNeeded, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, WIN_BYTES, SEG_BYTES, IX_TUPLES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
+import { applyMessages, sealIfNeeded, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
 import { pageBefore, pageKeys, indexKey as oldIndexKey } from "../../tools/share-index.mjs"
 
 let passed = 0
@@ -324,7 +324,10 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   const base = good.s.ops
   await sync(good.s, good.live, frame(), 2, { force: true })
   const total = good.s.ops
-  const finalState = [...good.s.map.entries()].sort()
+  // the content row's epoch is minted per share creation (it keys the
+  // readers' index cache): not part of what a replay converges on
+  const stateOf = (store) => [...store.map.entries()].sort().map(([k, v]) => [k, k === "live" && v ? { ...v, epoch: "" } : v])
+  const finalState = stateOf(good.s)
   let rolled = 0
   let converged = 0
   let dirty = 0
@@ -340,10 +343,10 @@ const rowsOfLive = (live, sid) => live.rows[sid]
     }
     if (!threw) continue
     rolled++
-    if (!same([...s.map.entries()].sort(), [...before.map.entries()].sort())) dirty++
+    if (!same(stateOf(s), stateOf(before))) dirty++
     s.failAt = 0
     await sync(s, live, frame(), 2, { force: true })
-    if (same([...s.map.entries()].sort(), finalState)) converged++
+    if (same(stateOf(s), finalState)) converged++
   }
   ok("S16 every injected failure rolls the share back", rolled >= 3 && dirty === 0, `${rolled - dirty}/${rolled} of ${total - base} writes`)
   ok("S16 the replay after each failure converges on the uninterrupted result", converged === rolled, `${converged}/${rolled}`)
@@ -595,6 +598,80 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   const c = await sessionIndex(s, live, C)
   ok("S35 a listed id without a row is a delete marker, and a wrong-session tuple is dropped", r.tuples.length === 1 && r.tuples[0][0] === msg(R, 1).data.id && r.dead.get("msg_ghost") === 9 && c.tuples.length === 1 && c.tuples[0][0] === msg(C, 1).data.id, `${JSON.stringify(r.tuples)} ${JSON.stringify(c.tuples)} ghost=${r.dead.get("msg_ghost")}`)
   ok("S35 each body lives once", (await fullMessages(s, live)).items.length === 2)
+}
+
+{
+  // readers' index cache: a copy is reused only against the row state it
+  // was built from, and never handed to a writer
+  const C = "ses_child"
+  const s = new Fake()
+  const cache = newIndexCache()
+  const shape = (x) => JSON.stringify([x.tuples, [...x.loc], [...x.dead]])
+  let mismatches = 0
+  let reads = 0
+  const read = async (sid) => {
+    const got = await sessionIndex(s, live, sid, cache)
+    reads++
+    if (shape(got) !== shape(await sessionIndex(s, live, sid))) mismatches++
+    return got
+  }
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2), msg(C, 1), msg(C, 2)], 1)).live
+  ok("S36 a row carries an epoch and its counters start at zero", typeof live.epoch === "string" && live.epoch.length >= 16 && same(live.sv, { [R]: 1, [C]: 1 }) && live.wd === 0, JSON.stringify([live.sv, live.wd]))
+  const child0 = await read(C)
+  await read(R)
+  ok("S36 a first read caches one entry per session", cache.entries.size === 2, String(cache.entries.size))
+  live = (await sync(s, live, [msg(R, 2, "changed")], 2)).live
+  await read(R)
+  ok("S36 a sync on one session leaves the other session's copy valid", (await sessionIndex(s, live, C, cache)) === child0, "the child's copy was rebuilt")
+  live = (await sync(s, live, [del(R, 1)], 3)).live
+  await read(R)
+  ok("S36 a pending delete bumps the delete counter", live.wd === 1 && live.sv[R] === 3, JSON.stringify([live.sv, live.wd]))
+  live = (await sync(s, live, [], 4, { force: true })).live
+  const sealedR = await read(R)
+  await read(C)
+  ok("S36 a seal invalidates every session it sealed", same(live.sv, { [R]: 4, [C]: 2 }) && Object.keys(live.win).length === 0, JSON.stringify(live.sv))
+  // a hit reads nothing from storage: the store answers only misses
+  const realGet = s.get.bind(s)
+  let hitReads = 0
+  s.get = async (...a) => {
+    hitReads++
+    return realGet(...a)
+  }
+  await read(R)
+  await read(C)
+  s.get = realGet
+  ok("S36 a hit reads no bucket from storage", hitReads === 2, `${hitReads} storage reads for two cached reads and two fresh builds`)
+  ok("S36 a cached copy carries frozen tuples and no buckets", Object.isFrozen(sealedR.tuples) && sealedR.buckets === undefined && (() => { try { sealedR.tuples.push([1]); return false } catch { return true } })())
+  // a content row written before the cache existed (no epoch) is never cached
+  const plain = { ...live, epoch: undefined }
+  const before = cache.entries.size
+  const uncached = await sessionIndex(s, plain, R, cache)
+  ok("S36 a row without an epoch reads fresh and caches nothing", cache.entries.size === before && uncached.buckets !== undefined && shape(uncached) === shape(await sessionIndex(s, plain, R)))
+  // a share created again under the same session ids (a new epoch) never
+  // reuses the old share's copies
+  const s2 = new Fake()
+  let live2 = newLive({ rev: 0, status: "live" })
+  live2 = (await sync(s2, live2, [msg(R, 9), msg(R, 8)], 1)).live
+  const other = await sessionIndex(s2, live2, R, cache)
+  ok("S36 a new content row under the same session id never hits an old copy", live2.epoch !== live.epoch && same(other.tuples.map((t) => t[0]), ["msg_ses_root_8", "msg_ses_root_9"]) && cache.entries.size === before + 1)
+  // the bound: past INDEX_CACHE_SESSIONS sessions everything is dropped
+  for (let i = 0; i <= INDEX_CACHE_SESSIONS; i++) await sessionIndex(s, live, `ses_fill_${i}`, cache)
+  ok("S36 the cache drops everything past its session bound", cache.entries.size < 10 && cache.tuples === 0, `${cache.entries.size} entries, ${cache.tuples} tuples`)
+  // and past INDEX_CACHE_TUPLES tuples in all: a window listing more than
+  // the bound (the row is data, the store never has to write it first)
+  const wide = { ...live, sv: { ...live.sv }, winTuples: { [R]: Array.from({ length: INDEX_CACHE_TUPLES + 1 }, (_, i) => [`msg_wide_${i}`, i + 1, 10, "user", 0]) } }
+  const wideCache = newIndexCache()
+  const wideIdx = await sessionIndex(s, wide, R, wideCache)
+  ok("S36 the cache drops everything past its tuple bound", wideIdx.tuples.length >= INDEX_CACHE_TUPLES + 1 && wideCache.entries.size === 0 && wideCache.tuples === 0, `${wideCache.entries.size} entries, ${wideCache.tuples} tuples`)
+  // a rebuild replaces its own count and never drives the counter below zero
+  const clampCache = newIndexCache()
+  await sessionIndex(s, live, R, clampCache)
+  clampCache.tuples = 0 // the drift the clamp guards against (concurrent clears)
+  live.sv[R]++
+  const reclamped = await sessionIndex(s, live, R, clampCache)
+  ok("S36 a rebuild recounts its tuples from zero at the lowest", clampCache.tuples === reclamped.tuples.length && clampCache.entries.size === 1, `${clampCache.tuples} tuples for ${reclamped.tuples.length}`)
+  ok("S36 every cached read equalled a fresh build", mismatches === 0, `${mismatches}/${reads} reads differ`)
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

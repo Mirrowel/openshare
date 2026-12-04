@@ -192,7 +192,7 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes } from "./store.mjs"
+import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes } from "./store.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
 
@@ -953,6 +953,10 @@ export class ShareDO {
     // is a twentieth, anything else that reaches this object or that it
     // calls is one
     this.reqCount = 0
+    // readers' parsed session indexes (store.mjs newIndexCache): a boot
+    // frame builds one per session, and a copy lives until a sync
+    // touches its session
+    this.idxCache = newIndexCache()
   }
 
   countReq(weight) {
@@ -1721,7 +1725,7 @@ export class ShareDO {
    * share marked under an older shape (a slot that did not exist yet) is
    * rebuilt exactly once. */
   async indexFor(sid, live) {
-    if (live) return (await sessionIndex(this.state.storage, live, sid)).tuples
+    if (live) return (await sessionIndex(this.state.storage, live, sid, this.idxCache)).tuples
     const list = await this.state.storage.get(indexKey(sid))
     const built = await this.state.storage.get(INDEX_BUILT)
     if (built === INDEX_SCHEMA) return list ?? []
@@ -1766,7 +1770,7 @@ export class ShareDO {
       // row)
       let last = { items: [], cursor: null, total: 0 }
       for (let attempt = 0; attempt < 3; attempt++) {
-        const idx = await sessionIndex(this.state.storage, live, sid)
+        const idx = await sessionIndex(this.state.storage, live, sid, this.idxCache)
         list = idx.tuples
         const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
         if (!page) return { items: [], cursor: null, total: list.length }

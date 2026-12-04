@@ -5,9 +5,14 @@
 // its size; reads are fifty times cheaper than writes):
 //
 //   live             {rev, status, presence, governor, win, winMeta,
-//                     winTuples, winDel, rows, nextRow, gc, ix, ixD}
+//                     winTuples, winDel, rows, nextRow, gc, ix, ixD,
+//                     sv, wd, epoch}
 //                     written once per sync, by the frame chain
-//                     only, inside the sync's transaction
+//                     only, inside the sync's transaction. `sv` counts
+//                     each session's index changes and `wd` the pending
+//                     delete changes: the readers' index cache is keyed
+//                     on them, so a sync invalidates exactly what it
+//                     touched
 //   m:<sid>:<n>      a frozen row: {n, rmax, items: {id: {r, i}}, h: {id:
 //                     hash}}, listed on `live` as [n, rmax, bytes]. Never
 //                     mutated once `live` points at it: a
@@ -52,11 +57,19 @@ export const LIVE_MAX_BYTES = 6_000_000
 /** Keys per storage call (the store's bulk get and delete cap). */
 export const KEY_BATCH = 128
 
+/** Readers' parsed-index cache: at most this many sessions, this many
+ * tuples in all, before everything is dropped and rebuilt on demand. */
+export const INDEX_CACHE_SESSIONS = 4000
+export const INDEX_CACHE_TUPLES = 100_000
+
 export const ixKey = (sid, b) => `ix:${sid}:${b}`
 export const segKey = (sid, n) => `m:${sid}:${n}`
 const LEGACY_MSG = "i:message/"
 
-/** A fresh hot row for a new share (or a migration). */
+/** A fresh hot row for a new share (or a migration). `epoch` identifies
+ * one share's content row for the readers' index cache: a share removed
+ * and created again under the same id gets a new one, so nothing cached
+ * for the old row can be reused. */
 export function newLive(hot) {
   return {
     v: LAYOUT,
@@ -71,12 +84,16 @@ export function newLive(hot) {
     gc: [],
     ix: {},
     ixD: {},
+    sv: {},
+    wd: 0,
+    epoch: crypto.randomUUID(),
   }
 }
 
 /** A working copy of a hot row: the maps a frame may change are copied
  * (one level), so a rolled-back transaction leaves the instance's cached
- * row untouched. */
+ * row untouched. A row written before the cache existed gets its epoch
+ * here, so its next real write makes it cacheable. */
 export function forkLive(live) {
   return {
     ...live,
@@ -89,7 +106,26 @@ export function forkLive(live) {
     gc: [...live.gc],
     ix: { ...live.ix },
     ixD: { ...live.ixD },
+    sv: { ...live.sv },
+    epoch: live.epoch ?? crypto.randomUUID(),
   }
+}
+
+const versionOf = (live, sid) => (Object.hasOwn(live.sv ?? {}, sid) ? live.sv[sid] : 0)
+
+/** A session's index changed (buckets, window tuples or its pending
+ * deletes): every reader's cached copy is keyed on this number. */
+const bump = (live, sid) => {
+  live.sv ??= {}
+  live.sv[sid] = versionOf(live, sid) + 1
+}
+
+/** An empty index cache for one ShareDO instance. Entries are keyed by
+ * the content row's epoch and hold the per-session version and the
+ * pending-delete counter they were built under, so a copy can only be
+ * reused against the row state it was built from. */
+export function newIndexCache() {
+  return { entries: new Map(), tuples: 0 }
 }
 
 const encoder = new TextEncoder()
@@ -172,8 +208,17 @@ const setRows = (live, sid, list) => {
  * order (wire shape), `loc` the frozen row of every live id (-1 = in the
  * window), `dead` the delete markers, `buckets` the raw rows (working
  * copies: callers may edit them). A deleted id is final: an id with a
- * marker is absent even if some row still lists it. */
-export async function sessionIndex(storage, live, sid) {
+ * marker is absent even if some row still lists it.
+ *
+ * `cache` is for READERS: a copy built from the same content-row state
+ * is returned without a storage read (its `tuples` are frozen; it
+ * carries no `buckets`). Its `loc` and `dead` maps are shared by every
+ * reader of that copy and must stay read-only. Writers pass none and
+ * always get working copies. */
+export async function sessionIndex(storage, live, sid, cache) {
+  const key = live.epoch ? `${live.epoch}|${sid}` : ""
+  const hit = key && cache?.entries.get(key)
+  if (hit && hit.sv === versionOf(live, sid) && hit.wd === live.wd) return hit.read
   // session-keyed maps are plain objects: only own properties are data
   const own = (m, k) => (Object.hasOwn(m, k) ? m[k] : undefined)
   const n = own(live.ix, sid) ?? 0
@@ -204,7 +249,16 @@ export async function sessionIndex(storage, live, sid) {
     dead.set(id, m.r)
   }
   const tuples = [...byId.values()].sort(byCreated)
-  return { tuples, loc, dead, buckets }
+  if (!key || !cache) return { tuples, loc, dead, buckets }
+  cache.tuples = Math.max(0, cache.tuples - (hit?.n ?? 0))
+  const read = { tuples: Object.freeze([...tuples]), loc, dead }
+  cache.entries.set(key, { sv: versionOf(live, sid), wd: live.wd, n: tuples.length, read })
+  cache.tuples += tuples.length
+  if (cache.entries.size > INDEX_CACHE_SESSIONS || cache.tuples > INDEX_CACHE_TUPLES) {
+    cache.entries.clear()
+    cache.tuples = 0
+  }
+  return read
 }
 
 /** The window's serialized size (bodies, hashes, tuples and pending
@@ -245,12 +299,17 @@ export async function applyMessages(storage, live, ops, rev, io) {
   const rowCache = new Map()
   const dirtyBuckets = new Map() // sid -> Set(bucket)
   const drops = new Map() // frozen row key -> {sid, n, ids: Set}
+  const touched = new Set() // sessions whose index this frame changes
   const idxOf = async (sid) => {
     if (!idxCache.has(sid)) idxCache.set(sid, await sessionIndex(storage, live, sid))
     return idxCache.get(sid)
   }
   const rowFor = async (sid, n) => {
     const k = segKey(sid, n)
+    // NOTE: each frozen row a frame touches is held whole until the frame
+    // lands (about 2 MB per row). A frame whose deletes and rewrites
+    // touch hundreds of distinct rows would not fit the isolate; real
+    // frames touch a handful
     if (!rowCache.has(k)) rowCache.set(k, structuredClone((await storage.get(k)) ?? { n, rmax: 0, items: {}, h: {} }))
     return rowCache.get(k)
   }
@@ -299,6 +358,7 @@ export async function applyMessages(storage, live, ops, rev, io) {
     // a delete may arrive without its session: the window knows where the
     // message lives
     const sid = op.del && live.winMeta[op.id] ? live.winMeta[op.id][0] : op.sid
+    touched.add(sid)
     const idx = await idxOf(sid)
     if (op.del) {
       if (live.winDel[op.id] || idx.dead.has(op.id)) continue
@@ -323,6 +383,7 @@ export async function applyMessages(storage, live, ops, rev, io) {
         drops.get(k).ids.add(op.id)
       } else {
         live.winDel[op.id] = { r: rev, sid }
+        live.wd = (live.wd ?? 0) + 1
       }
       idx.loc.delete(op.id)
       idx.dead.set(op.id, rev)
@@ -355,6 +416,8 @@ export async function applyMessages(storage, live, ops, rev, io) {
     live.ix[sid] = idxCache.get(sid).buckets.length
     live.ixD[sid] = idxCache.get(sid).buckets.map((b) => b.dmax ?? 0)
   }
+  for (const sid of dirtyBuckets.keys()) touched.add(sid)
+  for (const sid of touched) bump(live, sid)
   return { changed, rows }
 }
 
@@ -478,6 +541,7 @@ export async function sealIfNeeded(storage, live, io, force = false) {
       if (m.sid !== sid) continue
       if (buckets.some((x) => id in x.d)) {
         delete live.winDel[id] // a sealed delete this frame already marked its bucket
+        live.wd = (live.wd ?? 0) + 1
         continue
       }
       last = bucketForMarker(buckets, last)
@@ -486,6 +550,7 @@ export async function sealIfNeeded(storage, live, io, force = false) {
       dirty.add(last)
       for (const b of buckets) delete b.l[id]
       delete live.winDel[id]
+      live.wd = (live.wd ?? 0) + 1
     }
     // a rewritten row moved rows: every bucket pointing at its old row
     // learns the new one, for every message the row still holds
@@ -508,6 +573,7 @@ export async function sealIfNeeded(storage, live, io, force = false) {
       delete live.winMeta[id]
     }
     delete live.winTuples[sid]
+    bump(live, sid)
   }
   return rows
 }
