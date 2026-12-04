@@ -26,6 +26,7 @@ class Fake {
     this.map = new Map()
     this.ops = 0
     this.failAt = 0
+    this.rowReads = 0 // frozen rows (`m:` keys) read, inside transactions too
   }
   clone() {
     const f = new Fake()
@@ -41,9 +42,13 @@ class Fake {
       // the store's bulk-get cap: one call carries at most 128 keys
       if (q.length > 128) throw new Error("Maximum number of keys is 128")
       const out = new Map()
-      for (const k of q) if (this.map.has(k)) out.set(k, structuredClone(this.map.get(k)))
+      for (const k of q) {
+        if (String(k).startsWith("m:")) this.rowReads++
+        if (this.map.has(k)) out.set(k, structuredClone(this.map.get(k)))
+      }
       return out
     }
+    if (String(q).startsWith("m:")) this.rowReads++
     return this.map.has(q) ? structuredClone(this.map.get(q)) : undefined
   }
   async put(k, v) {
@@ -83,11 +88,13 @@ class Fake {
         if (Array.isArray(q)) {
           const out = new Map()
           for (const k of q) {
+            if (String(k).startsWith("m:")) this.rowReads++
             if (gone.has(k)) continue
             out.set(k, structuredClone(pending.has(k) ? pending.get(k) : this.map.get(k)))
           }
           return out
         }
+        if (String(q).startsWith("m:")) this.rowReads++
         if (gone.has(q)) return undefined
         return structuredClone(pending.has(q) ? pending.get(q) : this.map.get(q))
       },
@@ -820,6 +827,44 @@ const two = () => ({ left: 2, deferred: false })
   live = await direct(s, live, [await opOf(del(R, 4))], 6)
   ok("B4 an immediate rewrite of the row takes the waiting delete with it", waiting(live) === 0 && same(await ids(s, live), ["msg_ses_root_2"]) && ![...s.map.keys()].some((k) => k === segKey(R, 2)))
   ok("B4 the markers of both deletes outlive their rows", (await deltaSince(s, live, 4)).filter((i) => i.del).map((i) => i.data.id).sort().join() === "msg_ses_root_3,msg_ses_root_4")
+}
+
+{
+  // the content hash rides in the bucket locator: a re-sent sealed message
+  // is compared against the locator and reads no frozen row (a bulk
+  // re-stamp or a plugin restart used to load one row per message)
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1), msg(R, 2)], 1, { force: true })).live
+  const idx = await sessionIndex(s, live, R)
+  const id1 = msg(R, 1).data.id
+  const bucket = idx.buckets.find((b) => id1 in b.l)
+  const expected = [idx.loc.get(id1), await hashJson(JSON.stringify(msg(R, 1)))]
+  ok("S37 a sealed message's locator carries its row and its content hash", same(bucket.l[id1], expected), JSON.stringify(bucket.l[id1]))
+  const before = s.rowReads
+  const replay = await sync(s, live, [msg(R, 1), msg(R, 2)], 2)
+  ok("S37 a replayed sealed message reads no frozen row and changes nothing", s.rowReads === before && replay.changed.length === 0 && replay.live === live, `${s.rowReads - before} row reads, ${replay.changed.length} changed`)
+  const changed = await sync(s, replay.live, [msg(R, 1, "changed")], 2)
+  ok("S37 a changed sealed message still lands in the window, reading no row", s.rowReads === before && changed.changed.length === 1 && !!changed.live.win[id1], `${s.rowReads - before} row reads`)
+  const sealed = await sync(s, changed.live, [msg(R, 3)], 3, { force: true })
+  const after = await sessionIndex(s, sealed.live, R)
+  const afterLoc = after.buckets.find((b) => id1 in b.l).l[id1]
+  ok("S37 a rewritten row's locator follows it with the new hash", same(afterLoc, [after.loc.get(id1), await hashJson(JSON.stringify(msg(R, 1, "changed")))]), JSON.stringify(afterLoc))
+  const gone = await sync(s, sealed.live, [del(R, 2)], 4)
+  const last = await sessionIndex(s, gone.live, R)
+  const lastLoc = last.buckets.find((b) => id1 in b.l).l[id1]
+  ok("S37 a row rewritten without one of its messages keeps the hash of the other", same(lastLoc, [last.loc.get(id1), await hashJson(JSON.stringify(msg(R, 1, "changed")))]) && last.loc.get(msg(R, 2).data.id) === undefined, JSON.stringify(lastLoc))
+  // a bucket written before the hash rode along holds the bare row
+  // number: that comparison reads the row, and the replay is still nothing
+  const old = new Fake()
+  let oldLive = (await sync(old, newLive({ rev: 0, status: "live" }), [msg(R, 1)], 1, { force: true })).live
+  for (const [k, v] of old.map) {
+    if (!String(k).startsWith("ix:")) continue
+    for (const id of Object.keys(v.l)) v.l[id] = Array.isArray(v.l[id]) ? v.l[id][0] : v.l[id]
+  }
+  const oldBefore = old.rowReads
+  const oldReplay = await sync(old, oldLive, [msg(R, 1)], 2)
+  ok("S37 a locator from before the hash reads its row once for the comparison, and the replay is still nothing", old.rowReads - oldBefore === 1 && oldReplay.changed.length === 0, `${old.rowReads - oldBefore} row reads, ${oldReplay.changed.length} changed`)
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

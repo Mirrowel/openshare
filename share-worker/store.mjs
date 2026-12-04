@@ -232,6 +232,13 @@ const allocRow = (live, sid) => {
 /** Pending deletes whose body still waits in a session's frozen row. */
 const pendingOn = (live, sid, n) => Object.keys(live.winDel).filter((id) => live.winDel[id].sid === sid && live.winDel[id].n === n)
 
+/** A bucket's locator for a sealed message is `[frozen row, content
+ * hash]`, so a re-sent message is compared without reading its row. Rows
+ * written before the hash rode along hold the bare row number. */
+const locRow = (v) => (Array.isArray(v) ? v[0] : v)
+const locHash = (v) => (Array.isArray(v) ? v[1] : undefined)
+const locOf = (n, h) => (h === undefined ? n : [n, h])
+
 /** Rewrite one frozen row without some of its messages: under a new
  * number when anything remains (every id it keeps is repointed), gone
  * when nothing does. The old key goes to the garbage list. A delete that
@@ -267,7 +274,7 @@ async function dropFromRow(storage, live, sid, idx, n, ids, io) {
   for (const keptId of kept) {
     const b = idx.buckets.find((x) => keptId in x.l)
     if (b) {
-      b.l[keptId] = nn
+      b.l[keptId] = locOf(nn, row.h[keptId])
       touched.add(b)
     }
     if (!live.win[keptId]) idx.loc.set(keptId, nn)
@@ -277,15 +284,16 @@ async function dropFromRow(storage, live, sid, idx, n, ids, io) {
 
 /** A session's sealed state plus the window on top: `tuples` in display
  * order (wire shape), `loc` the frozen row of every live id (-1 = in the
- * window), `dead` the delete markers, `buckets` the raw rows (working
+ * window), `hashes` the stored content hash of a sealed id where its row
+ * carries one, `dead` the delete markers, `buckets` the raw rows (working
  * copies: callers may edit them). A deleted id is final: an id with a
  * marker is absent even if some row still lists it.
  *
  * `cache` is for READERS: a copy built from the same content-row state
  * is returned without a storage read (its `tuples` are frozen; it
- * carries no `buckets`). Its `loc` and `dead` maps are shared by every
- * reader of that copy and must stay read-only. Writers pass none and
- * always get working copies. */
+ * carries no `buckets`). Its `loc`, `hashes` and `dead` maps are shared
+ * by every reader of that copy and must stay read-only. Writers pass
+ * none and always get working copies. */
 export async function sessionIndex(storage, live, sid, cache) {
   const key = live.epoch ? `${live.epoch}|${sid}` : ""
   const hit = key && cache?.entries.get(key)
@@ -299,11 +307,16 @@ export async function sessionIndex(storage, live, sid, cache) {
   const buckets = keys.map((k) => got.get(k) ?? { t: [], l: {}, d: {}, dmax: 0 })
   const byId = new Map()
   const loc = new Map()
+  const hashes = new Map() // sealed id -> content hash (rows that carry one)
   const dead = new Map()
   for (const b of buckets) for (const [id, m] of Object.entries(b.d)) dead.set(id, m.r)
   for (const b of buckets) {
     for (const t of b.t) if (!dead.has(t[0])) byId.set(t[0], t)
-    for (const [id, rowNo] of Object.entries(b.l)) if (!dead.has(id)) loc.set(id, rowNo)
+    for (const [id, v] of Object.entries(b.l)) {
+      if (dead.has(id)) continue
+      loc.set(id, locRow(v))
+      if (locHash(v) !== undefined) hashes.set(id, locHash(v))
+    }
   }
   for (const t of own(live.winTuples, sid) ?? []) {
     if (dead.has(t[0])) continue
@@ -317,12 +330,13 @@ export async function sessionIndex(storage, live, sid, cache) {
     if (!here && m.sid !== sid) continue
     byId.delete(id)
     loc.delete(id)
+    hashes.delete(id)
     dead.set(id, m.r)
   }
   const tuples = [...byId.values()].sort(byCreated)
-  if (!key || !cache) return { tuples, loc, dead, buckets }
+  if (!key || !cache) return { tuples, loc, hashes, dead, buckets }
   cache.tuples = Math.max(0, cache.tuples - (hit?.n ?? 0))
-  const read = { tuples: Object.freeze([...tuples]), loc, dead }
+  const read = { tuples: Object.freeze([...tuples]), loc, hashes, dead }
   cache.entries.set(key, { sv: versionOf(live, sid), wd: live.wd, n: tuples.length, read })
   cache.tuples += tuples.length
   if (cache.entries.size > INDEX_CACHE_SESSIONS || cache.tuples > INDEX_CACHE_TUPLES) {
@@ -399,7 +413,7 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
       }
       const b = idx.buckets.find((x) => op.id in x.l)
       if (b) {
-        const n = b.l[op.id]
+        const n = locRow(b.l[op.id])
         delete b.l[op.id]
         b.t = b.t.filter((t) => t[0] !== op.id)
         b.d[op.id] = { r: rev }
@@ -422,6 +436,7 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
         live.wd = (live.wd ?? 0) + 1
       }
       idx.loc.delete(op.id)
+      idx.hashes.delete(op.id)
       idx.dead.set(op.id, rev)
       changed.push(op.item)
       continue
@@ -432,10 +447,8 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
     if (live.winMeta[op.id]?.[1] === op.h) continue
     const n = idx.loc.get(op.id)
     if (n !== undefined && n >= 0) {
-      // read for the comparison only: a bulk re-stamp can name a row per
-      // message, and rows are not held past their read
-      const row = await storage.get(segKey(sid, n))
-      if (row?.h[op.id] === op.h) continue
+      const sealed = idx.hashes.get(op.id)
+      if (sealed !== undefined ? sealed === op.h : (await storage.get(segKey(sid, n)))?.h[op.id] === op.h) continue
     }
     live.win[op.id] = { r: rev, i: op.item }
     live.winMeta[op.id] = [sid, op.h]
@@ -548,7 +561,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     // a window entry may still sit in a frozen row (a changed sealed
     // message): the buckets know, the overlay locator does not
     const sealedIn = new Map()
-    for (const b of buckets) for (const [id, rowNo] of Object.entries(b.l)) sealedIn.set(id, rowNo)
+    for (const b of buckets) for (const [id, v] of Object.entries(b.l)) sealedIn.set(id, locRow(v))
     const wids = Object.keys(live.winMeta).filter((id) => live.winMeta[id][0] === sid)
     // changed sealed messages rewrite their rows: whole rows, oldest row
     // first, as many as this step's block budget allows
@@ -566,7 +579,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     }
     budget.left = Math.max(0, budget.left - rowIds.size)
     const todo = wids.filter((id) => !waiting.has(id))
-    const rowOf = new Map() // id -> the frozen row that holds it after the seal
+    const rowOf = new Map() // id -> [the frozen row that holds it after the seal, its hash]
     const dirty = new Set()
     // changed sealed messages: their rows rewrite under a new number
     const rewrites = new Map()
@@ -591,7 +604,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
       await io.put(segKey(sid, nn), { n: nn, rmax, items: row.items, h: row.h })
       live.gc.push(segKey(sid, n))
       setRows(live, sid, [...(rowsOf(live, sid) ?? [])].map((e) => (e[0] === n ? [nn, rmax, bytes] : e)))
-      for (const id of Object.keys(row.items)) rowOf.set(id, nn)
+      for (const id of Object.keys(row.items)) rowOf.set(id, [nn, row.h[id]])
     }
     // new messages, oldest first, into rows of at most SEG_BYTES
     const fresh = todo.filter((id) => !rowOf.has(id))
@@ -620,7 +633,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
       cur.items[id] = w
       cur.h[id] = live.winMeta[id][1]
       curBytes += len
-      rowOf.set(id, cur.n)
+      rowOf.set(id, [cur.n, cur.h[id]])
     }
     await flushRow()
     // tuples fold into the buckets: an id keeps the bucket it had
@@ -640,7 +653,10 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
         b = last
       }
       b.t.push(t)
-      if (rowOf.has(id)) b.l[id] = rowOf.get(id)
+      if (rowOf.has(id)) {
+        const at = rowOf.get(id)
+        b.l[id] = locOf(at[0], at[1])
+      }
       dirty.add(b)
     }
     // pending delete markers fold in (one still naming its row waits for
@@ -662,10 +678,10 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     }
     // a rewritten row moved rows: every bucket pointing at its old row
     // learns the new one, for every message the row still holds
-    for (const [id, rowNo] of rowOf) {
-      const b = buckets.find((x) => id in x.l && x.l[id] !== rowNo)
+    for (const [id, at] of rowOf) {
+      const b = buckets.find((x) => id in x.l && locRow(x.l[id]) !== at[0])
       if (b) {
-        b.l[id] = rowNo
+        b.l[id] = locOf(at[0], at[1])
         dirty.add(b)
       }
     }
@@ -949,8 +965,8 @@ export async function migrateLegacy(storage, meta, hot, io) {
           await flushBucket()
           bucket = { t: [], l: {}, d: {}, dmax: 0 }
         }
-        bucket.t.push(byId.get(id) ?? tupleOf(it, json.length))
-        bucket.l[id] = cur.n
+      bucket.t.push(byId.get(id) ?? tupleOf(it, json.length))
+      bucket.l[id] = locOf(cur.n, cur.h[id])
       }
     }
     await flushRow()
