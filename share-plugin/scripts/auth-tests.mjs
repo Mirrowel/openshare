@@ -751,6 +751,20 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     ok("T25 oversized sync body refused (413)", capRes.status === 413, String(capRes.status))
     const okRes = await req(W1, "POST", `/api/share/${"a".repeat(32)}/sync`, { body: { secret: "x", data: [] } })
     ok("T25b normal-size body reaches the route (not 413)", okRes.status !== 413, String(okRes.status))
+    // T25c - the socket's cap sits above a whole sync chunk: a message
+    // past the OLD 1M cap (which no chunk could carry) lands over the
+    // plugin socket and reads back whole. 1.2 MB stays under the
+    // worker's 1.5 MB item fit.
+    const cap = wsSession(W1, CREATE_TOKEN)
+    await cap.open()
+    cap.send({ op: "init", create: { sessionID: "ses_t25c" } })
+    const init25 = await cap.wait("init")
+    cap.send({ op: "sync", seq: 1, items: [{ type: "message", sessionID: "ses_t25c", data: { id: "msg_t25c", type: "user", time: { created: 1 }, text: "y".repeat(1_200_000) } }], status: "completed" })
+    const landed = await Promise.race([cap.wait("ack", 30000), cap.wait("error", 30000)])
+    const big25 = await req(W1, "GET", `/api/share/${init25.id}/data?paged=1&budget=bulk`, { timeoutMs: 30000 })
+    cap.close()
+    ok("T25c a 1.2 MB message lands over the plugin socket", landed.ok === true && big25.json?.data?.[0]?.data?.text?.length === 1_200_000, `${JSON.stringify(landed).slice(0, 120)} read back ${big25.json?.data?.[0]?.data?.text?.length}`)
+    await req(W1, "DELETE", `/api/share/${init25.id}`, { token: CREATE_TOKEN })
   }
 
   // T26 — /data?since handshake (poll delta): flat rev answers EMPTY,

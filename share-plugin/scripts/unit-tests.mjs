@@ -10,7 +10,7 @@
 // Env vars are set and restored around the config block and XDG is
 // redirected there (dist/config.js reads the settings home on load).
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -548,6 +548,64 @@ try {
 } catch (e) {
   console.log("FAIL sync-state block:", String(e.message || e))
   failures.push("sync-state: block crashed")
+}
+
+// sync-frames: the chunk budget, the chunker at its boundaries, and the
+// servers' receive caps, which must sit above a whole chunk (pure; the
+// caps are read from the two server sources)
+try {
+  const { SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES, SYNC_HTTP_BYTES, chunkedFrames } = await import(pathToFileURL(join(here(".."), "dist", "sync-frames.js")).href)
+  const check = (name, cond, detail) => {
+    console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || detail === undefined ? "" : ` :: ${detail}`}`)
+    if (!cond) failures.push(name)
+  }
+  const num = (s) => Number(s.replace(/_/g, ""))
+  const capOf = (src, re, name) => {
+    const m = src.match(re)
+    if (!m) throw new Error(`receive cap not found: ${name}`)
+    return num(m[1])
+  }
+  const workerSrc = readFileSync(join(here(".."), "..", "share-worker", "worker.js"), "utf8")
+  const bunSrc = readFileSync(join(here(".."), "..", "share-server", "server.ts"), "utf8")
+  const caps = {
+    "worker socket": capOf(workerSrc, /async pluginFrame\(ws, message\) \{[\s\S]*?String\(message\)\.length > ([\d_]+)/, "worker socket"),
+    "worker http": capOf(workerSrc, /if \(text\.length > ([\d_]+)\) return json\(413, \{ error: "payload too large" \}\)/, "worker http"),
+    "bun socket": capOf(bunSrc, /function pluginMessage\([\s\S]*?String\(raw\)\.length > ([\d_]+)/, "bun socket"),
+    "bun http": capOf(bunSrc, /op === "\/sync"\) \{[\s\S]*?bodyJson\(req, ([\d_]+)\)/, "bun http"),
+  }
+  check("frames: the budget is 500 items / 2 MB over the socket, 4 MB per HTTP body", SYNC_FRAME_ITEMS === 500 && SYNC_FRAME_BYTES === 2 * 1024 * 1024 && SYNC_HTTP_BYTES === 4 * 1024 * 1024, `${SYNC_FRAME_ITEMS} / ${SYNC_FRAME_BYTES} / ${SYNC_HTTP_BYTES}`)
+  // a chunk's JSON = its items plus a comma per item and two brackets
+  const room = SYNC_FRAME_BYTES + SYNC_FRAME_ITEMS + 2
+  check("frames: the socket caps sit above a whole chunk plus its envelope", caps["worker socket"] >= SYNC_FRAME_BYTES + 1000 && caps["bun socket"] >= SYNC_FRAME_BYTES + 1000, JSON.stringify(caps))
+  check("frames: the HTTP body caps sit above a whole fallback chunk plus its envelope", caps["worker http"] >= SYNC_HTTP_BYTES + SYNC_FRAME_ITEMS + 1000 && caps["bun http"] >= SYNC_HTTP_BYTES + SYNC_FRAME_ITEMS + 1000, JSON.stringify(caps))
+  const tiny = (i) => ({ type: "message", data: { id: `m${i}`, text: "x" } })
+  const byCount = chunkedFrames(Array.from({ length: 1200 }, (_, i) => tiny(i)), SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+  check("frames: the item budget splits 1200 small items into 500 / 500 / 200", byCount.map((c) => c.items.length).join("/") === "500/500/200", byCount.map((c) => c.items.length).join("/"))
+  const big = (i, kb) => ({ type: "message", data: { id: `b${i}`, text: "y".repeat(kb * 1024) } })
+  const byBytes = chunkedFrames([big(1, 700), big(2, 700), big(3, 700)], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+  check("frames: the byte budget splits before a chunk would pass 2 MB", byBytes.map((c) => c.items.length).join("/") === "2/1" && byBytes.every((c) => c.json.length <= room), byBytes.map((c) => c.items.length).join("/"))
+  // at the byte boundary: 500 items too big to fit one chunk, so the
+  // first chunk holds the most that fit (each item costs its JSON and a
+  // separator) and the second the remainder
+  const edgeItem = (i) => ({ type: "message", data: { id: `e${String(i).padStart(4, "0")}`, text: "z".repeat(4300) } })
+  const edgeLen = JSON.stringify(edgeItem(0)).length
+  const fit = Math.floor(SYNC_FRAME_BYTES / (edgeLen + 1))
+  const atEdge = chunkedFrames(Array.from({ length: SYNC_FRAME_ITEMS }, (_, i) => edgeItem(i)), SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+  check("frames: a chunk is the most items whose JSON and separators fit the budget", fit < SYNC_FRAME_ITEMS && atEdge[0].items.length === fit && atEdge[0].json.length <= SYNC_FRAME_BYTES + 2 && atEdge[1].items.length === SYNC_FRAME_ITEMS - fit, `${edgeLen} x ${SYNC_FRAME_ITEMS}: first ${atEdge[0].items.length}, json ${atEdge[0].json.length}`)
+  const oversize = chunkedFrames([tiny(1), big(9, 3000), tiny(2)], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+  check("frames: an item larger than the whole budget rides alone", oversize.map((c) => c.items.length).join("/") === "1/1/1" && oversize[1].items[0].data.id === "b9" && oversize[1].json.length > SYNC_FRAME_BYTES, oversize.map((c) => c.items.length).join("/"))
+  check("frames: a chunk with the envelope room never crosses it", [...byCount, ...byBytes, ...atEdge].every((c) => c.items.length === 1 || c.json.length <= room))
+  // two items of exactly half the budget: their items alone fit one
+  // chunk, the separator between them does not
+  const halfBase = { type: "message", data: { id: "h0", text: "" } }
+  const half = { ...halfBase, data: { ...halfBase.data, text: "w".repeat(SYNC_FRAME_BYTES / 2 - JSON.stringify(halfBase).length) } }
+  const halves = chunkedFrames([{ ...half, data: { ...half.data, id: "h1" } }, { ...half, data: { ...half.data, id: "h2" } }], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
+  check("frames: the separator counts against the byte budget", JSON.stringify(half).length === SYNC_FRAME_BYTES / 2 && halves.length === 2, `${JSON.stringify(half).length} each, ${halves.length} chunks`)
+  check("frames: each chunk's prebuilt JSON is exactly its items", [...byCount, ...byBytes, ...oversize].every((c) => JSON.stringify(c.items) === c.json))
+  check("frames: nothing in, nothing out", chunkedFrames([], SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES).length === 0)
+} catch (e) {
+  console.log("FAIL sync-frames block:", String(e.message || e))
+  failures.push("sync-frames: block crashed")
 }
 
 if (checks === 0) failures.push("no checks ran")

@@ -51,7 +51,7 @@ async function req(url, method, path, { token, body, timeoutMs = 30000 } = {}) {
   return { status: r.status, json }
 }
 
-// The plugin's chunk budget, mirrored here: min(200 items, 512KB)/frame.
+// The plugin's chunk budget, mirrored here: min(500 items, 2MB)/frame.
 function chunkItems(items, maxItems, maxBytes) {
   const chunks = []
   let cur = []
@@ -100,8 +100,8 @@ try {
   const TOTAL = 1 + MSGS * (1 + PARTS_PER_MSG) + 1 + 1
   ok("B1 fixture is 3000 items", TOTAL === 3000, String(TOTAL))
 
-  const chunks = chunkItems(items, 200, 512 * 1024)
-  ok("B1 backfill rides multiple chunks", chunks.length >= 10, String(chunks.length))
+  const chunks = chunkItems(items, 500, 2 * 1024 * 1024)
+  ok("B1 backfill rides multiple chunks", chunks.length === 6, String(chunks.length))
   let syncFail = 0
   let lastRev = 0
   for (const chunk of chunks) {

@@ -1556,7 +1556,8 @@ async function bodyJson(req: Request, maxBytes = 1_000_000): Promise<Record<stri
   try {
     const text = await req.text()
     // request-size cap before parse: a hostile client posting a huge
-    // body must not burn CPU on the parse (the engine chunks at ~512 KB)
+    // body must not burn CPU on the parse (the engine chunks at ~2 MB; a
+    // sync body passes a larger cap of its own)
     if (text.length > maxBytes) return { _tooLarge: true }
     const b = JSON.parse(text)
     return b && typeof b === "object" ? (b as Record<string, unknown>) : {}
@@ -2264,7 +2265,7 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
   const send = (obj: unknown) => { try { ws.send(JSON.stringify(obj)) } catch {} }
   const run = async () => {
     // message-size cap before parse: a hostile socket posting a huge
-    // frame must not burn CPU on the parse (engine WS chunks at ~512KB)
+    // frame must not burn CPU on the parse (engine WS chunks at ~2MB)
     if (String(raw).length > 8_000_000) return send({ op: "error", error: "payload too large" })
     let frame: Frame
     try { frame = JSON.parse(String(raw)) as Frame } catch { return send({ op: "error", error: "bad json" }) }

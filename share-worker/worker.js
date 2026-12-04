@@ -1254,8 +1254,10 @@ export class ShareDO {
     }
     let frame
     // size before parse: a frame the relay would drop anyway must not burn
-    // the invocation's CPU on its parse
-    if (String(message).length > 1_000_000) return send({ op: "error", error: "payload too large" })
+    // the invocation's CPU on its parse. Twice a sync chunk's budget
+    // (share-plugin SYNC_FRAME_BYTES, 2 MB): every chunk and an oversize
+    // single item pass, a hostile frame does not
+    if (String(message).length > 4_000_000) return send({ op: "error", error: "payload too large" })
     try { frame = JSON.parse(message) } catch { return send({ op: "error", error: "bad json" }) }
     const st = this.sockState(ws)
     // frame auth: the token rides the socket instead of the query string

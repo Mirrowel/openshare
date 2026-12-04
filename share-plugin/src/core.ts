@@ -52,6 +52,7 @@ import { syncStateOf, type SyncGov, type SyncServerState } from "./sync-state.js
 import { pairPromptID, promptChanged, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, itemTombstone, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
 import { isV2Page, walkMessagePages } from "./backfill-pages.js"
+import { SYNC_FRAME_BYTES, SYNC_FRAME_ITEMS, SYNC_HTTP_BYTES, chunkedFrames } from "./sync-frames.js"
 import { queueBindingWrite } from "./binding-queue.js"
 import { activeRules, holdSecretTail, redactItem, type RedactionHit } from "./redact.js"
 
@@ -1334,38 +1335,6 @@ export function createEngine(deps: EngineDeps): Engine {
     return true
   }
 
-  /** Sync frames are chunked by BOTH item count and serialized bytes.
-   * Count-only chunking could pack 200 large tool outputs into a frame
-   * that exceeds the server's WS receive cap (CF 32 MiB, Bun 16 MB
-   * default) and die wholesale. Budget keeps every frame cheap to apply
-   * and rebroadcast; worker apply is keyed-idempotent, so chunks just
-   * bump rev. An item larger than the whole budget rides alone in its
-   * own frame (the worker fits oversize items to its storage cap).
-   * Status rides each chunk; last write wins.
-   * Returns each chunk's PREBUILT items JSON: the wire frame and the
-   * spool line are derived from it by concatenation — every item used
-   * to be serialized 3-5x per remote per flush (chunk measure, spool
-   * append, ws send, sendSync re-chunk). */
-  const chunkedFrames = (items: unknown[], maxItems: number, maxBytes: number): Array<{ items: unknown[]; json: string }> => {
-    const chunks: Array<{ items: unknown[]; json: string }> = []
-    let cur: unknown[] = []
-    let curJson: string[] = []
-    let curBytes = 0
-    for (const it of items) {
-      const j = JSON.stringify(it) ?? "null"
-      if (cur.length && (cur.length >= maxItems || curBytes + j.length > maxBytes)) {
-        chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" })
-        cur = []
-        curJson = []
-        curBytes = 0
-      }
-      cur.push(it)
-      curJson.push(j)
-      curBytes += j.length
-    }
-    if (cur.length) chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" })
-    return chunks
-  }
   /** legacy chunker (count/byte split without prebuilt JSON) — replay
    * paths that only need the split */
   const chunkItems = (items: unknown[], maxItems: number, maxBytes: number): unknown[][] =>
@@ -1390,10 +1359,10 @@ export function createEngine(deps: EngineDeps): Engine {
     // replayed/legacy frames: chunk-shaped by construction - only an
     // oversize one (a pre-chunking spool line) needs re-splitting
     const itemsJson = JSON.stringify(f.items)
-    if (f.items.length <= 200 && itemsJson.length <= 512 * 1024) {
+    if (f.items.length <= SYNC_FRAME_ITEMS && itemsJson.length <= SYNC_FRAME_BYTES) {
       return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq))
     }
-    for (const c of chunkedFrames(f.items, 200, 512 * 1024)) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq))
+    for (const c of chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq))
     return true
   }
 
@@ -2579,7 +2548,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // PENDING IS CHUNK-SHAPED (seq-tagged): one logical frame becomes N
     // chunk-frames, so a partial ack can never erase unsent chunks (a
     // chunk-1 ack followed by socket death used to drop chunks 2..N).
-    const chunks: Array<{ items: unknown[]; json: string }> = f.items.length ? chunkedFrames(f.items, 200, 512 * 1024) : []
+    const chunks: Array<{ items: unknown[]; json: string }> = f.items.length ? chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES) : []
     let httpWork: Promise<unknown> | undefined
     for (const r of st.remotes.values()) {
       if (r.frozenRemote || r.quotaRemote) continue // refused server-side; stop spooling
@@ -2689,7 +2658,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // status-only frames (items empty, e.g. the terminal completed
     // flush in HTTP-only mode) still need ONE request or the status
     // never lands (the share stays "live" forever)
-    const chunks = items.length ? chunkItems(items, 500, 4 * 1024 * 1024) : [[]]
+    const chunks = items.length ? chunkItems(items, SYNC_FRAME_ITEMS, SYNC_HTTP_BYTES) : [[]]
     for (const [ci, chunk] of chunks.entries()) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",

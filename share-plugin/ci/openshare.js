@@ -1068,6 +1068,32 @@ async function walkMessagePages(input) {
   return { messages: out, truncated: pages >= maxPages, pages };
 }
 
+// src/sync-frames.ts
+var SYNC_FRAME_ITEMS = 500;
+var SYNC_FRAME_BYTES = 2 * 1024 * 1024;
+var SYNC_HTTP_BYTES = 4 * 1024 * 1024;
+function chunkedFrames(items, maxItems, maxBytes) {
+  const chunks = [];
+  let cur = [];
+  let curJson = [];
+  let curBytes = 0;
+  for (const it of items) {
+    const j = JSON.stringify(it) ?? "null";
+    if (cur.length && (cur.length >= maxItems || curBytes + j.length + 1 > maxBytes)) {
+      chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" });
+      cur = [];
+      curJson = [];
+      curBytes = 0;
+    }
+    cur.push(it);
+    curJson.push(j);
+    curBytes += j.length + 1;
+  }
+  if (cur.length)
+    chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" });
+  return chunks;
+}
+
 // src/binding-queue.ts
 var queues = new Map;
 function queueBindingWrite(sid, fn) {
@@ -1986,27 +2012,6 @@ function createEngine(deps) {
     }
     return true;
   };
-  const chunkedFrames = (items, maxItems, maxBytes) => {
-    const chunks = [];
-    let cur = [];
-    let curJson = [];
-    let curBytes = 0;
-    for (const it of items) {
-      const j = JSON.stringify(it) ?? "null";
-      if (cur.length && (cur.length >= maxItems || curBytes + j.length > maxBytes)) {
-        chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" });
-        cur = [];
-        curJson = [];
-        curBytes = 0;
-      }
-      cur.push(it);
-      curJson.push(j);
-      curBytes += j.length;
-    }
-    if (cur.length)
-      chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" });
-    return chunks;
-  };
   const chunkItems = (items, maxItems, maxBytes) => chunkedFrames(items, maxItems, maxBytes).map((c) => c.items);
   const syncFrameStr = (itemsJson, status, seq) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}}`;
   const wsSendRaw = (r, s) => {
@@ -2025,10 +2030,10 @@ function createEngine(deps) {
     if (f.wire)
       return wsSendRaw(r, f.wire);
     const itemsJson = JSON.stringify(f.items);
-    if (f.items.length <= 200 && itemsJson.length <= 512 * 1024) {
+    if (f.items.length <= SYNC_FRAME_ITEMS && itemsJson.length <= SYNC_FRAME_BYTES) {
       return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq));
     }
-    for (const c of chunkedFrames(f.items, 200, 512 * 1024))
+    for (const c of chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES))
       wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq));
     return true;
   };
@@ -2940,7 +2945,7 @@ function createEngine(deps) {
     const f = frameFrom(st);
     if (!f)
       return;
-    const chunks = f.items.length ? chunkedFrames(f.items, 200, 512 * 1024) : [];
+    const chunks = f.items.length ? chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES) : [];
     let httpWork;
     for (const r of st.remotes.values()) {
       if (r.frozenRemote || r.quotaRemote)
@@ -3033,7 +3038,7 @@ function createEngine(deps) {
     }
     const items = [...byKey.values(), ...unkeyed];
     const cred = credOf(r.url);
-    const chunks = items.length ? chunkItems(items, 500, 4 * 1024 * 1024) : [[]];
+    const chunks = items.length ? chunkItems(items, SYNC_FRAME_ITEMS, SYNC_HTTP_BYTES) : [[]];
     for (const [ci, chunk] of chunks.entries()) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",

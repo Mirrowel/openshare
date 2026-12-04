@@ -90,7 +90,7 @@ try {
     items.push({ type: "message", sessionID: ROOT, data: user ? { id: idOf(i), type: "user", time: { created: i + 1 }, text: `  Prompt ${i}: ${BODY}  ` } : { id: idOf(i), type: "assistant", time: { created: i + 1 }, content: [{ type: "text", text: `Answer ${i}: ${BODY}` }, ...spawn] } })
   }
   for (let i = 0; i < CHILD_MSGS; i++) items.push({ type: "message", sessionID: CHILD, data: { id: `msg_pg_child_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i + 1 }, ...(i % 2 ? { content: [{ type: "text", text: `child answer ${i}` }] } : { text: `child prompt ${i}` }) } })
-  // the plugin's frame budget: min(200 items, 512 KB)
+  // 90 items a request: well inside the plugin's frame budget (500 items, 2 MB)
   let syncRev = 0
   let syncFail = 0
   for (let i = 0; i < items.length; i += 90) {
