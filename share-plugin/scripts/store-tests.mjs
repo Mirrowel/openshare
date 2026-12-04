@@ -2,7 +2,7 @@
 // Pure, against an in-memory store whose transaction rolls back on a
 // throw (the contract the worker's storage.transaction() gives):
 //    node scripts/store-tests.mjs
-import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
+import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
 import { pageBefore, pageKeys, indexKey as oldIndexKey } from "../../tools/share-index.mjs"
 
 let passed = 0
@@ -149,9 +149,11 @@ async function sync(storage, live0, items, rev, { force = false, budget = newBud
   const blockPuts = []
   let live = live0
   let out
-  // a forced seal that ran out of budget is finished by the steps (the
-  // window may be small enough that an unforced seal would leave it)
+  // a forced seal that ran out of budget is owed to the steps (the
+  // window may be small enough that an unforced seal would leave it), or
+  // by the content row when the object died before the steps ran
   let owed = false
+  let owedLanded = false
   let deferred = await storage.transaction(async (tx) => {
     const io = ioOf(tx)
     const work = forkLive(live)
@@ -165,13 +167,20 @@ async function sync(storage, live0, items, rev, { force = false, budget = newBud
       ops.set(it.data.id, { sid: it.sessionID, id: it.data.id, item: it, del: !!it.del, json, h: await hashJson(json) })
     }
     const r = await applyMessages(tx, work, [...ops.values()], rev, io, b)
-    const sealed = await sealIfNeeded(tx, work, io, force, b)
-    owed = force
+    const owedSeal = work.sealOwed === true
+    owed = owedSeal || force
+    // an empty forced frame is the tests' "seal now": the worker seals a
+    // marked frame only when it landed something (the plugin never marks
+    // a frame without items)
+    const sealNow = owedSeal || (force && (items.length === 0 || r.changed.length > 0 || drained > 0))
+    const sealed = await sealIfNeeded(tx, work, io, sealNow, b)
+    if (sealNow) work.sealOwed = b.deferred
+    owedLanded = owedSeal && work.sealOwed === false
     if (work.gc.length) {
       await io.delete(work.gc)
       work.gc = []
     }
-    const landed = r.changed.length > 0 || r.rows + sealed > 0 || drained > 0
+    const landed = r.changed.length > 0 || r.rows + sealed > 0 || drained > 0 || owedLanded
     if (landed) await io.put("live", work)
     live = landed ? work : live
     out = { ...r, sealed, rows: io.rows }
@@ -185,6 +194,7 @@ async function sync(storage, live0, items, rev, { force = false, budget = newBud
       const b = { ...budget }
       await drainDeferred(tx, work, io, b)
       if (!b.deferred) await sealIfNeeded(tx, work, io, owed, b)
+      if (owed) work.sealOwed = b.deferred
       if (work.gc.length) {
         await io.delete(work.gc)
         work.gc = []
@@ -865,6 +875,64 @@ const two = () => ({ left: 2, deferred: false })
   const oldBefore = old.rowReads
   const oldReplay = await sync(old, oldLive, [msg(R, 1)], 2)
   ok("S37 a locator from before the hash reads its row once for the comparison, and the replay is still nothing", old.rowReads - oldBefore === 1 && oldReplay.changed.length === 0, `${old.rowReads - oldBefore} row reads, ${oldReplay.changed.length} changed`)
+}
+
+{
+  // a forced seal that ran out of budget is a debt on the content row:
+  // when the object dies before the steps run, the replay lands nothing
+  // new, and only the debt can finish the seal
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  for (let i = 1; i <= 20; i++) live = (await sync(s, live, [msg(R, i)], i, { force: true })).live
+  const again = Array.from({ length: 20 }, (_, k) => msg(R, k + 1, "changed"))
+  const dead = await sync(s, live, again, 21, { force: true, budget: { left: 16, deferred: false }, steps: false })
+  ok("S38 a forced seal out of budget leaves its debt on the content row with the rows it could not take", dead.live.sealOwed === true && Object.keys(dead.live.win).length === 4 && dead.blockPuts[0] === 16, `${Object.keys(dead.live.win).length} left in the window, ${dead.blockPuts} rows written`)
+  const replay = await sync(s, dead.live, again, 21, { force: true })
+  const whole = await fullMessages(s, replay.live)
+  ok("S38 the replay after the death finishes the owed seal without new content", replay.live.sealOwed === false && Object.keys(replay.live.win).length === 0 && replay.blockPuts.join() === "4" && whole.missing === 0 && whole.items.every((i) => i.data.id !== "x" && (i.data.id !== msg(R, 3).data.id || JSON.stringify(i).includes("changed"))), `${replay.blockPuts} rows written, ${Object.keys(replay.live.win).length} left`)
+  const after = await sync(s, replay.live, [], 22)
+  ok("S38 the debt is spent: a later write seals nothing and the flag stays clear", after.live.sealOwed === false && after.blockPuts.join() === "0", `${after.blockPuts} rows written`)
+}
+
+{
+  // a bucket is bounded by bytes as well as by count: a tuple carrying
+  // many task calls is kilobytes, and four thousand of them would not fit
+  // the row a storage read has to hold
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const heavy = (i) => ({ type: "message", sessionID: R, data: { id: `msg_${R}_${i}`, type: "assistant", time: { created: i }, content: Array.from({ length: 40 }, (_, k) => ({ type: "tool", id: `prt_${i}_${k}`, state: { metadata: { sessionID: "ses_child" } } })) } })
+  live = (await sync(s, live, Array.from({ length: 1500 }, (_, i) => heavy(i + 1)), 1, { force: true })).live
+  const idx = await sessionIndex(s, live, R)
+  const sizes = idx.buckets.map((b) => JSON.stringify(b).length)
+  const stored = await sessionIndex(s, live, R)
+  ok("S39 a session of task-heavy tuples splits its index by bytes before the count cap", idx.buckets.length >= 2 && idx.buckets.every((b) => b.t.length < IX_TUPLES) && Math.max(...sizes) <= BUCKET_BYTES + 5000, `${idx.buckets.length} buckets of ${sizes.map((n) => Math.round(n / 1000) + " KB").join(", ")}`)
+  ok("S39 every tuple sits in exactly one bucket, and nothing but tuples, locators and markers is stored", idx.buckets.reduce((n, b) => n + b.t.length, 0) === 1500 && idx.buckets.every((b) => same(Object.keys(b).sort(), ["d", "dmax", "l", "t"])) && idx.buckets.every((b, i) => b.t === stored.buckets[i].t || same(b, stored.buckets[i])))
+}
+
+{
+  // one transaction's budget is shared by the rows a frame's deletes
+  // rewrite and the rows its seal rewrites: neither half takes the other's
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  for (let i = 1; i <= 30; i++) live = (await sync(s, live, [msg(R, i)], i, { force: true })).live
+  const mixed = [...Array.from({ length: 10 }, (_, k) => del(R, k + 1)), ...Array.from({ length: 10 }, (_, k) => msg(R, 11 + k, "changed"))]
+  const r = await sync(s, live, mixed, 31, { force: true })
+  ok("S40 ten deletes and ten changed sealed rows in one frame: the frame rewrites BLOCK_BUDGET rows in all, one step the rest", same(r.blockPuts, [BLOCK_BUDGET - 10, 10 - (BLOCK_BUDGET - 10)]) && Object.keys(r.live.win).length === 0 && r.live.sealOwed === false, `${r.blockPuts.join("+")} rows written`)
+  ok("S40 every remaining message reads its new body", same(await ids(s, r.live), [...Array.from({ length: 20 }, (_, k) => `msg_${R}_${11 + k}`)].sort()) && (await fullMessages(s, r.live)).items.filter((i) => i.data.id === msg(R, 11).data.id)[0]?.data.content[0].text.includes("changed"))
+}
+
+{
+  // a debt with nothing left to seal is cleared by a write that lands, once
+  const s = new Fake()
+  let live = (await sync(s, newLive({ rev: 0, status: "live" }), [msg(R, 1)], 1, { force: true })).live
+  live = forkLive(live)
+  live.sealOwed = true
+  await s.put("live", live)
+  const before = s.ops
+  const cleared = await sync(s, live, [], 2)
+  ok("S41 a debt with nothing left to seal is cleared by one write that lands", cleared.live.sealOwed === false && s.ops - before === 1, `${s.ops - before} writes`)
+  const idle = await sync(s, cleared.live, [], 3)
+  ok("S41 and nothing is written after it", s.ops - before === 1 && idle.live === cleared.live, `${s.ops - before} writes in all`)
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

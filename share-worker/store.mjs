@@ -56,6 +56,20 @@ export const WIN_BYTES = 2_000_000
 export const SEG_BYTES = 2_000_000
 /** Tuples, and separately delete markers, per index bucket. */
 export const IX_TUPLES = 4000
+/** A bucket is also kept under this serialized size: a tuple carries a
+ * prompt preview and a task-call list, so a count alone does not bound
+ * the row a storage read has to hold. */
+export const BUCKET_BYTES = 1_500_000
+/** A working bucket's serialized size: measured once, then kept as tuples
+ * and markers are added. It lives beside the bucket (never on it, so it
+ * is never written to storage); a reader never calls this. */
+const bucketSizes = new WeakMap()
+const bucketBytes = (b) => {
+  let n = bucketSizes.get(b)
+  if (n === undefined) bucketSizes.set(b, (n = JSON.stringify(b).length))
+  return n
+}
+const growBucket = (b, bytes) => bucketSizes.set(b, bucketBytes(b) + bytes)
 /** The hot row's window is bounded by WIN_BYTES and its other maps grow
  * per session or per pending change, never per message: the store tests
  * assert a long session keeps it under this bound. */
@@ -274,6 +288,8 @@ async function dropFromRow(storage, live, sid, idx, n, ids, io) {
   for (const keptId of kept) {
     const b = idx.buckets.find((x) => keptId in x.l)
     if (b) {
+      // a bare row number becomes a pair here: the bucket grows by the hash
+      if (!Array.isArray(b.l[keptId])) growBucket(b, 80)
       b.l[keptId] = locOf(nn, row.h[keptId])
       touched.add(b)
     }
@@ -416,6 +432,7 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
         const n = locRow(b.l[op.id])
         delete b.l[op.id]
         b.t = b.t.filter((t) => t[0] !== op.id)
+        growBucket(b, 48)
         b.d[op.id] = { r: rev }
         b.dmax = Math.max(b.dmax ?? 0, rev)
         mark(sid, b)
@@ -460,6 +477,9 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
   for (const d of drops.values()) {
     for (const b of await dropFromRow(storage, live, d.sid, idxCache.get(d.sid), d.n, d.ids, io)) mark(d.sid, b)
   }
+  // the rows this frame rewrote come off the transaction's budget, which
+  // the seal that follows it shares
+  budget.left = Math.max(0, budget.left - drops.size)
   let rows = 0
   for (const [sid, set] of dirtyBuckets) {
     for (const b of set) {
@@ -522,7 +542,7 @@ export async function drainDeferred(storage, live, io, budget = newBudget()) {
 
 /** A bucket with room for one more tuple. */
 const bucketForTuple = (buckets, last) => {
-  if (last.t.length >= IX_TUPLES) {
+  if (last.t.length >= IX_TUPLES || bucketBytes(last) > BUCKET_BYTES) {
     last = { t: [], l: {}, d: {}, dmax: 0 }
     buckets.push(last)
   }
@@ -531,7 +551,7 @@ const bucketForTuple = (buckets, last) => {
 
 /** A bucket with room for one more delete marker. */
 const bucketForMarker = (buckets, last) => {
-  if (Object.keys(last.d).length >= IX_TUPLES) {
+  if (Object.keys(last.d).length >= IX_TUPLES || bucketBytes(last) > BUCKET_BYTES) {
     last = { t: [], l: {}, d: {}, dmax: 0 }
     buckets.push(last)
   }
@@ -652,6 +672,8 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
         last = bucketForTuple(buckets, last)
         b = last
       }
+      // tuple plus its locator
+      growBucket(b, JSON.stringify(t).length + 110)
       b.t.push(t)
       if (rowOf.has(id)) {
         const at = rowOf.get(id)
@@ -669,6 +691,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
         continue
       }
       last = bucketForMarker(buckets, last)
+      growBucket(last, 48)
       last.d[id] = { r: m.r }
       last.dmax = Math.max(last.dmax ?? 0, m.r)
       dirty.add(last)
@@ -961,21 +984,24 @@ export async function migrateLegacy(storage, meta, hot, io) {
         cur.items[id] = { r: v?.r ?? hot.rev ?? 0, i: it }
         cur.h[id] = await hashJson(json)
         curBytes += json.length
-        if (bucket.t.length >= IX_TUPLES || Object.keys(bucket.d).length >= IX_TUPLES) {
+        if (bucket.t.length >= IX_TUPLES || Object.keys(bucket.d).length >= IX_TUPLES || bucketBytes(bucket) > BUCKET_BYTES) {
           await flushBucket()
           bucket = { t: [], l: {}, d: {}, dmax: 0 }
         }
-      bucket.t.push(byId.get(id) ?? tupleOf(it, json.length))
-      bucket.l[id] = locOf(cur.n, cur.h[id])
+        const tuple = byId.get(id) ?? tupleOf(it, json.length)
+        growBucket(bucket, JSON.stringify(tuple).length + 110)
+        bucket.t.push(tuple)
+        bucket.l[id] = locOf(cur.n, cur.h[id])
       }
     }
     await flushRow()
     // this session's delete markers fold into its last bucket
     for (const [id, r] of deadHere) {
-      if (Object.keys(bucket.d).length >= IX_TUPLES) {
+      if (Object.keys(bucket.d).length >= IX_TUPLES || bucketBytes(bucket) > BUCKET_BYTES) {
         await flushBucket()
         bucket = { t: [], l: {}, d: {}, dmax: 0 }
       }
+      growBucket(bucket, 48)
       bucket.d[id] = { r }
       bucket.dmax = Math.max(bucket.dmax, r)
     }
