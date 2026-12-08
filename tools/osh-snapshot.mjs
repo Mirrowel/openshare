@@ -142,7 +142,21 @@ async function main() {
   const status = payload.status ?? "completed"
   const rev = payload.rev ?? 0
   const priv = payload.private
-  const island = JSON.stringify({ items, status, rev, sessionID, ...(priv ? { private: priv } : {}) }).replace(/</g, "\\u003c")
+  // the payloads the messages reference (a message too large for the item
+  // cap keeps `media:<hash>` references), embedded: an offline page has no
+  // server to fetch them from. One that cannot be read is left out.
+  const hashes = new Set()
+  for (const m of JSON.stringify(items).matchAll(/media:([0-9a-f]{64})/g)) hashes.add(m[1])
+  const attachments = {}
+  for (const hash of hashes) {
+    const res = await get(`${share.origin}/api/share/${share.id}/attachment/${hash}`, headers)
+    if (!res.ok) continue
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    let binary = ""
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+    attachments[hash] = { mime: res.headers.get("content-type") ?? "application/octet-stream", data: Buffer.from(binary, "binary").toString("base64") }
+  }
+  const island = JSON.stringify({ items, status, rev, sessionID, ...(priv ? { private: priv } : {}), ...(Object.keys(attachments).length ? { attachments } : {}) }).replace(/</g, "\\u003c")
 
   const htmlRes = await get(`${share.origin}/index.html`, headers)
   if (!htmlRes.ok) throw new Error(`index.html: ${htmlRes.status}`)

@@ -192,10 +192,11 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget } from "./store.mjs"
+import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_SNAPSHOT_MAX_CHARS, ATT_HASH_RE, ATT_MAX_B64 } from "./store.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
 import { fitItem } from "../tools/fit-item.mjs"
+import { attachmentResponse } from "../tools/attachment-type.mjs"
 
 /** The governor's tick: how often the sweeper re-counts the day's active
  * shares (one alarm row each) and how long a share trusts the count. */
@@ -293,7 +294,7 @@ export default {
       }
 
       if (path === "/health")
-        return json(200, { ok: true, service: "openshare", version: versionInfo.full, policy: resolvePolicy(env), auth: { mode: authMode(env) }, frameAuth: true, maxTtlHours: clampTtlHours(undefined, env) })
+        return json(200, { ok: true, service: "openshare", version: versionInfo.full, policy: resolvePolicy(env), auth: { mode: authMode(env) }, frameAuth: true, maxTtlHours: clampTtlHours(undefined, env), caps: CAPS })
 
       // ---- identity -------------------------------------------------------
       // Enrollment + self-service. The heavy lifting lives in the AuthDO
@@ -470,11 +471,12 @@ export default {
       // 404s here instead of waking a Durable Object per guess); the bare
       // POST create keeps its flexible hex suffix (routing convention —
       // the share id is minted server-side)
-      const sm = path.match(/^\/api\/share\/([0-9a-f]+)(\/sync|\/data|\/snapshot|\/og\.png|\/meta|)$/)
+      const sm = path.match(/^\/api\/share\/([0-9a-f]+)(\/sync|\/data|\/snapshot|\/og\.png|\/meta|\/attachment\/[0-9a-f]{64}|)$/)
       if (!sm) return json(404, { error: "not found" })
       const id = sm[1]
       const op = sm[2]
       if (id.length !== 32 && !(req.method === "POST" && op === "")) return json(404, { error: "not found" })
+      if (op.startsWith("/attachment/") && req.method !== "GET") return json(405, { error: "method not allowed" })
 
       if (req.method === "POST" && op === "") {
         const auth = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
@@ -523,7 +525,7 @@ export default {
       if (req.method === "GET" && op === "/data") {
         const token = bearer(req) || cookieToken(req, id)
         // forward the FULL query (since handshakes the poll delta; a
-        // hardcoded token-only URL silently dropped it — the delta path
+        // hardcoded token-only URL silently dropped it - the delta path
         // was dead on Cloudflare while Bun served it). Stream the body
         // through instead of materializing a 25MB string in the router.
         const doUrl = new URL("https://do/data")
@@ -534,6 +536,15 @@ export default {
           status: r.status,
           headers: { "content-type": "application/json", "cache-control": "no-store" },
         })
+      }
+
+      if (req.method === "GET" && op.startsWith("/attachment/")) {
+        // one stored payload for a viewer: the same read gate as /data,
+        // the object sets the type and the caching
+        const doUrl = new URL("https://do" + op)
+        doUrl.searchParams.set("token", bearer(req) || cookieToken(req, id))
+        const r = await shareStub(env, id).fetch(doUrl, { headers: { "if-none-match": req.headers.get("if-none-match") ?? "" } })
+        return new Response(r.body, { status: r.status, headers: r.headers })
       }
 
       if (req.method === "GET" && op === "/snapshot" && envSnapshots(env)) {
@@ -887,6 +898,27 @@ async function pbkdf2(value, salt) {
  * share peaked at 170 MB against the 128 MB limit), so the safe body is
  * well under a quarter of the limit. */
 const MAX_CACHE_JSON = 8_000_000
+
+// ---- attachments ----------------------------------------------------------
+// A message too large for the item cap sends its payloads (screenshots,
+// files) as items of its own and keeps `media:<sha256>` references. The
+// payloads live in packed rows `a:<n>` (never under `i:`, so no page,
+// skeleton or delta ever lists them) and are located by `live.attAt`. The
+// packing and the sweep are store.mjs's (storeAttachments, gcAttachments):
+// one packed write per attachment frame however many payloads it carries,
+// and a payload no message references any more deleted only after a
+// confirming scan of every message body.
+/** hashes listed to a plugin's handshake at most */
+const ATT_LIST_MAX = 2000
+/** what this server resolves, told to every plugin handshake */
+const CAPS = { atts: true }
+/** a setting in milliseconds, when the server config names one */
+const envMs = (env, name, fallback) => (Number(env?.[name]) > 0 ? Number(env[name]) : fallback)
+/** a payload younger than this is never swept: its message may still be
+ *  travelling (attachments ride ahead of it) */
+const attGcGrace = (env) => envMs(env, "ATTACHMENT_GC_GRACE_MS", 60 * 60_000)
+/** scans of the message bodies cost a share's rows: at most this often */
+const attGcEvery = (env) => envMs(env, "ATTACHMENT_GC_EVERY_MS", 5 * 60_000)
 /** An attached plugin socket whose last write is older than this is
  * treated as a zombie (see stalePresence). A day covers the longest
  * silent CI turn; a live plugin reconnects and re-attaches at once. */
@@ -968,6 +1000,19 @@ export class ShareDO {
     const meta = { ...control }
     for (const k of HOT_FIELDS) meta[k] = live[k]
     return { meta, control, live }
+  }
+
+  /** One stored payload by hash, for the viewer: null when the share
+   *  holds none (never fetched, swept, or the message named nothing). */
+  async readAttachment(hash) {
+    return readAttachment(this.state.storage, await this.state.storage.get("live"), hash)
+  }
+
+  /** The attachment hashes the share holds, for a plugin's handshake: it
+   *  sends none of them twice. Capped: past the cap a replay resends. */
+  async attachmentList() {
+    const at = (await this.state.storage.get("live"))?.attAt
+    return at ? Object.keys(at).slice(0, ATT_LIST_MAX).map((hash) => [hash, 1]) : []
   }
 
 
@@ -1160,6 +1205,7 @@ export class ShareDO {
         // a thrown handler must still answer: the plugin would otherwise
         // wait out its handshake deadline on a silent socket. The frame's
         // seq rides along, so the plugin counts the failure on that frame
+        console.error("[plugin-frame]", this.state.id.name, e?.stack || e)
         try {
           let seq
           try { seq = JSON.parse(message)?.seq } catch {}
@@ -1235,7 +1281,7 @@ export class ShareDO {
     // the invocation's CPU on its parse. Twice a sync chunk's budget
     // (share-plugin SYNC_FRAME_BYTES, 2 MB): every chunk and an oversize
     // single item pass, a hostile frame does not
-    if (String(message).length > 4_000_000) return send({ op: "error", error: "payload too large", reason: "too_large", fatal: true })
+    if (String(message).length > 8_000_000) return send({ op: "error", error: "payload too large", reason: "too_large", fatal: true })
     try { frame = JSON.parse(message) } catch { return send({ op: "error", error: "bad json", reason: "bad_json", fatal: true }) }
     const st = this.sockState(ws)
     // frame auth: the token rides the socket instead of the query string
@@ -1383,11 +1429,10 @@ export class ShareDO {
       this.saveState(ws, st)
       // auth mirrors what we just stored (the DO builds a gate only from
       // a full non-empty pair)
-      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), ...(root ? { gov: (await this.handshakeGov()).gov } : {}) })
+      return send({ op: "init", ok: true, id: created.id, secret: created.secret, rev: 0, status: frame.create.paused === true ? "paused" : "live", paused: frame.create.paused === true, ttlHours, policy: resolvePolicy(this.env), auth: !!(frame.create.authLogin && frame.create.authPassword), viewers: this.viewerCount(), joins: this.viewerJoins ?? 0, pace: paceAdvice(this.factor), caps: CAPS, atts: [], ...(root ? { gov: (await this.handshakeGov()).gov } : {}) })
     }
     if (frame.attach) {
       const ident = await this.socketIdentity(st.token)
-      const hs = await this.handshakeGov()
       // explicit per-session TTL override changing mid-life: clamp it
       // exactly like create (server cap + the token's max). ident already
       // resolved the token's limits - no create-check (it burns a
@@ -1416,6 +1461,9 @@ export class ShareDO {
         this.saveState(ws, st)
         return send({ op: "init", ok: false, error: r.error })
       }
+      // read after the attach succeeded: a share that is gone must answer
+      // that, and the governor's read has no row to read without one
+      const hs = await this.handshakeGov()
       return send({
         op: "init",
         ok: true,
@@ -1431,6 +1479,9 @@ export class ShareDO {
         viewers: this.viewerCount(),
         joins: this.viewerJoins ?? 0,
         pace: paceAdvice(hs.factor, hs.hintMs),
+        // what this server resolves, and the payloads it already holds
+        caps: CAPS,
+        atts: await this.attachmentList(),
         ...(ident.root ? { gov: hs.gov } : {}),
       })
     }
@@ -2207,6 +2258,19 @@ export class ShareDO {
       return json(code, code === 400 || code === 413 ? { ...out, reason: code === 413 ? "too_large" : "bad_frame", fatal: true } : out)
     }
 
+    if (path.startsWith("/attachment/")) {
+      // one stored payload for the viewer (the attachments block at the
+      // top of this file). The read gate is /data's.
+      const hash = (path.match(/^\/attachment\/([0-9a-f]{64})$/) ?? [])[1]
+      if (!hash || req.method !== "GET") return json(404, { error: "not found" })
+      const { meta } = await this.load()
+      if (!meta) return json(404, { error: "not found" })
+      if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) return json(401, { authRequired: true })
+      const entry = await this.readAttachment(hash)
+      if (!entry) return json(404, { error: "no such attachment" })
+      return attachmentResponse(hash, entry, req.headers.get("if-none-match") ?? "", !!meta.auth)
+    }
+
     if (path === "/data") {
       const token = url.searchParams.get("token") ?? ""
       // `since` handshake for a one-shot catch-up (same shape as the WS):
@@ -2351,11 +2415,23 @@ export class ShareDO {
           return [413, { ok: false, error: "share exceeds the single-response limit", bytes: whole }]
         }
         const items = redactItems(await this.loadItems(live), meta.private)
-        return [200, { island: { items, meta } }]
+        // the payloads the messages reference, embedded: an offline page
+        // has no server to fetch them from (bounded: past the cap a
+        // reference shows as not available offline)
+        const attachments = {}
+        let attChars = 0
+        for (const hash of referencedHashes(items)) {
+          if (attChars >= ATT_SNAPSHOT_MAX_CHARS) break
+          const entry = await readAttachment(this.readTx, live, hash)
+          if (!entry) continue
+          attachments[hash] = { mime: entry.m ?? "application/octet-stream", data: entry.d }
+          attChars += entry.d.length
+        }
+        return [200, { island: { items, meta, attachments } }]
       })
       if (code !== 200 || !out?.island) return json(code, out)
       {
-        const { items, meta } = out.island
+        const { items, meta, attachments } = out.island
         // root session = the session item without a parent (children of
         // subagent calls carry parentID); fallback to the first session
         let sessionID = ""
@@ -2371,7 +2447,8 @@ export class ShareDO {
         // already authenticated, so the private block always rides the island.
         const islandBody = JSON.stringify(items).replace(/</g, "\\u003c")
         const privJson = meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
-        const island = `{"items":${islandBody},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${privJson},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
+        const attsJson = Object.keys(attachments).length ? `,"attachments":${JSON.stringify(attachments).replace(/</g, "\\u003c")}` : ""
+        const island = `{"items":${islandBody}${attsJson},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${privJson},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
         return json(200, { ok: true, island, status: displayStatus(meta), rev: meta.rev ?? 0, sessionID })
       }
     }
@@ -2726,7 +2803,9 @@ export class ShareDO {
     const summaries = control.summaries && typeof control.summaries === "object" ? { ...control.summaries } : {}
     let summariesDirty = false
     for (const raw of body.data ?? []) {
-      const it = fitItem(raw)
+      // an attachment is one payload up to the plugin's own cap, sent only
+      // to a server that resolves references: it is never clipped
+      const it = raw?.type === "attachment" ? raw : fitItem(raw)
       if (it?.type === "pmeta") {
         const sid = it.sessionID ?? it.data?.id ?? ""
         if (unsafeId(sid)) return [400, { ok: false, error: "invalid id" }]
@@ -2784,6 +2863,7 @@ export class ShareDO {
     }
     const skeleton = new Map()
     const msgs = new Map()
+    const atts = new Map() // attachment hash -> item, last arrival wins
     for (const it of rest) {
       if (it.type === "message" && it.data?.id) {
         const named = it.sessionID ?? it.data?.sessionID
@@ -2798,6 +2878,16 @@ export class ShareDO {
         }
         if (unsafeId(sid)) return [400, { ok: false, error: "invalid id" }]
         msgs.set(it.data.id, { sid, id: it.data.id, item: it, del: !!it.del })
+        continue
+      }
+      if (it.type === "attachment") {
+        // a payload moved out of a message too large for the item cap: it
+        // is never a page item and never broadcast, the viewer fetches it
+        // by hash (GET .../attachment/<hash>)
+        const data = it.data
+        if (!data || typeof data.hash !== "string" || !ATT_HASH_RE.test(data.hash) || typeof data.data !== "string") return [400, { ok: false, error: "bad attachment" }]
+        if (data.data.length > ATT_MAX_B64) return [413, { ok: false, error: "attachment too large", reason: "too_large", fatal: true }]
+        atts.set(data.hash, it)
         continue
       }
       const key = itemKey(it)
@@ -2879,6 +2969,7 @@ export class ShareDO {
         const json = JSON.stringify(op.item)
         ops.push({ sid: op.sid, id: op.id, item: op.item, del: op.del, json, h: op.del ? "" : await hashJson(json) })
       }
+      // (the attachment sweep below reads what this frame changed)
       const r = await applyMessages(tx, work, ops, rev, io, budget)
       // a seal an earlier transaction could not finish (its object died
       // between the steps) is owed by the content row itself: the replay
@@ -2897,18 +2988,26 @@ export class ShareDO {
         await io.delete(work.gc)
         work.gc = []
       }
+      // the frame's payloads, then (once the window and the rows are final)
+      // the payloads nothing shows any more. A frame that changed no
+      // message body cannot have orphaned one, and scans only for the
+      // daily sweep
+      const attGone = []
+      const attStored = await storeAttachments(tx, work, atts, io)
+      const attSwept = await gcAttachments(tx, work, io, { sweepOnly: r.changed.length === 0, grace: attGcGrace(this.env), every: attGcEvery(this.env), gone: attGone })
       // what the frame changed besides the share's layout; a pure
       // migration writes rows but moves no rev (nothing a viewer holds
       // changed) and broadcasts nothing
       const content = changed.length > 0 || r.changed.length > 0 || sealed > 0 || statusChanged || summariesDirty || privChanged
       // a finished debt is a write even when nothing else changed: the
-      // cleared flag must reach the content row
-      const landed = migrating || content || drained > 0 || (owedSeal && work.sealOwed === false)
+      // cleared flag must reach the content row. A payload stored or swept
+      // is a write too, and moves no rev: no page ever listed it
+      const landed = migrating || content || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
       // past its fair share with slack, a frame that would write is refused
       // here, on what it would REALLY write (a frame whose items are all
       // stored already costs nothing and must not park the plugin); the
       // throw rolls the transaction back, so nothing of it lands
-      if (landed && (skeleton.size || msgs.size) && overFair(gov.rows, gov.fair, true)) throw new FairRefusal()
+      if (landed && (skeleton.size || msgs.size || atts.size > 0) && overFair(gov.rows, gov.fair, true)) throw new FairRefusal()
       const base = { paused: !!control.paused, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }
       if (!landed) {
         // nothing to land: no row, no rev, no broadcast. The ack still
@@ -2945,7 +3044,7 @@ export class ShareDO {
         }
       }
       await io.put("live", work)
-      return [200, { ok: true, rev: rev2, noop: !content, ...(migrating ? { migrated: true } : {}), status: displayStatus({ paused: control.paused, status: work.status }), ...base, pace, ...(body.root ? { gov: this.govInfo(gov, work) } : {}), _changed: content ? [...changed, ...r.changed] : undefined }]
+      return [200, { ok: true, rev: rev2, noop: !content, ...(migrating ? { migrated: true } : {}), status: displayStatus({ paused: control.paused, status: work.status }), ...base, pace, ...(attGone.length ? { attsGone: attGone } : {}), ...(body.root ? { gov: this.govInfo(gov, work) } : {}), _changed: content ? [...changed, ...r.changed] : undefined }]
       })
     } catch (e) {
       if (e instanceof FairRefusal) return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]

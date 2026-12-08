@@ -358,6 +358,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT UNIQU
 db.exec(`CREATE TABLE IF NOT EXISTS codes (id TEXT PRIMARY KEY, hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, activationsLeft INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0)`)
 db.exec(`CREATE TABLE IF NOT EXISTS rate (ip TEXT PRIMARY KEY, n INTEGER NOT NULL, resetAt INTEGER NOT NULL)`)
 db.exec(`CREATE TABLE IF NOT EXISTS dcreates (k TEXT PRIMARY KEY, n INTEGER NOT NULL)`)
+// payloads moved out of oversized messages (worker parity): one row per
+// payload, located by content hash; never page items, never broadcast
+db.exec(`CREATE TABLE IF NOT EXISTS attachments (shareId TEXT NOT NULL, hash TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, written INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (shareId, hash))`)
 // the 2a columns are ALTERed after ALL creates: an ALTER before its
 // CREATE is swallowed on a fresh DB, leaving the column missing.
 try { db.exec("ALTER TABLE shares ADD COLUMN creatorTokenId TEXT") } catch {}
@@ -639,12 +642,19 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   // not. Refused here too, so both backends keep one contract.
   const unsafeId = (s: unknown) => s !== undefined && (typeof s !== "string" || !s || s in Object.prototype)
   for (const raw of body.data ?? []) {
-    const it = raw as { sessionID?: unknown; data?: { id?: unknown } }
+    const it = raw as { sessionID?: unknown; data?: { id?: unknown }; type?: unknown }
     if (unsafeId(it?.data?.id) || unsafeId(it?.sessionID)) return { status: 400, body: { ok: false, error: "invalid id" } }
+    // a payload is taken whole or refused (worker parity): it is never clipped
+    if (it?.type === "attachment") {
+      const d = (it as { data?: { hash?: unknown; data?: unknown } }).data
+      if (typeof d?.hash !== "string" || !ATT_HASH_RE.test(d.hash) || typeof d.data !== "string" || d.data.length > ATT_MAX_B64) return { status: 400, body: { ok: false, error: "bad attachment" } }
+    }
   }
   const rev = share.rev + 1
   const batch: unknown[] = []
   let wrote = 0
+  let attStored = 0
+  let attsGone: string[] = []
   let statusChanged = false
   let privChanged = false
   let summariesDirty = false
@@ -654,8 +664,17 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     // and reach only AUTHENTICATED viewers (worker parity)
     let priv: Record<string, Record<string, string>> | null = null
     const rest: unknown[] = []
+    const atts: Array<{ hash: string; mime: string; name: string; bytes: number; data: string }> = []
     for (const raw of body.data ?? []) {
       const it = raw as { type?: string; del?: boolean; sessionID?: string; data?: unknown }
+      if (it?.type === "attachment") {
+        // a payload moved out of a message too large for the item cap
+        // (worker parity): one payload up to the plugin's own cap, never
+        // clipped, never a page item, never broadcast (validated up front)
+        const d = it.data as { hash?: string; data?: string; mime?: unknown; name?: unknown; bytes?: unknown }
+        atts.push({ hash: d!.hash!, mime: String(d?.mime ?? "application/octet-stream").slice(0, 128), name: typeof d?.name === "string" ? d.name.slice(0, 512) : "", bytes: Number(d?.bytes) || 0, data: d!.data! })
+        continue
+      }
       if (it?.type === "pmeta") {
         priv = priv ?? (JSON.parse(share.private || "{}") as Record<string, Record<string, string>>)
         const sid = it.sessionID ?? (it.data as { id?: string } | undefined)?.id ?? ""
@@ -775,6 +794,12 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
       for (const p of parts) db.query("DELETE FROM items WHERE shareId = ? AND key = ?").run(shareId, p.key)
     }
     if (firstMessages && indexed > 0) db.query("INSERT OR IGNORE INTO msg_index_meta (shareId, builtAt, schema) VALUES (?, ?, ?)").run(shareId, Date.now(), INDEX_SCHEMA)
+    // the frame's payloads (no rev, no broadcast), then the ones nothing
+    // shows any more, once the frame's own writes are final
+    for (const a of atts) {
+      if (db.query("INSERT OR IGNORE INTO attachments (shareId, hash, mime, name, bytes, written, data) VALUES (?, ?, ?, ?, ?, ?, ?)").run(shareId, a.hash, a.mime, a.name, a.bytes, Date.now(), a.data).changes > 0) attStored++
+    }
+    attsGone = sweepAttachments(shareId, Date.now(), !batch.some((it) => (it as { type?: string }).type === "message"))
     const status = body.status && STATUSES.has(body.status) ? body.status : share.status
     statusChanged = status !== share.status
     if (wrote || statusChanged || privChanged || summariesDirty) {
@@ -784,22 +809,48 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   tx()
   // nothing to land (worker parity): no rev, no broadcast; the ack still
   // carries what the plugin reads from every ack
-  if (!wrote && !privChanged && !summariesDirty && !statusChanged) {
+  // a payload stored or swept is a write too (worker parity): the reply
+  // must not be a noop, or the plugin would never hear what was swept
+  const attsWrote = attStored > 0 || attsGone.length > 0
+  if (!wrote && !privChanged && !summariesDirty && !statusChanged && !attsWrote) {
     return { status: 200, body: { ok: true, rev: share.rev, noop: true, status: displayStatus(share), paused: !!share.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
   }
   const updated = q.share(shareId)!
   broadcast(shareId, { op: "frame", status: displayStatus(updated), rev, items: redactItems(batch, privateFacts(share)) })
   // `paused` rides every ack (worker parity): a steady-state socket never
   // re-inits, so an out-of-band unpause would go unnoticed until reconnect
-  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
+  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0, ...(attsGone.length ? { attsGone } : {}) } }
 }
 
 /** The embedded data island of an offline snapshot: ONE shape for both
  *  routes (the human `/s/<id>/snapshot` URL used to omit the sticky title
  *  and the deployment branding, which the offline page reads from it;
  *  the worker's island carries both). */
-function snapshotIsland(share: ShareRow, body: string, sessionID: string, priv: Record<string, unknown>): string {
-  return `{"items":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${share.title ? `,"title":${JSON.stringify(share.title)}` : ""}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""},"branding":${JSON.stringify({
+/** a snapshot embeds at most this much payload (base64 characters): the
+ *  file is built in one string, and a share may hold far more */
+const ATT_SNAPSHOT_MAX_CHARS = 24_000_000
+
+/** The payloads the snapshot's messages reference, as the island member
+ *  that embeds them: an offline page has no server to fetch them from
+ *  (worker parity). Empty when the share holds none of them. */
+function snapshotAttachments(shareId: string, itemsJson: string): string {
+  const hashes = new Set<string>()
+  for (const m of itemsJson.matchAll(/media:([0-9a-f]{64})/g)) hashes.add(m[1])
+  if (!hashes.size) return ""
+  const out: Record<string, { mime: string; data: string }> = {}
+  let chars = 0
+  for (const hash of hashes) {
+    if (chars >= ATT_SNAPSHOT_MAX_CHARS) break
+    const row = db.query("SELECT mime, data FROM attachments WHERE shareId = ? AND hash = ?").get(shareId, hash) as { mime?: string; data: string } | null
+    if (!row) continue
+    out[hash] = { mime: row.mime || "application/octet-stream", data: row.data }
+    chars += row.data.length
+  }
+  return Object.keys(out).length ? `,"attachments":${JSON.stringify(out).replace(/</g, "\\u003c")}` : ""
+}
+
+function snapshotIsland(share: ShareRow, body: string, sessionID: string, priv: Record<string, unknown>, atts: string): string {
+  return `{"items":${body}${atts},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"sessionID":${JSON.stringify(sessionID)}${share.title ? `,"title":${JSON.stringify(share.title)}` : ""}${Object.keys(priv).length ? `,"private":${JSON.stringify(priv)}` : ""},"branding":${JSON.stringify({
     name: process.env.BRAND_NAME ?? "", logoUrl: process.env.BRAND_LOGO_URL ?? "", wordmarkUrl: process.env.BRAND_WORDMARK_URL ?? "", linkUrl: process.env.BRAND_LINK_URL ?? "", accent: process.env.BRAND_ACCENT ?? "", faviconUrl: process.env.BRAND_FAVICON_URL ?? "", backgroundUrl: process.env.BRAND_BACKGROUND_URL ?? "", description: process.env.BRAND_DESCRIPTION ?? "", ogTitle: process.env.BRAND_OG_TITLE ?? "", ogImage: process.env.BRAND_OG_IMAGE ?? "",
   })}}`
 }
@@ -1057,7 +1108,7 @@ async function httpHandler(req: Request): Promise<Response> {
   const url = new URL(req.url)
   const path = url.pathname
 
-  if (path === "/health") return json(200, { ok: true, service: "openshare", version: SERVER_VERSION, policy: resolvePolicy(), auth: { mode: authMode() }, frameAuth: true, maxTtlHours: clampTtlHours(undefined) })
+  if (path === "/health") return json(200, { ok: true, service: "openshare", version: SERVER_VERSION, policy: resolvePolicy(), auth: { mode: authMode() }, frameAuth: true, maxTtlHours: clampTtlHours(undefined), caps: ATT_CAPS })
 
   if (path === "/branding") {
     return json(200, { name: process.env.BRAND_NAME ?? "", logoUrl: process.env.BRAND_LOGO_URL ?? "", wordmarkUrl: process.env.BRAND_WORDMARK_URL ?? "", linkUrl: process.env.BRAND_LINK_URL ?? "", accent: process.env.BRAND_ACCENT ?? "", faviconUrl: process.env.BRAND_FAVICON_URL ?? "", backgroundUrl: process.env.BRAND_BACKGROUND_URL ?? "", description: process.env.BRAND_DESCRIPTION ?? "", ogTitle: process.env.BRAND_OG_TITLE ?? "", ogImage: process.env.BRAND_OG_IMAGE ?? "" })
@@ -1132,7 +1183,7 @@ async function httpHandler(req: Request): Promise<Response> {
       }
     }
     const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const island = snapshotIsland(share, body, sessionID, priv)
+    const island = snapshotIsland(share, body, sessionID, priv, snapshotAttachments(share.id, body))
     const dl = new URL(url.toString())
     dl.searchParams.set("download", "1")
     return serveSnapshot(dl, ps[1], island)
@@ -1142,11 +1193,23 @@ async function httpHandler(req: Request): Promise<Response> {
 
   // share-referencing ops need a REAL share id (32 hex); the bare POST
   // create keeps its flexible hex suffix (routing convention)
-  const sm = path.match(/^\/api\/share\/([0-9a-f]+)(\/sync|\/data|\/snapshot|\/og\.png|\/meta|)$/)
+  const sm = path.match(/^\/api\/share\/([0-9a-f]+)(\/sync|\/data|\/snapshot|\/og\.png|\/meta|\/attachment\/[0-9a-f]{64}|)$/)
   if (!sm) return staticOr404(req, url)
   const id = sm[1]
   const op = sm[2]
   if (id.length !== 32 && !(req.method === "POST" && op === "")) return staticOr404(req, url)
+  if (op.startsWith("/attachment/") && req.method !== "GET") return json(405, { error: "method not allowed" })
+
+  if (req.method === "GET" && op.startsWith("/attachment/")) {
+    // one stored payload for the viewer: the read gate of /data, the
+    // type decided by the bytes (tools/attachment-type.mjs)
+    const share = q.share(id)
+    if (!share) return json(404, { error: "not found" })
+    if (share.auth && !(await validViewerToken(share, bearer(req) || cookieToken(req, id)))) return json(401, { authRequired: true })
+    const row = db.query("SELECT name, data FROM attachments WHERE shareId = ? AND hash = ?").get(id, op.slice(12)) as { name?: string; data: string } | null
+    if (!row) return json(404, { error: "no such attachment" })
+    return attachmentResponse(op.slice(12), { d: row.data, name: row.name }, req.headers.get("if-none-match") ?? "", !!share.auth)
+  }
 
   if (req.method === "POST" && op === "") {
     const auth = bearer(req)
@@ -1336,7 +1399,7 @@ async function httpHandler(req: Request): Promise<Response> {
       sessionID = s?.data?.id ?? ""
     }
     const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
-    const island = snapshotIsland(share, body, sessionID, priv)
+    const island = snapshotIsland(share, body, sessionID, priv, snapshotAttachments(share.id, body))
     return serveSnapshot(url, id, island)
   }
   // per-share OG card (worker parity), rendered once per rev
@@ -1504,6 +1567,8 @@ function removeShare(id: string) {
   // the message index is derived data: it dies with the share's rows
   db.query("DELETE FROM msg_index WHERE shareId = ?").run(id)
   db.query("DELETE FROM msg_index_meta WHERE shareId = ?").run(id)
+  db.query("DELETE FROM attachments WHERE shareId = ?").run(id)
+  attScans.delete(id)
   viewerJoins.delete(id)
   const cached = dataCache.get(id)
   if (cached) {
@@ -1951,6 +2016,57 @@ import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
 import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP, INDEX_SCHEMA, pageBudget } from "../tools/share-index.mjs"
 import { fitItem } from "../tools/fit-item.mjs"
+import { attachmentResponse } from "../tools/attachment-type.mjs"
+import { ATT_HASH_RE, ATT_MAX_B64 } from "../share-worker/store.mjs"
+
+// ---- attachments ----------------------------------------------------------
+// Payloads moved out of messages too large for the item cap (worker parity,
+// see share-worker/store.mjs): the page keeps `media:<sha256>` references
+// and the viewer fetches the bytes by hash. Never page items and never
+// broadcast. A payload no message references any more is deleted by a scan
+// of the message bodies, never by a running count.
+const ATT_SWEEP_MS = 24 * 60 * 60_000
+const ATT_LIST_MAX = 2000
+const ATT_CAPS = { atts: true }
+const envMs = (name: string, fallback: number) => {
+  const n = Number(process.env[name])
+  return n > 0 ? n : fallback
+}
+/** when each share last had its payloads swept (an in-memory throttle:
+ *  a restarted server simply scans once more) */
+const attScans = new Map<string, number>()
+
+/** The attachment hashes the share holds, for a plugin's handshake: it
+ *  sends none of them twice. Capped: past the cap a replay resends. */
+function attachmentList(shareId: string): Array<[string, number]> {
+  return (db.query("SELECT hash FROM attachments WHERE shareId = ? LIMIT ?").all(shareId, ATT_LIST_MAX) as Array<{ hash: string }>).map((r) => [r.hash, 1])
+}
+
+/** Delete the payloads no message shows any more. A payload younger than
+ *  the grace waits (its message may still be travelling: attachments ride
+ *  ahead of it). One scan per interval, or per the daily sweep when the
+ *  frame itself removed and rewrote no message. Returns the hashes
+ *  deleted (the ack tells the plugin, which would otherwise never send
+ *  them again). Runs inside the caller's transaction. */
+function sweepAttachments(shareId: string, now: number, sweepOnly: boolean): string[] {
+  const last = attScans.get(shareId)
+  const wait = sweepOnly ? ATT_SWEEP_MS : envMs("ATTACHMENT_GC_EVERY_MS", 5 * 60_000)
+  if (last !== undefined && now - last < wait) return []
+  attScans.set(shareId, now)
+  const held = db.query("SELECT hash, written FROM attachments WHERE shareId = ?").all(shareId) as Array<{ hash: string; written: number }>
+  if (!held.length) return []
+  const referenced = new Set<string>()
+  const bodies = db.query("SELECT item FROM items WHERE shareId = ? AND key LIKE 'message/%' AND del = 0 AND item LIKE '%media:%'").all(shareId) as Array<{ item: string }>
+  for (const row of bodies) for (const m of String(row.item).matchAll(/media:([0-9a-f]{64})/g)) referenced.add(m[1])
+  const grace = envMs("ATTACHMENT_GC_GRACE_MS", 60 * 60_000)
+  const gone: string[] = []
+  for (const row of held) {
+    if (referenced.has(row.hash) || now - row.written <= grace) continue
+    db.query("DELETE FROM attachments WHERE shareId = ? AND hash = ?").run(shareId, row.hash)
+    gone.push(row.hash)
+  }
+  return gone
+}
 
 const ogPngCache = new Map<string, { rev: number; bytes: Uint8Array }>()
 
@@ -2163,7 +2279,7 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     data.a = true
     data.ident = { ownerId: chk.userId ?? null, root: !!CREATE_TOKEN && data.token === CREATE_TOKEN, tokenId: chk.tokenId ?? null, tokenKind: chk.tokenKind ?? null }
     data.checkedAt = Date.now()
-    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword, viewers: viewerCount(data.shareId), joins: viewerJoins.get(data.shareId) ?? 0 })
+    return send({ op: "init", ok: true, id, secret, rev: 0, status: createBody.paused === true ? "paused" : "live", paused: createBody.paused === true, ttlHours, policy: resolvePolicy(), auth: !!createBody.authLogin && !!createBody.authPassword, viewers: viewerCount(data.shareId), joins: viewerJoins.get(data.shareId) ?? 0, caps: ATT_CAPS, atts: [] })
   }
   if (frame.attach) {
     const attach = frame.attach as Record<string, unknown>
@@ -2224,7 +2340,7 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     const updated = q.share(share.id)!
     // no `data` payload (worker parity): the plugin backfills from the
     // host and ignores attach data
-    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused, viewers: viewerCount(share.id), joins: viewerJoins.get(share.id) ?? 0 })
+    return send({ op: "init", ok: true, id: share.id, secret: attach.secret, rev: updated.rev, status: displayStatus(updated), policy: resolvePolicy(), auth: !!updated.auth, paused: !!updated.paused, viewers: viewerCount(share.id), joins: viewerJoins.get(share.id) ?? 0, caps: ATT_CAPS, atts: attachmentList(share.id) })
   }
   send({ op: "init", ok: false, error: "init needs create|attach" })
 }

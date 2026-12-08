@@ -540,6 +540,138 @@ export async function drainDeferred(storage, live, io, budget = newBudget()) {
   return rows
 }
 
+// ---- attachments -----------------------------------------------------------
+// A message too large for the item cap sends its payloads (screenshots,
+// files) as items of their own and keeps `media:<sha256>` references. The
+// payloads live in packed rows `a:<n>`, never under `i:`, so no page,
+// skeleton or delta ever lists them; `live.attAt` locates them:
+// {hash: [row, writtenAt]}, and `live.attBins` {next, open, openBytes}
+// names the row the next payload packs into.
+
+/** one packed payload row holds at most this many characters: a stored
+ *  value may reach 8 MB, and the row carries its envelope besides */
+export const ATT_BIN_BYTES = 6_500_000
+/** a single payload's base64 cap (the plugin sends at most 6,000,000) */
+export const ATT_MAX_B64 = 7_000_000
+export const ATT_HASH_RE = /^[0-9a-f]{64}$/
+const MEDIA_RE = /media:([0-9a-f]{64})/g
+/** a frame that removed or rewrote no message body still sweeps this
+ *  often: a sealed message rewritten elsewhere leaves no churn signal */
+export const ATT_SWEEP_MS = 24 * 60 * 60_000
+export const attBinKey = (n) => `a:${n}`
+
+/** Pack a frame's attachment items into the rows `a:<n>`. `atts` maps
+ *  hash -> item; a hash the share already holds is skipped, so a replay
+ *  stores nothing. Returns the payloads stored. */
+export async function storeAttachments(storage, live, atts, io, now = Date.now()) {
+  if (!atts?.size) return 0
+  live.attBins ??= { next: 1, open: 0, openBytes: 0 }
+  live.attAt ??= {}
+  const bins = live.attBins
+  const touched = new Map() // row number -> the row as it will be written
+  let stored = 0
+  for (const [hash, it] of atts) {
+    if (live.attAt[hash]) continue
+    const d = it.data
+    const size = d.data.length + 96 + (typeof d.name === "string" ? d.name.length : 0)
+    if (!bins.open || bins.openBytes + size > ATT_BIN_BYTES) {
+      bins.open = bins.next++
+      bins.openBytes = 0
+    }
+    let bin = touched.get(bins.open)
+    if (!bin) {
+      const prev = await storage.get(attBinKey(bins.open))
+      bin = { n: bins.open, att: prev && typeof prev === "object" && prev.att ? { ...prev.att } : {} }
+      touched.set(bins.open, bin)
+    }
+    bin.att[hash] = {
+      m: String(d.mime ?? "application/octet-stream").slice(0, 128),
+      ...(typeof d.name === "string" && d.name ? { name: d.name.slice(0, 512) } : {}),
+      b: Number(d.bytes) || 0,
+      w: now,
+      d: d.data,
+    }
+    live.attAt[hash] = [bins.open, now]
+    bins.openBytes += size
+    stored++
+  }
+  for (const bin of touched.values()) await io.put(attBinKey(bin.n), bin)
+  return stored
+}
+
+/** every `media:` hash a list of items references */
+export function referencedHashes(items) {
+  const out = new Set()
+  for (const item of items) {
+    if (item === undefined || item === null) continue
+    MEDIA_RE.lastIndex = 0
+    for (const m of JSON.stringify(item).matchAll(MEDIA_RE)) out.add(m[1])
+  }
+  return out
+}
+
+/** a snapshot embeds at most this much payload (base64 characters): the
+ *  file is built in one string, and a share may hold far more */
+export const ATT_SNAPSHOT_MAX_CHARS = 24_000_000
+
+/** Delete the payloads no message references any more. The decision is a
+ *  scan of EVERY message body (the window and every frozen row), never a
+ *  running count: a miscount must not be able to delete a picture a
+ *  message still shows. A payload younger than `grace` waits (its message
+ *  may still be travelling: attachments ride ahead of it). One scan per
+ *  `every`, or per `sweep` when `sweepOnly` (the frame itself removed and
+ *  rewrote nothing). The scan reads every frozen row of the share, so it
+ *  is deliberately rare and only runs on a share that holds payloads.
+ *  Hashes deleted are appended to `gone` (the ack tells the plugin, which
+ *  would otherwise never send them again). Returns the rows written. */
+export async function gcAttachments(storage, live, io, { now = Date.now(), grace = 60 * 60_000, every = 5 * 60_000, sweep = ATT_SWEEP_MS, sweepOnly = false, gone } = {}) {
+  const at = live.attAt
+  if (!at || !Object.keys(at).length) return 0
+  const wait = sweepOnly ? sweep : every
+  if (live.attGCAt !== undefined && now - live.attGCAt < wait) return 0
+  live.attGCAt = now
+  const referenced = referencedHashes(Object.values(live.win ?? {}).map((w) => w?.i))
+  for (const [sid, rows] of Object.entries(live.rows ?? {})) {
+    for (const [n] of rows) {
+      const row = await storage.get(segKey(sid, n))
+      for (const hash of referencedHashes(Object.values(row?.items ?? {}).map((entry) => entry?.i))) referenced.add(hash)
+    }
+  }
+  const dead = Object.keys(at).filter((hash) => !referenced.has(hash) && now - at[hash][1] > grace)
+  if (!dead.length) return 0
+  const byRow = new Map()
+  for (const hash of dead) {
+    const n = at[hash][0]
+    if (!byRow.has(n)) byRow.set(n, [])
+    byRow.get(n).push(hash)
+  }
+  let rows = 0
+  for (const [n, hashes] of byRow) {
+    const key = attBinKey(n)
+    const bin = await storage.get(key)
+    if (bin?.att) {
+      for (const hash of hashes) delete bin.att[hash]
+      if (Object.keys(bin.att).length) await io.put(key, bin)
+      else await io.delete([key])
+      rows++
+    }
+    for (const hash of hashes) {
+      delete at[hash]
+      gone?.push(hash)
+    }
+  }
+  return rows
+}
+
+/** One stored payload by hash, or null when the share holds none (never
+ *  fetched, swept, or nothing ever referenced it). */
+export async function readAttachment(storage, live, hash) {
+  const at = live?.attAt?.[hash]
+  if (!at) return null
+  const entry = (await storage.get(attBinKey(at[0])))?.att?.[hash]
+  return typeof entry?.d === "string" ? entry : null
+}
+
 /** A bucket with room for one more tuple. */
 const bucketForTuple = (buckets, last) => {
   if (last.t.length >= IX_TUPLES || bucketBytes(last) > BUCKET_BYTES) {
