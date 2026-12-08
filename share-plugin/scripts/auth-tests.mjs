@@ -565,8 +565,8 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     const w = wsSession(W1, CREATE_TOKEN)
     w.send({ op: "init", create: { sessionID: "ses_t46" } })
     await w.wait("init")
-    // past both servers' socket cap (4M worker, 8M Bun), refused unparsed
-    const cap = BACKEND === "bun" ? 8_000_000 : 4_000_000
+    // past both servers' socket cap (8M chars each), refused unparsed
+    const cap = 8_000_000
     w.raw(JSON.stringify({ op: "sync", seq: 1, items: [{ type: "message", data: { id: "msg_t46_huge", text: "x".repeat(cap + 100) } }] }))
     const tooLarge = await w.wait("error")
     ok("T46 a frame past the socket cap is refused as final, with a reason", tooLarge.error === "payload too large" && tooLarge.reason === "too_large" && tooLarge.fatal === true, JSON.stringify(tooLarge))
