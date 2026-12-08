@@ -264,6 +264,15 @@ const LABELS: Record<string, LabelMeta> = {
     info: "The tick of the live-hint stream: every Hint rate the plugin sends what changed since its previous hint to the viewers of the share. 500 reads as streaming; 250 is smoother and doubles the socket traffic (socket messages are billed at a twentieth of a request and write nothing). Floor 250.",
     def: "500",
   },
+  shrinkImages: {
+    label: "Shrink pictures",
+    help: '"true" re-encodes pictures past 250 KB as WebP for the share when that makes them at least a quarter smaller. "false": pictures travel as stored.',
+    kind: "text",
+    options: ["true", "false"],
+    section: "Sharing",
+    info: "A screenshot is spent on exactly what WebP compresses best: a 2000-pixel capture is a quarter of its size as WebP. Each picture is encoded once, off the main thread, before its first sync, and the smaller copy is kept on disk next to the spool, so later syncs cost nothing. The share shows the smaller copy, never the exact bytes the model saw; the host's own copies are untouched. A JPEG that would not lose a quarter travels as it is, and GIF and SVG are never touched.",
+    def: "true",
+  },
   completedDelayMs: {
     label: "Completed delay (ms)",
     help: "Idle this long before the share says completed (default 5000, 0 = immediate). Busy cancels; opencode exit flushes. Clamped by the server.",
@@ -406,7 +415,7 @@ async function editKey(host: ShareHostApi, cfg: ShareConfig, key: string): Promi
     if (picked === undefined) return undefined
     const next = { ...cfg } as unknown as Record<string, unknown>
     if (key === "shareMode") next[key] = picked === "auto" ? undefined : picked
-    else if (key === "hints") next[key] = picked === "true"
+    else if (key === "hints" || key === "shrinkImages") next[key] = picked === "true"
     else next[key] = picked
     return next as ShareConfig
   }
@@ -1350,7 +1359,7 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
           title: "Server budget",
           value: "__gov",
           disabled: true,
-          description: `${srv.gov.rows.toLocaleString("en-US")} / ${srv.gov.fair.toLocaleString("en-US")} rows today · ${srv.gov.n} active · pace ×${srv.pace < 10 ? srv.pace.toFixed(1) : Math.round(srv.pace)}`,
+          description: `${srv.gov.bytes ? `${srv.gov.bytes >= 1_048_576 ? (srv.gov.bytes / 1_048_576).toFixed(1) + " MB" : Math.round(srv.gov.bytes / 1024) + " KB"} on the server · ` : ""}${srv.gov.rows.toLocaleString("en-US")} / ${srv.gov.fair.toLocaleString("en-US")} rows today · ${srv.gov.n} active · pace ×${srv.pace < 10 ? srv.pace.toFixed(1) : Math.round(srv.pace)}`,
           help: GOV_HELP(srv.gov),
         })
       }

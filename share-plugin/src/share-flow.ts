@@ -85,6 +85,7 @@ export function saveConfig(cfg: ShareConfig, target?: string, baseDir: string = 
       "unwatchedDebounceMs",
       "hints",
       "hintMs",
+      "shrinkImages",
     ] as Array<keyof ShareConfig>) {
       next[key] = cfg[key]
     }

@@ -58,6 +58,7 @@ import { activeRules, holdSecretTail, redactItem, type RedactionHit } from "./re
 import { installWireCapture, onWireRequest, WIRE_HEADER } from "./wire-capture.js"
 import { normalizeWireTools, scanWireRequest, type WireRequest } from "./wire-request.js"
 import { ATTACHMENT_TYPE } from "./attachments.js"
+import { ImageShrinker } from "./images.js"
 
 // --- minimal structural types (hand-written: the standalone bundle must
 // not depend on the plugin SDK at runtime; shapes verified against
@@ -231,6 +232,10 @@ type SessionState = {
   sid: string
   client: ClientApi | undefined
   queue: Map<string, unknown> // key -> item (not yet sent)
+  /** pictures of the queue are being re-encoded; the flush runs when they are ready,
+   *  forced if any flush asked for it meanwhile */
+  shrinking?: Promise<unknown> | undefined
+  shrinkForce?: boolean
   timer: ReturnType<typeof setTimeout> | null
   metaTimer: ReturnType<typeof setTimeout> | null
   completedTimer: ReturnType<typeof setTimeout> | null
@@ -911,6 +916,10 @@ export function createEngine(deps: EngineDeps): Engine {
 
   // ---- spool root ---------------------------------------------------------
   let spoolRoot = spoolDirFor(cfg)
+  // pictures are re-encoded for the share before their first frame; the
+  // copies live under the spool root, whatever session shows them
+  const shrinker = new ImageShrinker(spoolRoot, cfg.shrinkImages !== false)
+  const shrinkOne = (item: unknown) => shrinker.apply([item])[0]
   try {
     mkdirSync(spoolRoot, { recursive: true })
   } catch {}
@@ -982,6 +991,7 @@ export function createEngine(deps: EngineDeps): Engine {
     if (resolved?.url) {
       cfg = next
       spoolRoot = spoolDirFor(cfg)
+      shrinker.configure(spoolRoot, cfg.shrinkImages !== false)
       const before = new Set(targets.map((t) => t.url))
       targets = resolveTargets()
       liveTargets = targets.map((t) => t.url)
@@ -2801,7 +2811,7 @@ export function createEngine(deps: EngineDeps): Engine {
         out.push(f)
         continue
       }
-      const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true))
+      const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true, shrinkOne))
       if (!own.length) out.push({ items: [] as unknown[], status: f.status, seq: ++nextSeq })
       for (const [ci, c] of own.entries()) {
         const seq = ++nextSeq
@@ -2872,6 +2882,27 @@ export function createEngine(deps: EngineDeps): Engine {
 
   const flush = (st: SessionState, force = false): Promise<unknown> | undefined => {
     if (st.closed) return
+    // a picture without its smaller copy yet is encoded first, once; the
+    // queue keeps everything until then and the flush runs again
+    if (shrinker.active) {
+      if (st.shrinking) {
+        st.shrinkForce = st.shrinkForce || force
+        return st.shrinking
+      }
+      const pending = shrinker.pending(st.queue.values())
+      if (pending.length) {
+        st.shrinkForce = force
+        const again = () => {
+          const forced = st.shrinkForce
+          st.shrinking = undefined
+          st.shrinkForce = false
+          return flush(st, forced)
+        }
+        const run = shrinker.ensure(pending).then(again, again)
+        st.shrinking = run
+        return run
+      }
+    }
     const f = frameFrom(st)
     if (!f) return
     // fan out to every remote; each carries its own pending copy and acks
@@ -2885,7 +2916,7 @@ export function createEngine(deps: EngineDeps): Engine {
     const variants = new Map<boolean, Array<{ items: unknown[]; json: string }>>()
     const forRemote = (atts: boolean, r: RemoteState) => {
       let own = variants.get(atts)
-      if (!own) variants.set(atts, (own = attachmentChunks(f.items, atts)))
+      if (!own) variants.set(atts, (own = attachmentChunks(f.items, atts, shrinkOne)))
       // what THIS server already holds comes out per server: two servers
       // with the same capability rarely hold the same payloads
       return r.attsKnown?.size ? withoutKnown(r.attsKnown, own) : own
@@ -3674,7 +3705,7 @@ export function createEngine(deps: EngineDeps): Engine {
    * token, so an ack without them (the token changed) clears the old ones. */
   const noteGov = (r: RemoteState, raw: unknown) => {
     const g = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined
-    const gov: SyncGov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0 }
+    const gov: SyncGov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0, ...(Number(g?.bytes) > 0 ? { bytes: Number(g?.bytes) } : {}) }
     r.gov = g && (gov.rows || gov.fair || gov.budget) ? gov : undefined
   }
   // Wave 3 preflight counts: the module-level accessor delegates here

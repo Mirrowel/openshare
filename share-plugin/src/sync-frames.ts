@@ -71,14 +71,16 @@ export const withoutKnown = (known: Set<string> | undefined, list: Array<{ items
  *  attachment items ahead of it, in frames of their own budget (one
  *  packed row per frame on the server, however many pictures); any other
  *  gets the message with those payloads left out. Items under the item
- *  cap travel as they are. What one server already holds is taken out
- *  per server afterwards (withoutKnown). */
-export function attachmentChunks(items: unknown[], atts: boolean): Array<{ items: unknown[]; json: string }> {
+ *  cap travel as they are. `mapItem` sees every item first (a picture
+ *  swapped for a smaller copy). What one server already holds is taken
+ *  out per server afterwards (withoutKnown). */
+export function attachmentChunks(items: unknown[], atts: boolean, mapItem?: (item: unknown) => unknown): Array<{ items: unknown[]; json: string }> {
   if (!items.length) return []
+  const shaped = mapItem ? items.map(mapItem) : items
   if (atts) {
     const moved: unknown[] = []
     let any = false
-    for (const raw of items) {
+    for (const raw of shaped) {
       const { item, attachments } = extractAttachments(raw as Parameters<typeof extractAttachments>[0])
       if (attachments.length) any = true
       moved.push(...attachments, item)
@@ -86,7 +88,7 @@ export function attachmentChunks(items: unknown[], atts: boolean): Array<{ items
     if (any) return chunkedFrames(moved, ATT_FRAME_ITEMS, ATT_FRAME_BYTES)
   }
   return chunkedFrames(
-    items.map((it) => stripAttachments(it as Parameters<typeof stripAttachments>[0])),
+    shaped.map((it) => stripAttachments(it as Parameters<typeof stripAttachments>[0])),
     SYNC_FRAME_ITEMS,
     SYNC_FRAME_BYTES,
   )

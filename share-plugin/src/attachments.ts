@@ -35,7 +35,7 @@ const KEEP_MIME = /^(image|text)\/|^(application|chemical)\/(json|[^;]+\+json|xm
 
 /** `data:<mime>;<params>,<payload>`: the payload as base64 whatever its
  *  encoding, and the mime */
-function readDataUrl(url: string): { mime: string; b64: string } | undefined {
+export function readDataUrl(url: string): { mime: string; b64: string } | undefined {
   const comma = url.indexOf(",")
   if (comma < 0) return undefined
   const [mime = "", ...params] = url.slice(5, comma).split(";")

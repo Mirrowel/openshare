@@ -12,7 +12,8 @@
 // Env vars are set and restored around the config block and XDG is
 // redirected there (dist/config.js reads the settings home on load).
 
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -977,6 +978,158 @@ try {
 } catch (e) {
   console.log("FAIL atts block:", String(e.stack || e.message || e))
   failures.push("atts: block crashed")
+}
+
+// ---- pictures re-encoded for the share (dist/images.js) ---------------------
+// The policy runs against an injected encoder here (Node has no image
+// pipeline); the last check runs the real one under Bun.
+try {
+  const check = (name, cond, detail) => {
+    if (cond) console.log(`PASS images: ${name}`)
+    else {
+      console.log(`FAIL images: ${name}${detail ? ` - ${detail}` : ""}`)
+      failures.push(`images: ${name}`)
+    }
+  }
+  const { ImageShrinker, payloadKey, SHRINK_MIN_BYTES, SHRINK_KEEP_UNDER } = await import(pathToFileURL(join(here(".."), "dist", "images.js")).href)
+  const { attachmentChunks } = await import(pathToFileURL(join(here(".."), "dist", "sync-frames.js")).href)
+  const { createHash } = await import("node:crypto")
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const noise = (n, seed) => {
+    let x = seed >>> 0 || 1
+    const b = Buffer.alloc(n)
+    for (let i = 0; i < n; i++) {
+      x = (x * 1664525 + 1013904223) >>> 0
+      b[i] = x >>> 24
+    }
+    return b
+  }
+  // a picture of `bytes` whose ninth byte tells the fake encoder what to answer:
+  // 1 = a third of the size, 2 = nine tenths (not enough gain), 3 = throw
+  const pic = (tag, bytes = 300_000) => Buffer.concat([pngSig, Buffer.from([tag]), noise(bytes - 9, tag * 7919 + 13)]).toString("base64")
+  const dataUrl = (b64, mime = "image/png") => `data:${mime};base64,${b64}`
+  const itemWith = (where, b64) => {
+    const data = { id: `m_${where}`, type: "user", time: { created: 1 }, text: "shots" }
+    if (where === "url") data.files = [{ name: "a.png", mime: "image/png", url: dataUrl(b64), source: { type: "inline" }, bytes: 300_000 }]
+    if (where === "data") data.files = [{ filename: "b.png", mime: "image/png", data: b64, source: { type: "inline" } }]
+    if (where === "atts") data.content = [{ type: "tool", id: "t1", state: { status: "completed", attachments: [{ type: "file", mime: "image/jpeg", url: dataUrl(b64), filename: "c.jpg" }] } }]
+    if (where === "block") data.content = [{ type: "tool", id: "t2", state: { content: [{ type: "file", mime: "image/png", uri: dataUrl(b64), name: "d.png" }] } }]
+    return { type: "message", sessionID: "ses_img", data }
+  }
+  const plain = { ...itemWith("url", pic(1)), type: "session", data: { id: "ses_img", title: "t" } }
+  const bare = new ImageShrinker(undefined, true, undefined)
+  check("without an image pipeline nothing is re-encoded", bare.active === false && bare.pending([itemWith("url", pic(1))]).length === 0 && bare.apply([itemWith("url", pic(1))])[0].data.files[0].url === dataUrl(pic(1)))
+  check("the switch turns it off with a pipeline present", new ImageShrinker(undefined, false, async () => new Uint8Array(1)).active === false)
+  check("a payload's key is the hash of what it travels as", payloadKey(pic(1)) === payloadKey(pic(1)) && payloadKey(pic(1)) !== payloadKey(pic(2)) && payloadKey(pic(1)) === createHash("sha256").update(pic(1)).digest("hex"))
+  const calls = []
+  const fake = async (raw) => {
+    calls.push(raw[8])
+    if (raw[8] === 3) throw new Error("encoder failed")
+    return raw.subarray(0, Math.floor(raw.length * (raw[8] === 1 ? 0.3 : 0.9)))
+  }
+  const dir = mkdtempSync(join(tmpdir(), "osh-images-"))
+  const sh = new ImageShrinker(dir, true, fake)
+  const small = pic(1, SHRINK_MIN_BYTES - 2000)
+  const notPicture = noise(400_000, 99).toString("base64")
+  const items = [itemWith("url", small), itemWith("data", notPicture), itemWith("atts", pic(1)), itemWith("block", pic(2)), itemWith("url", pic(3)), itemWith("block", pic(1)), itemWith("data", pic(1)), itemWith("url", pic(1))]
+  const pending = sh.pending(items)
+  check("a picture counts from 250 KB, once per identical payload; other bytes are looked at by their signature later", pending.length === 4 && !pending.some((p) => p.b64 === small) && pending.filter((p) => p.b64 === pic(1)).length === 1, `${pending.length} pending`)
+  await sh.ensure(pending)
+  check("encoded: the three pictures only; kept when a quarter smaller is saved, the original otherwise and on an error", calls.length === 3 && calls.sort().join() === "1,2,3", `${calls.length} calls`)
+  const out = sh.apply(items)
+  const expectedSmaller = Buffer.concat([pngSig, Buffer.from([1]), noise(300_000 - 9, 7919 + 13)]).subarray(0, 90_000).toString("base64")
+  const kept = (i) => out[i] === items[i]
+  check("a frame without a smaller copy anywhere comes back as the very same array", sh.apply([plain]).constructor === Array && bare.apply(items) === items && new ImageShrinker(dir, true, fake).apply([plain, itemWith("url", small)])[0] === plain)
+  check("only the pictures with a smaller copy are swapped; the others keep their object", kept(0) && kept(1) && kept(3) && kept(4) && !kept(2) && !kept(5) && !kept(6) && !kept(7), `${out.filter((o, i) => o !== items[i]).length} swapped`)
+  check("a prompt's data URL picture becomes a WebP data URL with its size", out[7].data.files[0].url === dataUrl(expectedSmaller, "image/webp") && out[7].data.files[0].mime === "image/webp" && out[7].data.files[0].bytes === 90_000 && out[7].data.files[0].name === "a.png" && out[7].data.files[0].source.type === "inline" && out[0].data.files[0].url === dataUrl(small))
+  check("a tool's read picture and a v2 file block follow, and the text of the message stays", out[2].data.content[0].state.attachments[0].url === dataUrl(expectedSmaller, "image/webp") && out[2].data.content[0].state.attachments[0].mime === "image/webp" && out[2].data.content[0].state.attachments[0].filename === "c.jpg" && out[5].data.content[0].state.content[0].uri === dataUrl(expectedSmaller, "image/webp") && out[5].data.content[0].state.content[0].mime === "image/webp" && out[5].data.content[0].state.content[0].name === "d.png" && out[5].data.text === "shots" && items[5].data.content[0].state.content[0].mime === "image/png")
+  check("a v1 inline file part follows: its base64, mime and nothing else", out[6].data.files[0].data === expectedSmaller && out[6].data.files[0].mime === "image/webp" && out[6].data.files[0].filename === "b.png" && Object.keys(out[6].data.files[0]).sort().join() === "data,filename,mime,source")
+  check("...a picture that would not lose a quarter travels as it was", out[3].data.content[0].state.content[0].uri === dataUrl(pic(2)) && out[3].data.content[0].state.content[0].mime === "image/png")
+  check("...one whose encoding failed", out[4].data.files[0].url === dataUrl(pic(3)) && out[4].data.files[0].mime === "image/png")
+  check("...and bytes that are not a picture", out[1].data.files[0].data === notPicture && out[1].data.files[0].mime === "image/png")  // through the frame shaper: a picture that shrinks under the item cap
+  // stays inline; one still past it ships as the smaller copy, under that
+  // copy's hash
+  const huge = pic(1, 1_300_000)
+  const hugeSmaller = Buffer.concat([pngSig, Buffer.from([1]), noise(1_300_000 - 9, 7919 + 13)]).subarray(0, 390_000)
+  const toolWith = (n) => ({ type: "message", sessionID: "ses_img", data: { id: `m_over_${n}`, type: "user", time: { created: 2 }, text: "big", content: [{ type: "tool", id: "t9", state: { attachments: Array.from({ length: n }, (_, i) => ({ type: "file", mime: "image/png", url: dataUrl(huge), filename: `e${i}.png` })) } }] } })
+  const shape = (item) => attachmentChunks([item], true, (it) => sh.apply([it])[0]).flatMap((f) => f.items)
+  await sh.ensure(sh.pending([toolWith(4)]))
+  const inline = shape(toolWith(1))
+  check("a message that was over the item cap only because of its picture fits inline once the picture is smaller", inline.length === 1 && inline[0].type === "message" && inline[0].data.content[0].state.attachments[0].url === dataUrl(hugeSmaller.toString("base64"), "image/webp"), `${inline.length} items`)
+  const shipped = shape(toolWith(4))
+  const atts = shipped.filter((it) => it.type === "attachment")
+  const sentBytes = Buffer.from(atts[0]?.data.data ?? "", "base64")
+  check("one still past the cap ships its pictures as the smaller copies: one payload however many show it, under that copy's hash", atts.length === 1 && sentBytes.equals(hugeSmaller) && atts[0].data.hash === createHash("sha256").update(sentBytes).digest("hex") && atts[0].data.mime === "image/webp" && shipped.find((it) => it.type === "message").data.content[0].state.attachments.every((a) => a.url === `media:${atts[0].data.hash}`), `${atts.length} payloads, ${sentBytes.length} bytes`)
+  const again = new ImageShrinker(dir, true, fake)
+  check("the verdicts live on disk: a new run knows them and encodes nothing again", again.pending(items).length === 0 && again.apply([itemWith("atts", pic(1))])[0].data.content[0].state.attachments[0].url === dataUrl(expectedSmaller, "image/webp") && existsSync(join(dir, "images", payloadKey(pic(1)) + ".webp")) && existsSync(join(dir, "images", payloadKey(pic(2)) + ".keep")) && existsSync(join(dir, "images", payloadKey(notPicture) + ".keep")))
+  // animation is left alone: an animated PNG (an `acTL` chunk) and an
+  // animated WebP (`ANIM`) are never handed to the encoder
+  const chunk = (type, data) => Buffer.concat([Buffer.from([data.length >>> 24, (data.length >>> 16) & 255, (data.length >>> 8) & 255, data.length & 255]), Buffer.from(type, "latin1"), data, Buffer.from([1, 2, 3, 4])])
+  const riff = (chunks) => Buffer.concat([Buffer.from("RIFF", "latin1"), Buffer.from([0, 0, 0, 0]), Buffer.from("WEBP", "latin1"), ...chunks])
+  const riffChunk = (type, data) => Buffer.concat([Buffer.from(type, "latin1"), Buffer.from([data.length & 255, (data.length >>> 8) & 255, (data.length >>> 16) & 255, (data.length >>> 24) & 255]), data, ...(data.length & 1 ? [Buffer.from([0])] : [])])
+  const stillWebp = riff([riffChunk("VP8 ", noise(300_000, 5))])
+  const movingWebp = riff([riffChunk("VP8X", Buffer.alloc(10)), riffChunk("ANIM", Buffer.alloc(6)), riffChunk("ANMF", noise(300_000, 6))])
+  const movingPng = Buffer.concat([pngSig, chunk("IHDR", Buffer.alloc(13)), chunk("acTL", Buffer.alloc(8)), chunk("IDAT", noise(300_000, 7))])
+  const anim = new ImageShrinker(mkdtempSync(join(tmpdir(), "osh-images-")), true, async (raw) => raw.subarray(0, 90_000))
+  const animCalls = []
+  anim.encode = async (raw) => (animCalls.push(raw.length), raw.subarray(0, 90_000))
+  const moving = [itemWith("url", stillWebp.toString("base64")), itemWith("url", movingWebp.toString("base64")), itemWith("url", movingPng.toString("base64"))]
+  await anim.ensure(anim.pending(moving))
+  check("a still WebP is encoded; an animated WebP and an animated PNG are not", animCalls.length === 1 && animCalls[0] === stillWebp.length, `${animCalls.length} calls`)
+  const animOut = anim.apply(moving)
+  check("...and only the still one is swapped", animOut[0] !== moving[0] && animOut[1] === moving[1] && animOut[2] === moving[2] && existsSync(join(anim.dir, "images", payloadKey(movingPng.toString("base64")) + ".keep")))
+  // a verdict file that is not whole is not trusted, and never throws
+  const tornKey = payloadKey(pic(1, 400_000))
+  writeFileSync(join(anim.dir, "images", tornKey + ".webp"), Buffer.from([1, 0, 0, 0, 7, 7, 7]))
+  const tornItem = itemWith("url", pic(1, 400_000))
+  check("a copy on disk that is not whole reads as no verdict: the original travels, nothing throws, and it is encoded again", anim.apply([tornItem])[0] === tornItem && anim.pending([tornItem]).length === 1, "")
+  await anim.ensure(anim.pending([tornItem]))
+  check("...and the fresh copy replaces the torn one", anim.apply([tornItem])[0] !== tornItem && readFileSync(join(anim.dir, "images", tornKey + ".webp")).readUInt32LE(0) === 90_000, "")
+  // a config reload to another spool root: verdicts persist under the new one
+  const secondRoot = mkdtempSync(join(tmpdir(), "osh-images-"))
+  const reloaded = new ImageShrinker(anim.dir, true, fake)
+  reloaded.configure(secondRoot, true)
+  const fresh = itemWith("url", pic(4, 300_000))
+  const reloadCalls = []
+  reloaded.encode = async (raw) => (reloadCalls.push(raw.length), raw.subarray(0, 90_000))
+  await reloaded.ensure(reloaded.pending([fresh]))
+  check("after a spool root change the verdict is written under the new root", existsSync(join(secondRoot, "images", payloadKey(pic(4, 300_000)) + ".webp")) && reloadCalls.length === 1, `${reloadCalls.length} calls`)
+  rmSync(anim.dir, { recursive: true, force: true })
+  rmSync(secondRoot, { recursive: true, force: true })
+  // the real pipeline, under Bun: a 6400 x 4000 PNG is made from the
+  // site's screenshot, run through the shrinker, and read back
+  const BUN_CHECK = `
+const { ImageShrinker } = await import(process.env.OSH_IMAGES_MODULE)
+const { readFileSync, mkdtempSync, rmSync } = await import("node:fs")
+const { tmpdir } = await import("node:os")
+const { join } = await import("node:path")
+const src = readFileSync(process.env.OSH_HERO)
+const big = new Uint8Array(await new Bun.Image(src).resize(6400, 4000).png().bytes())
+const item = { type: "message", sessionID: "s", data: { id: "m", type: "user", time: { created: 1 }, text: "t", files: [{ name: "a.png", mime: "image/png", url: "data:image/png;base64," + Buffer.from(big).toString("base64"), source: { type: "inline" } }] } }
+const dir = mkdtempSync(join(tmpdir(), "osh-images-bun-"))
+const sh = new ImageShrinker(dir, true)
+const t0 = performance.now()
+await sh.ensure(sh.pending([item]))
+const out = sh.apply([item])[0]
+const url = out.data.files[0].url
+const bytes = Buffer.from(url.split(",")[1], "base64")
+const meta = await new Bun.Image(bytes).metadata()
+rmSync(dir, { recursive: true, force: true })
+console.log(JSON.stringify({ active: sh.active, src: big.length, out: bytes.length, mime: url.slice(5, url.indexOf(";")), width: meta.width, height: meta.height, format: meta.format, swapped: out !== item, ms: Math.round(performance.now() - t0) }))
+process.exit(0)
+`
+  const hero = join(here("../.."), "website", "assets", "hero-classic.png")
+  const bun = spawnSync("bun", ["-e", BUN_CHECK], { encoding: "utf8", timeout: 90000, shell: false, env: { ...process.env, OSH_IMAGES_MODULE: pathToFileURL(join(here(".."), "dist", "images.js")).href, OSH_HERO: hero } })
+  let real = {}
+  try {
+    real = JSON.parse(bun.stdout.trim().split("\n").at(-1) ?? "{}")
+  } catch {}
+  check("under Bun the real pipeline shrinks a screenshot to WebP of the same size", bun.status === 0 && real.active === true && real.out <= real.src * SHRINK_KEEP_UNDER && real.mime === "image/webp" && real.width === 6400 && real.height === 4000 && real.format === "webp" && real.swapped === true, `${bun.status}: ${bun.stdout.trim().slice(-300)}${bun.stderr.trim().slice(-300)}`)
+  console.log(`    (real pipeline: a ${Math.round((real.src ?? 0) / 1024)} KB PNG became ${Math.round((real.out ?? 0) / 1024)} KB WebP in ${real.ms} ms)`)
+  rmSync(dir, { recursive: true, force: true })
+} catch (e) {
+  console.log("FAIL images block:", String(e.stack || e.message || e))
+  failures.push("images: block crashed")
 }
 
 if (checks === 0) failures.push("no checks ran")

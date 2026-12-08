@@ -166,7 +166,7 @@ queue, spool or wire:
   middle tier: TTL + read auth for every share sent there), per-server
   **admin panel** — users, tokens, codes, shares, purge —, test,
   remove), **Config** (every general key in one place: connection
-  (worker URL, create token, config set), sharing (mode, sync mode + watched/unwatched intervals, live hints + rate, cadence, TTL,
+  (worker URL, create token, config set), sharing (mode, sync mode + watched/unwatched intervals, live hints + rate, picture shrinking, cadence, TTL,
   model label, redaction patterns, meta labels), read-auth defaults,
   advanced plumbing (spool, url file + format, stderr ladder), plus the
   config-file tools (write target, source map)), Interface (one

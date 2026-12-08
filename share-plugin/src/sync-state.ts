@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
-export type SyncGov = { rows: number; fair: number; n: number; budget: number }
+export type SyncGov = { rows: number; fair: number; n: number; budget: number; bytes?: number }
 
 export type SyncServerState = {
   url: string
@@ -90,6 +90,7 @@ const fmtDur = (ms: number): string => {
 const fmtClock = (ms: number) => new Date(ms).toISOString().slice(11, 16)
 const fmtNum = (n: number) => n.toLocaleString("en-US")
 const fmtFactor = (f: number) => (f < 10 ? f.toFixed(1) : String(Math.round(f)))
+const fmtBytes = (n: number) => (n >= 1_048_576 ? `${(n / 1_048_576).toFixed(n >= 10_485_760 ? 0 : 1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`)
 
 /** The one sync line for a server: what happens next and when. */
 export function syncLine(s: SyncServerState, now: number): string {
@@ -119,6 +120,7 @@ export function serverLines(s: SyncServerState, now: number): ChipLine[] {
   out.push({ text: syncLine(s, now), tone: s.paused ? "warning" : held || s.pace > 1.01 ? "blue" : undefined })
   if (s.watched && s.hintMs) out.push({ text: "live hints on" })
   if (s.pace > 1.01 && !held) out.push({ text: `server load x${fmtFactor(s.pace)} - sync stretched`, tone: "blue" })
+  if (s.gov?.bytes) out.push({ text: `this share on the server: ${fmtBytes(s.gov.bytes)}`, tone: "muted" })
   if (s.gov) out.push({ text: `server ${fmtNum(s.gov.rows)} / ${fmtNum(s.gov.fair)} rows today - ${s.gov.n} active share${s.gov.n === 1 ? "" : "s"} - budget ${Math.round(s.gov.budget / 1000)}k` })
   return out
 }

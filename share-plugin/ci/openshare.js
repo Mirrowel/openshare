@@ -59,6 +59,7 @@ var DEFAULTS = {
   unwatchedDebounceMs: 240000,
   hints: true,
   hintMs: 500,
+  shrinkImages: true,
   completedDelayMs: 5000,
   modelLabel: "$Provider/$Model",
   ttlHours: 90 * 24,
@@ -117,6 +118,7 @@ function configSourceMap(pluginDir, env = process.env) {
     unwatchedDebounceMs: env.OPENSHARE_UNWATCHED_DEBOUNCE_MS,
     hints: env.OPENSHARE_HINTS,
     hintMs: env.OPENSHARE_HINT_MS,
+    shrinkImages: env.OPENSHARE_SHRINK_IMAGES,
     syncMode: env.OPENSHARE_SYNC_MODE,
     completedDelayMs: env.OPENSHARE_COMPLETED_DELAY_MS,
     modelLabel: env.OPENSHARE_MODEL_LABEL,
@@ -442,6 +444,10 @@ function loadConfig(pluginDir, options) {
     cfg.hintMs = num(env.OPENSHARE_HINT_MS, cfg.hintMs);
   if (typeof cfg.hints !== "boolean")
     cfg.hints = !/^(0|off|false|no)$/i.test(String(cfg.hints).trim());
+  if (env.OPENSHARE_SHRINK_IMAGES !== undefined)
+    cfg.shrinkImages = !/^(0|off|false|no)$/i.test(env.OPENSHARE_SHRINK_IMAGES.trim());
+  if (typeof cfg.shrinkImages !== "boolean")
+    cfg.shrinkImages = !/^(0|off|false|no)$/i.test(String(cfg.shrinkImages).trim());
   cfg.hintMs = Math.max(250, Math.floor(cfg.hintMs));
   if (cfg.syncMode !== "turn")
     cfg.syncMode = "live";
@@ -606,10 +612,10 @@ function resolveShareMode(cfg, input) {
 }
 
 // src/core.ts
-import { appendFileSync, existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { appendFileSync, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, renameSync as renameSync2, rmSync, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
 import { homedir } from "node:os";
-import { createHash as createHash2, randomBytes } from "node:crypto";
-import { isAbsolute, join as join2 } from "node:path";
+import { createHash as createHash3, randomBytes } from "node:crypto";
+import { isAbsolute, join as join3 } from "node:path";
 
 // src/share-settings.ts
 function pairFrom(tier) {
@@ -1353,13 +1359,14 @@ var withoutKnown = (known, list) => {
     return kept.length ? [{ items: kept, json: JSON.stringify(kept) }] : [];
   });
 };
-function attachmentChunks(items, atts) {
+function attachmentChunks(items, atts, mapItem) {
   if (!items.length)
     return [];
+  const shaped = mapItem ? items.map(mapItem) : items;
   if (atts) {
     const moved = [];
     let any = false;
-    for (const raw of items) {
+    for (const raw of shaped) {
       const { item, attachments } = extractAttachments(raw);
       if (attachments.length)
         any = true;
@@ -1368,7 +1375,7 @@ function attachmentChunks(items, atts) {
     if (any)
       return chunkedFrames(moved, ATT_FRAME_ITEMS, ATT_FRAME_BYTES);
   }
-  return chunkedFrames(items.map((it) => stripAttachments(it)), SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES);
+  return chunkedFrames(shaped.map((it) => stripAttachments(it)), SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES);
 }
 
 // src/binding-queue.ts
@@ -1815,6 +1822,276 @@ function normalizeWireTools(tools) {
   return out;
 }
 
+// src/images.ts
+import { createHash as createHash2 } from "node:crypto";
+import { existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+var SHRINK_MIN_BYTES = 250000;
+var SHRINK_KEEP_UNDER = 0.75;
+var SHRINK_QUALITY = 80;
+var CONCURRENCY = 4;
+var CACHE_MAX = 4000;
+var MIN_B64 = Math.ceil(SHRINK_MIN_BYTES * 4 / 3);
+function animatedPng(raw) {
+  for (let at = 8;at + 8 <= raw.length; ) {
+    const type = raw.toString("latin1", at + 4, at + 8);
+    if (type === "acTL")
+      return true;
+    if (type === "IDAT" || type === "IEND")
+      return false;
+    at += 12 + raw.readUInt32BE(at);
+  }
+  return false;
+}
+function animatedWebp(raw) {
+  for (let at = 12;at + 8 <= raw.length; ) {
+    const type = raw.toString("latin1", at, at + 4);
+    if (type === "ANIM" || type === "ANMF")
+      return true;
+    const size = raw.readUInt32LE(at + 4);
+    at += 8 + size + (size & 1);
+  }
+  return false;
+}
+function pictureMime(raw) {
+  if (raw.length >= 12 && raw[0] === 137 && raw[1] === 80 && raw[2] === 78 && raw[3] === 71)
+    return animatedPng(raw) ? undefined : "image/png";
+  if (raw.length >= 3 && raw[0] === 255 && raw[1] === 216 && raw[2] === 255)
+    return "image/jpeg";
+  if (raw.length >= 12 && raw.toString("latin1", 0, 4) === "RIFF" && raw.toString("latin1", 8, 12) === "WEBP")
+    return animatedWebp(raw) ? undefined : "image/webp";
+  return;
+}
+var dataUrl = (s) => `data:${s.mime};base64,${s.b64}`;
+function picturePlaces(item) {
+  const out = [];
+  if (item?.type !== "message" || item.del || !item.data || typeof item.data !== "object")
+    return out;
+  const data = item.data;
+  if (Array.isArray(data.files)) {
+    for (const file of data.files) {
+      if (!file || typeof file !== "object")
+        continue;
+      let payload;
+      if (typeof file.url === "string" && file.url.startsWith("data:"))
+        payload = readDataUrl(file.url);
+      else if ((file.source === undefined || file.source?.type === "inline") && typeof file.data === "string")
+        payload = { mime: typeof file.mime === "string" ? file.mime : "", b64: file.data };
+      if (!payload)
+        continue;
+      out.push({
+        payload,
+        write: (s) => {
+          if (typeof file.url === "string")
+            file.url = dataUrl(s);
+          else
+            file.data = s.b64;
+          file.mime = s.mime;
+          if (typeof file.bytes === "number")
+            file.bytes = s.bytes;
+        }
+      });
+    }
+  }
+  if (Array.isArray(data.content)) {
+    for (const part of data.content) {
+      const state = part?.type === "tool" && part.state && typeof part.state === "object" ? part.state : undefined;
+      if (!state)
+        continue;
+      if (Array.isArray(state.attachments)) {
+        for (const att of state.attachments) {
+          if (!(typeof att?.url === "string" && att.url.startsWith("data:")))
+            continue;
+          const payload = readDataUrl(att.url);
+          if (!payload)
+            continue;
+          out.push({
+            payload,
+            write: (s) => {
+              att.url = dataUrl(s);
+              if (typeof att.mime === "string")
+                att.mime = s.mime;
+            }
+          });
+        }
+      }
+      if (Array.isArray(state.content)) {
+        for (const block of state.content) {
+          if (!(block?.type === "file" && typeof block.uri === "string" && block.uri.startsWith("data:")))
+            continue;
+          const payload = readDataUrl(block.uri);
+          if (!payload)
+            continue;
+          out.push({
+            payload,
+            write: (s) => {
+              block.uri = dataUrl(s);
+              block.mime = s.mime;
+            }
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+var bunEncoder = (() => {
+  const Image = globalThis.Bun?.Image;
+  if (typeof Image !== "function")
+    return;
+  return async (raw) => new Uint8Array(await new Image(raw, { maxPixels: 64000000 }).webp({ quality: SHRINK_QUALITY }).bytes());
+})();
+var payloadKey = (b64) => createHash2("sha256").update(b64).digest("hex");
+
+class ImageShrinker {
+  dir;
+  enabled;
+  encode;
+  cache = new Map;
+  dirReady = false;
+  constructor(dir, enabled, encode = bunEncoder) {
+    this.dir = dir;
+    this.enabled = enabled;
+    this.encode = encode;
+  }
+  get active() {
+    return this.enabled && !!this.encode;
+  }
+  configure(dir, enabled) {
+    if (dir !== this.dir) {
+      this.dirReady = false;
+      this.cache.clear();
+    }
+    this.dir = dir;
+    this.enabled = enabled;
+  }
+  fileOf(key) {
+    if (!this.dir)
+      return;
+    const webp = join2(this.dir, "images", key + ".webp");
+    if (existsSync2(webp))
+      return webp;
+    const keep = join2(this.dir, "images", key + ".keep");
+    return existsSync2(keep) ? keep : undefined;
+  }
+  known(key) {
+    return this.cache.has(key) || this.smaller(key) !== undefined;
+  }
+  smaller(key) {
+    const hit = this.cache.get(key);
+    if (hit !== undefined)
+      return hit;
+    const file = this.fileOf(key);
+    if (!file)
+      return;
+    if (file.endsWith(".keep")) {
+      this.cache.set(key, null);
+      return null;
+    }
+    try {
+      const stored = readFileSync2(file);
+      if (stored.length < 4 || stored.readUInt32LE(0) !== stored.length - 4)
+        return;
+      const s = bytesToSmaller(stored.subarray(4));
+      this.cache.set(key, s);
+      return s;
+    } catch {
+      return;
+    }
+  }
+  remember(key, s) {
+    if (this.cache.size >= CACHE_MAX)
+      this.cache.clear();
+    this.cache.set(key, s);
+    if (!this.dir)
+      return;
+    try {
+      const dir = join2(this.dir, "images");
+      if (!this.dirReady) {
+        mkdirSync(dir, { recursive: true });
+        this.dirReady = true;
+      }
+      const file = join2(dir, key + (s ? ".webp" : ".keep"));
+      if (s) {
+        const bytes = Buffer.from(s.b64, "base64");
+        const stored = Buffer.alloc(4 + bytes.length);
+        stored.writeUInt32LE(bytes.length, 0);
+        bytes.copy(stored, 4);
+        writeFileSync2(file + ".part", stored);
+      } else
+        writeFileSync2(file + ".part", "");
+      renameSync(file + ".part", file);
+    } catch {}
+  }
+  pending(items) {
+    const out = [];
+    if (!this.active)
+      return out;
+    const seen = new Set;
+    for (const it of items) {
+      for (const { payload } of picturePlaces(it)) {
+        if (payload.b64.length < MIN_B64)
+          continue;
+        const key = payloadKey(payload.b64);
+        if (seen.has(key) || this.known(key))
+          continue;
+        seen.add(key);
+        out.push({ ...payload, key });
+      }
+    }
+    return out;
+  }
+  async ensure(list) {
+    const queue = [...list];
+    const work = async () => {
+      for (let p = queue.shift();p; p = queue.shift()) {
+        let s = null;
+        try {
+          const raw = Buffer.from(p.b64, "base64");
+          const out = pictureMime(raw) && this.encode ? await this.encode(raw) : undefined;
+          if (out && out.length <= raw.length * SHRINK_KEEP_UNDER)
+            s = bytesToSmaller(Buffer.from(out));
+        } catch {
+          s = null;
+        }
+        this.remember(p.key, s);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, work));
+  }
+  apply(items) {
+    if (!this.active)
+      return items;
+    let changed = false;
+    const out = items.map((it) => {
+      const spots = picturePlaces(it);
+      if (!spots.length)
+        return it;
+      const swaps = [];
+      for (const [i, { payload }] of spots.entries()) {
+        if (payload.b64.length < MIN_B64)
+          continue;
+        const s = this.smaller(payloadKey(payload.b64));
+        if (!s)
+          continue;
+        swaps.push((places2) => places2[i].write(s));
+      }
+      if (!swaps.length)
+        return it;
+      changed = true;
+      const clone = structuredClone(it);
+      const places = picturePlaces(clone);
+      for (const swap of swaps)
+        swap(places);
+      return clone;
+    });
+    return changed ? out : items;
+  }
+}
+function bytesToSmaller(bytes) {
+  return { mime: "image/webp", b64: bytes.toString("base64"), hash: createHash2("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+}
+
 // src/core.ts
 var FRAME_STRIKES = 3;
 var NO_PACE = { factor: 1, liveMaxMs: Infinity, unwatchedMaxMs: Infinity, hintMaxMs: Infinity, hintMs: 0 };
@@ -1932,7 +2209,7 @@ function createEngine(deps) {
   };
   if (process.env.OPENSHARE_DEBUG_FILE) {
     try {
-      writeFileSync2(process.env.OPENSHARE_DEBUG_FILE, JSON.stringify({
+      writeFileSync3(process.env.OPENSHARE_DEBUG_FILE, JSON.stringify({
         mode,
         directory: deps.directory,
         worktree: deps.worktree,
@@ -2027,7 +2304,7 @@ function createEngine(deps) {
         return;
       let doc = {};
       try {
-        doc = JSON.parse(readFileSync2(home, "utf8"));
+        doc = JSON.parse(readFileSync3(home, "utf8"));
         if (!doc || typeof doc !== "object")
           doc = {};
       } catch {}
@@ -2043,7 +2320,7 @@ function createEngine(deps) {
         logStatus(`${url}: adopted shareMode from the server config set`);
       }
       if (dirty)
-        writeFileSync2(home, JSON.stringify(doc, null, 2) + `
+        writeFileSync3(home, JSON.stringify(doc, null, 2) + `
 `);
     } catch {}
   };
@@ -2236,8 +2513,10 @@ function createEngine(deps) {
   const attsUrls = new Set;
   const wsUrl = (url) => url.replace(/^http/, "ws");
   let spoolRoot = spoolDirFor(cfg);
+  const shrinker = new ImageShrinker(spoolRoot, cfg.shrinkImages !== false);
+  const shrinkOne = (item) => shrinker.apply([item])[0];
   try {
-    mkdirSync(spoolRoot, { recursive: true });
+    mkdirSync2(spoolRoot, { recursive: true });
   } catch {}
   const sessions = new Map;
   const childToParent = new Map;
@@ -2296,6 +2575,7 @@ function createEngine(deps) {
     if (resolved?.url) {
       cfg = next;
       spoolRoot = spoolDirFor(cfg);
+      shrinker.configure(spoolRoot, cfg.shrinkImages !== false);
       const before = new Set(targets.map((t) => t.url));
       targets = resolveTargets();
       liveTargets = targets.map((t) => t.url);
@@ -2523,14 +2803,14 @@ function createEngine(deps) {
       h = (h << 5) + h + url.charCodeAt(i) >>> 0;
     return h.toString(16).padStart(8, "0");
   };
-  const metaPath = (st, url) => join2(spoolRoot, `${st.sid}.${h8(url)}.meta.json`);
-  const queuePath = (st, url) => join2(spoolRoot, `${st.sid}.${h8(url)}.queue.jsonl`);
-  const legacyMetaPath = (st) => join2(spoolRoot, `${st.sid}.meta.json`);
-  const legacyQueuePath = (st) => join2(spoolRoot, `${st.sid}.queue.jsonl`);
+  const metaPath = (st, url) => join3(spoolRoot, `${st.sid}.${h8(url)}.meta.json`);
+  const queuePath = (st, url) => join3(spoolRoot, `${st.sid}.${h8(url)}.queue.jsonl`);
+  const legacyMetaPath = (st) => join3(spoolRoot, `${st.sid}.meta.json`);
+  const legacyQueuePath = (st) => join3(spoolRoot, `${st.sid}.queue.jsonl`);
   const spoolSave = (st, r) => {
     try {
-      writeFileSync2(metaPath(st, r.url), JSON.stringify({ shareId: r.shareId, secret: r.secret, ackedRev: r.ackedRev, sid: st.sid, url: r.url }));
-      writeFileSync2(queuePath(st, r.url), r.pending.map((f) => f.wire ?? JSON.stringify(f)).join(`
+      writeFileSync3(metaPath(st, r.url), JSON.stringify({ shareId: r.shareId, secret: r.secret, ackedRev: r.ackedRev, sid: st.sid, url: r.url }));
+      writeFileSync3(queuePath(st, r.url), r.pending.map((f) => f.wire ?? JSON.stringify(f)).join(`
 `) + (r.pending.length ? `
 ` : ""));
       rmSync(legacyMetaPath(st), { force: true });
@@ -2559,7 +2839,7 @@ function createEngine(deps) {
   };
   const spoolLoad = (st, r) => {
     try {
-      const meta = JSON.parse(readFileSync2(metaPath(st, r.url), "utf8"));
+      const meta = JSON.parse(readFileSync3(metaPath(st, r.url), "utf8"));
       if (!r.shareId && meta.shareId) {
         r.shareId = meta.shareId;
         r.secret = meta.secret;
@@ -2573,7 +2853,7 @@ function createEngine(deps) {
       return m ? Number(m[1]) : undefined;
     };
     try {
-      for (const line of readFileSync2(queuePath(st, r.url) + ".rejected", "utf8").split(`
+      for (const line of readFileSync3(queuePath(st, r.url) + ".rejected", "utf8").split(`
 `)) {
         if (!line.trim())
           continue;
@@ -2588,9 +2868,9 @@ function createEngine(deps) {
       r.rejected = setAsideLines.size;
     } catch {}
     try {
-      if (existsSync2(queuePath(st, r.url))) {
+      if (existsSync3(queuePath(st, r.url))) {
         const disk = [];
-        for (const line of readFileSync2(queuePath(st, r.url), "utf8").split(`
+        for (const line of readFileSync3(queuePath(st, r.url), "utf8").split(`
 `)) {
           if (!line.trim())
             continue;
@@ -2621,13 +2901,13 @@ function createEngine(deps) {
     } catch {}
     if (!r.shareId && targets[0]?.url === r.url) {
       try {
-        const meta = JSON.parse(readFileSync2(legacyMetaPath(st), "utf8"));
+        const meta = JSON.parse(readFileSync3(legacyMetaPath(st), "utf8"));
         if (meta.shareId && !r.shareId) {
           r.shareId = meta.shareId;
           r.secret = meta.secret;
           r.ackedRev = meta.ackedRev ?? 0;
-          if (existsSync2(legacyQueuePath(st))) {
-            r.pending = readFileSync2(legacyQueuePath(st), "utf8").split(`
+          if (existsSync3(legacyQueuePath(st))) {
+            r.pending = readFileSync3(legacyQueuePath(st), "utf8").split(`
 `).filter((l) => l.trim()).map((l) => JSON.parse(l));
           }
           log(`migrated legacy spool for ${st.sid.slice(0, 18)} onto ${r.url}`);
@@ -2747,8 +3027,8 @@ function createEngine(deps) {
     const path = queuePath(st, r.url) + ".rejected";
     const line = f.wire ?? JSON.stringify(f);
     try {
-      if (existsSync2(path) && statSync2(path).size + line.length > 32 * 1024 * 1024)
-        writeFileSync2(path, "");
+      if (existsSync3(path) && statSync2(path).size + line.length > 32 * 1024 * 1024)
+        writeFileSync3(path, "");
       appendFileSync(path, line + `
 `);
     } catch {
@@ -2769,7 +3049,7 @@ function createEngine(deps) {
     if (wantAnnounce())
       log(`live: ${url}`);
     if (mode === "all" && cfg.urlFile !== URL_FILE_NONE) {
-      const file = cfg.urlFile ? isAbsolute(cfg.urlFile) ? cfg.urlFile : join2(deps.directory ?? process.cwd(), cfg.urlFile) : join2(deps.directory ?? process.cwd(), "openshare.urls.txt");
+      const file = cfg.urlFile ? isAbsolute(cfg.urlFile) ? cfg.urlFile : join3(deps.directory ?? process.cwd(), cfg.urlFile) : join3(deps.directory ?? process.cwd(), "openshare.urls.txt");
       try {
         const line = cfg.urlFileFormat === "json" ? JSON.stringify({
           id: r.shareId,
@@ -3688,7 +3968,7 @@ function createEngine(deps) {
         out.push(f);
         continue;
       }
-      const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true));
+      const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true, shrinkOne));
       if (!own.length)
         out.push({ items: [], status: f.status, seq: ++nextSeq });
       for (const [ci, c] of own.entries()) {
@@ -3742,6 +4022,25 @@ function createEngine(deps) {
   const flush = (st, force = false) => {
     if (st.closed)
       return;
+    if (shrinker.active) {
+      if (st.shrinking) {
+        st.shrinkForce = st.shrinkForce || force;
+        return st.shrinking;
+      }
+      const pending = shrinker.pending(st.queue.values());
+      if (pending.length) {
+        st.shrinkForce = force;
+        const again = () => {
+          const forced = st.shrinkForce;
+          st.shrinking = undefined;
+          st.shrinkForce = false;
+          return flush(st, forced);
+        };
+        const run = shrinker.ensure(pending).then(again, again);
+        st.shrinking = run;
+        return run;
+      }
+    }
     const f = frameFrom(st);
     if (!f)
       return;
@@ -3749,7 +4048,7 @@ function createEngine(deps) {
     const forRemote = (atts, r) => {
       let own = variants.get(atts);
       if (!own)
-        variants.set(atts, own = attachmentChunks(f.items, atts));
+        variants.set(atts, own = attachmentChunks(f.items, atts, shrinkOne));
       return r.attsKnown?.size ? withoutKnown(r.attsKnown, own) : own;
     };
     let httpWork;
@@ -4062,7 +4361,7 @@ function createEngine(deps) {
     try {
       const data = entry.item.data;
       const hashed = entry.item.type === "session" && data?.time ? { ...entry.item, data: { ...data, time: { ...data.time, updated: undefined } } } : entry.item;
-      h = createHash2("sha256").update(JSON.stringify(hashed)).digest("hex");
+      h = createHash3("sha256").update(JSON.stringify(hashed)).digest("hex");
     } catch {
       h = "";
     }
@@ -4328,7 +4627,7 @@ function createEngine(deps) {
     }
   };
   const SYNC_STATE_MS = 200;
-  const syncStatePath = (st) => join2(spoolRoot, `${st.sid}.sync-state.json`);
+  const syncStatePath = (st) => join3(spoolRoot, `${st.sid}.sync-state.json`);
   const syncStateBody = (st) => {
     const servers = [...st.remotes.values()].map((r) => {
       const event = eventInterval(st, r);
@@ -4369,10 +4668,10 @@ function createEngine(deps) {
     if (body === st.lastSyncState)
       return;
     try {
-      mkdirSync(spoolRoot, { recursive: true });
+      mkdirSync2(spoolRoot, { recursive: true });
       const path = syncStatePath(st);
-      writeFileSync2(`${path}.tmp`, JSON.stringify({ ...JSON.parse(body), at: Date.now() }));
-      renameSync(`${path}.tmp`, path);
+      writeFileSync3(`${path}.tmp`, JSON.stringify({ ...JSON.parse(body), at: Date.now() }));
+      renameSync2(`${path}.tmp`, path);
       st.lastSyncState = body;
     } catch (e) {
       if (!st.syncStateWarned) {
@@ -4400,7 +4699,7 @@ function createEngine(deps) {
   };
   const noteGov = (r, raw) => {
     const g = raw && typeof raw === "object" ? raw : undefined;
-    const gov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0 };
+    const gov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0, ...Number(g?.bytes) > 0 ? { bytes: Number(g?.bytes) } : {} };
     r.gov = g && (gov.rows || gov.fair || gov.budget) ? gov : undefined;
   };
   statsProvider = (sid) => {
@@ -4740,7 +5039,7 @@ function createEngine(deps) {
   const DURABLE_FLUSH_MS = 500;
   const DURABLE_STAMPS_MAX = 3000;
   const UTILITY_AGENTS = new Set(["title", "compaction", "summary", "project-copy-name"]);
-  const hashId = (text) => createHash2("sha256").update(text).digest("hex").slice(0, 12);
+  const hashId = (text) => createHash3("sha256").update(text).digest("hex").slice(0, 12);
   const touchLru = (map, sid, evicted) => {
     const value = map.get(sid);
     if (value !== undefined) {
@@ -4762,7 +5061,7 @@ function createEngine(deps) {
     if (st && !st.closed)
       enqueue(st, entry);
   };
-  const durablePath = (sid) => join2(spoolRoot, `requests-${sid}.json`);
+  const durablePath = (sid) => join3(spoolRoot, `requests-${sid}.json`);
   const dropDurable = (sid) => {
     durable.delete(sid);
     durableLoaded.delete(sid);
@@ -4780,7 +5079,7 @@ function createEngine(deps) {
     durableLoaded.add(sid);
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync2(durablePath(sid), "utf8"));
+      parsed = JSON.parse(readFileSync3(durablePath(sid), "utf8"));
     } catch {
       return;
     }
@@ -4822,9 +5121,9 @@ function createEngine(deps) {
       versions[type] = { keys: state.keys, data: Object.fromEntries(state.data) };
     const path = durablePath(sid);
     try {
-      mkdirSync(spoolRoot, { recursive: true });
-      writeFileSync2(`${path}.tmp`, JSON.stringify({ v: 1, stamps: Object.fromEntries(durable.get(sid) ?? []), versions }));
-      renameSync(`${path}.tmp`, path);
+      mkdirSync2(spoolRoot, { recursive: true });
+      writeFileSync3(`${path}.tmp`, JSON.stringify({ v: 1, stamps: Object.fromEntries(durable.get(sid) ?? []), versions }));
+      renameSync2(`${path}.tmp`, path);
     } catch (e) {
       logError("request store write failed", e?.message || e);
     }
@@ -6003,8 +6302,8 @@ function createEngine(deps) {
 }
 
 // src/v2-server.ts
-import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
-import { join as join3 } from "node:path";
+import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
+import { join as join4 } from "node:path";
 var NEWEST_PAGE = 50;
 function adaptSessionClient(session, message, directory) {
   if (!session)
@@ -6118,9 +6417,9 @@ function resolveV2ShareMode(options) {
     return explicit;
   try {
     const root = packageRoot(moduleDir());
-    const pkgPath = join3(root, "package.json");
-    if (existsSync3(pkgPath)) {
-      const pkg = JSON.parse(readFileSync3(pkgPath, "utf8"));
+    const pkgPath = join4(root, "package.json");
+    if (existsSync4(pkgPath)) {
+      const pkg = JSON.parse(readFileSync4(pkgPath, "utf8"));
       const declared = pkg["oc-plugin"];
       if (Array.isArray(declared) && declared.includes("tui"))
         return "manual";

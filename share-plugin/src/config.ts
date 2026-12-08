@@ -100,6 +100,10 @@ export type ShareConfig = {
    * cadence only. */
   hints: boolean
   hintMs: number
+  /** Pictures past 250 KB are re-encoded as WebP for the share when that
+   *  makes them at least a quarter smaller (images.ts). Off = every
+   *  picture travels as the host stored it. */
+  shrinkImages: boolean
   completedDelayMs: number
   modelLabel: string
   /** Default share lifetime in HOURS (Wave 3; default 2160 = 90d).
@@ -154,6 +158,7 @@ export const DEFAULTS: ShareConfig = {
   unwatchedDebounceMs: 240000,
   hints: true,
   hintMs: 500,
+  shrinkImages: true,
   // opencode's idle IS authoritative turn end (busy is held through steps,
   // tool runs and permission waits), so the flip needs only enough grace
   // to cover an automation's gap before the next prompt. Uniform across
@@ -275,6 +280,7 @@ export function configSourceMap(pluginDir: string, env: NodeJS.ProcessEnv = proc
     unwatchedDebounceMs: env.OPENSHARE_UNWATCHED_DEBOUNCE_MS,
     hints: env.OPENSHARE_HINTS,
     hintMs: env.OPENSHARE_HINT_MS,
+    shrinkImages: env.OPENSHARE_SHRINK_IMAGES,
     syncMode: env.OPENSHARE_SYNC_MODE,
     completedDelayMs: env.OPENSHARE_COMPLETED_DELAY_MS,
     modelLabel: env.OPENSHARE_MODEL_LABEL,
@@ -662,6 +668,8 @@ export function loadConfig(pluginDir: string, options?: Record<string, unknown>)
   if (env.OPENSHARE_HINTS !== undefined) cfg.hints = !/^(0|off|false|no)$/i.test(env.OPENSHARE_HINTS.trim())
   if (env.OPENSHARE_HINT_MS) cfg.hintMs = num(env.OPENSHARE_HINT_MS, cfg.hintMs)
   if (typeof cfg.hints !== "boolean") cfg.hints = !/^(0|off|false|no)$/i.test(String(cfg.hints).trim())
+  if (env.OPENSHARE_SHRINK_IMAGES !== undefined) cfg.shrinkImages = !/^(0|off|false|no)$/i.test(env.OPENSHARE_SHRINK_IMAGES.trim())
+  if (typeof cfg.shrinkImages !== "boolean") cfg.shrinkImages = !/^(0|off|false|no)$/i.test(String(cfg.shrinkImages).trim())
   cfg.hintMs = Math.max(250, Math.floor(cfg.hintMs))
   // the enum may arrive from any layer as a wrong value: back to the bundle default
   if (cfg.syncMode !== "turn") cfg.syncMode = "live"
