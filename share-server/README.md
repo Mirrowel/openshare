@@ -101,6 +101,14 @@ npm run test:server-auth     # the auth suite against bun
 npm run test:server-enroll   # the engine enrollment lifecycle against bun
 ```
 
+Sessions another tool started under the shared one (Magic Context's
+dreamer and historian sessions, which plugins before 2026-11-30 synced)
+are refused like on the worker: a frame's record of one lands nothing on
+every write, and what a share stored is dropped once, on the plugin's
+attach or its next write (the `shares.pruned` and `shares.dropped`
+columns; a share never read since the index shipped builds its index
+first).
+
 `share-worker/worker.js` remains the reference implementation; this
 server mirrors its protocol deliberately (a shared module would force a
 re-verification of the production worker's bundling — the identical

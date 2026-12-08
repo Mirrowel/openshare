@@ -123,6 +123,41 @@ export function tasksOf(tuple) {
   return Array.isArray(tuple?.[6]) ? tuple[6] : []
 }
 
+/** The children a session's index says its task calls spawned. */
+export function namedChildren(tuples) {
+  const out = new Set()
+  for (const t of tuples) for (const [, child] of tasksOf(t)) if (typeof child === "string" && child) out.add(child)
+  return out
+}
+
+/** The title prefix Magic Context gives the sessions it starts. */
+export const EXTERNAL_TITLE = "magic-context-"
+const EXTERNAL_AGENTS = ["historian", "smart-note-compiler"]
+
+/** Whether a session record is one another tool started under the shared
+ *  session. Magic Context's dreamer, historian and note-compiler sessions
+ *  carry the shared session as their parent, but no task call of the
+ *  conversation spawned them, so they are no part of the share; a plugin
+ *  before the task-named-children rule (2026-11-30) synced them anyway.
+ *  Known by the title that tool gives every session it starts (so a kind
+ *  it adds later is covered) or by one of its agent names. `named` holds
+ *  the children the share's task calls spawned: a session a call names
+ *  is a subagent whatever it is called, and a session without a parent
+ *  is never touched. */
+export function isExternalSession(data, named) {
+  if (!data || typeof data !== "object") return false
+  const id = data.id
+  if (typeof id !== "string" || !id || named.has(id)) return false
+  if (typeof data.parentID !== "string" || !data.parentID) return false
+  if (typeof data.title === "string" && data.title.startsWith(EXTERNAL_TITLE)) return true
+  const agent = typeof data.agent === "string" ? data.agent : ""
+  return agent.startsWith("dreamer") || EXTERNAL_AGENTS.includes(agent)
+}
+
+/** Version of that rule: a share is passed once per version, so a rule
+ *  that ever widens runs again over old shares. */
+export const PRUNE_VERSION = 1
+
 export const byCreated = (a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
 
 /** A message's stored size is folded into the index only once it drifts

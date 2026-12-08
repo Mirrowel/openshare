@@ -37,6 +37,10 @@
 //                     tuples and IX_TUPLES markers, so no row grows with
 //                     a long session
 //   i:session/...    skeleton items, one key each, unchanged
+//   live.pruned      the external-session prune (pruneSessions) ran on
+//                     this share under rule version PRUNE_VERSION
+//   live.dropped     the sessions it dropped, remembered so a frame that
+//                     names one again lands nothing
 //
 // Bodies live in compressed blocks (tools/block-codec.mjs): a block is
 // a JSON array of [id, rev, item], so 256 KB of transcript text is about
@@ -69,7 +73,7 @@
 // as objects, rows as {items, h}) reads the same way until
 // `convertRows` rewrites it, on the plugin's next attach or first write.
 
-import { byCreated, tupleOf, INDEX_SCHEMA } from "../tools/share-index.mjs"
+import { byCreated, tupleOf, INDEX_SCHEMA, namedChildren, isExternalSession, PRUNE_VERSION } from "../tools/share-index.mjs"
 import { packBlock, unpackBlock, compressBytes, decompressBytes } from "../tools/block-codec.mjs"
 import { decodeBase64 } from "../tools/attachment-type.mjs"
 
@@ -203,6 +207,8 @@ export function forkLive(live) {
     ix: { ...(live.ix ?? {}) },
     ixD: { ...(live.ixD ?? {}) },
     sv: { ...(live.sv ?? {}) },
+    // remembered drops are edited in place too
+    ...(live.dropped ? { dropped: { ...live.dropped } } : {}),
     epoch: live.epoch ?? crypto.randomUUID(),
   }
 }
@@ -1476,6 +1482,261 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     if (Object.keys(rest).length) live.winTuples[sid] = rest
     else delete live.winTuples[sid]
     bump(live, sid)
+  }
+  return rows
+}
+
+/** Dropped sessions remembered on the content row, at most: past it the
+ *  oldest are forgotten. Their records are still refused frame by frame;
+ *  only a messages-only replay of one can land again (hidden in the
+ *  viewer, as it was before). */
+const DROPPED_MAX = 2000
+
+/**
+ * Drop the sessions another tool started under the shared one (Magic
+ * Context's; `isExternalSession` in share-index.mjs) with everything of
+ * theirs: frozen rows, index buckets, window state, skeleton rows, and
+ * their summary and private facts on the control row. Nothing a reader
+ * could reach changes: the viewer lists a child only when a task call
+ * spawned it. So no rev moves and nothing is broadcast.
+ *
+ * Two passes in one. (1) The frame's own session records (`pending`):
+ * one that is external is dropped at once, on every write, so a plugin
+ * older than the task-named-children rule (2026-11-30) cannot put one
+ * back. (2) What the share already stores: once per rule version
+ * (`PRUNE_VERSION`), at most `budget.left` sessions per call; the rest
+ * wait and set `budget.deferred`. A dropped session is remembered
+ * (`live.dropped`): a frame that names it again lands nothing. With
+ * `mark` false and nothing left to drop nothing is written either (the
+ * plugin-attach pass): the next write marks the share for free.
+ * `root` is the share's own session, never a candidate; `named` the
+ * children the frame's own task calls name, by parent; `linked` the
+ * sessions whose prompt the frame carries with the plugin's back-link
+ * stamp (a real subagent on shares older than the call stamp). Returns
+ * the rows written, the sessions dropped (which the frame's own items
+ * must be cleared of), whether this call marked the share, and
+ * `complete` when the stored pass ran to its end.
+ */
+export async function pruneSessions(storage, live, io, budget = newBudget(), { mark = true, pending = [], root, named, linked } = {}) {
+  const out = { rows: 0, dropped: [], marked: false, complete: false }
+  // the share's own session is never a candidate: shared on purpose,
+  // whatever it is
+  const own = (sid) => sid !== root
+  // `named`: parent -> the children the FRAME's own task calls name. The
+  // frame's messages are not stored yet when this runs, so without them
+  // a call and the child it spawned, arriving together, would read as
+  // unrelated. `linked`: sessions whose prompt the frame carries with
+  // the plugin's back-link stamp
+  const frameNamed = (parent) => named?.get(parent) ?? NO_CHILDREN
+  const frameLinked = linked ?? NO_CHILDREN
+  const flagged = live.pruned === PRUNE_VERSION
+  // a record is a candidate by parent and kind alone; whether a call
+  // names it is read afterwards, from its parent's index
+  const kind = (d) => isExternalSession(d, NO_CHILDREN)
+  const fresh = pending.filter((d) => kind(d) && own(d.id) && !Object.hasOwn(live.dropped ?? {}, d.id))
+  if (flagged && !fresh.length) return out
+  // a session's record is the authority on its parent, title and agent
+  const sessions = new Map()
+  for (const d of fresh) sessions.set(d.id, d)
+  if (!flagged) {
+    await scan(storage, "i:session/", (page) => {
+      for (const v of page.values()) {
+        const it = rowItem(v)
+        // a deleted session's record is no candidate (Bun parity)
+        if (v?.d === 1) continue
+        if (it?.type === "session" && it.data && typeof it.data.id === "string" && !sessions.has(it.data.id)) sessions.set(it.data.id, it.data)
+      }
+    })
+  }
+  const namedIn = new Map() // parent -> the children its task calls name
+  const gone = live.dropped ?? {} // sessions an earlier pass dropped
+  const verdict = new Map() // candidate -> "drop" | "keep"
+  for (const [sid, d] of sessions) {
+    if (!kind(d) || !own(sid) || Object.hasOwn(gone, sid)) continue
+    if (Object.hasOwn(gone, d.parentID)) {
+      // a dropped session's children follow it, whatever it called: its
+      // record is gone, and with it their line to the shared session
+      verdict.set(sid, "drop")
+      continue
+    }
+    if (!namedIn.has(d.parentID)) namedIn.set(d.parentID, new Set([...frameNamed(d.parentID), ...namedChildren((await sessionIndex(storage, live, d.parentID)).tuples)]))
+    verdict.set(sid, namedIn.get(d.parentID).has(sid) || frameLinked.has(sid) || (await backLinked(storage, live, sid)) ? "keep" : "drop")
+  }
+  // a parent this pass drops takes the children of the tool's kind with it
+  for (let again = true; again; ) {
+    again = false
+    for (const [sid, d] of sessions) {
+      if (verdict.get(sid) !== "keep" || verdict.get(d.parentID) !== "drop") continue
+      verdict.set(sid, "drop")
+      again = true
+    }
+  }
+  const freshIds = new Set(fresh.map((d) => d.id))
+  const pendingExt = []
+  const storedExt = []
+  for (const [sid, v] of verdict) {
+    if (v !== "drop") continue
+    // the frame's own cost no row work and are never left for a step
+    ;(freshIds.has(sid) ? pendingExt : storedExt).push(sid)
+  }
+  const now = pendingExt.concat(storedExt.slice(0, Math.max(0, budget.left)))
+  const storedLeft = storedExt.length - (now.length - pendingExt.length)
+  // `complete`: the stored pass ran to its end, so a caller that writes
+  // the content row anyway may set the mark for free
+  out.complete = !flagged && storedLeft === 0
+  if (storedLeft > 0) budget.deferred = true
+  if (mark && out.complete && !flagged) {
+    live.pruned = PRUNE_VERSION
+    out.marked = true
+  }
+  if (!now.length) return out
+  budget.left -= now.length - pendingExt.length
+  // legacy v1 part rows are listed once per pass (one call on a share
+  // that has none), never per message
+  const partKeys = await listKeys(storage, "i:part/")
+  out.rows = await dropSessions(storage, live, io, now, partKeys)
+  out.dropped = now
+  return out
+}
+
+/** Whether a prompt of a stored session carries the plugin's back-link
+ *  stamp (`metadata.toolCallID`): shares older than the call stamp name
+ *  a real subagent this way only (the viewer's own fallback for them,
+ *  over every prompt). Only the blocks holding its prompts are read. */
+async function backLinked(storage, live, sid) {
+  const idx = await sessionIndex(storage, live, sid)
+  // bounded: a subagent's stamp sits on the prompts its calls paired,
+  // and no session of the tool has anything near this many
+  const prompts = idx.tuples.filter((x) => x[3] === "user").slice(0, 64)
+  if (!prompts.length) return false
+  const { items } = await bodiesFor(storage, live, sid, prompts, idx)
+  return items.some((it) => typeof it?.data?.metadata?.toolCallID === "string")
+}
+
+/** Sessions remembered as dropped that a frame takes back. A session
+ *  comes back only through its own parent: the frame's record of it,
+ *  with a parent that stays and a task call of that parent naming it
+ *  (this frame's, or one already stored); a call of the frame for a
+ *  session whose record it does not carry (the stored record then names
+ *  the parent); or a prompt of the session's own with the back-link
+ *  stamp, again under a parent that stays. `named` is parent ->
+ *  children (the frame's calls), `linked` the sessions whose stamped
+ *  prompts the frame carries, `pending` the frame's session records.
+ *  Clears them from `live.dropped` and returns them: the caller lets
+ *  their items land and writes the content row. */
+export async function takeBackSessions(storage, live, named, linked, pending) {
+  const out = []
+  const dropped = live.dropped ?? {}
+  const stays = (sid) => typeof sid === "string" && !!sid && !Object.hasOwn(dropped, sid)
+  const storedParent = async (child) => rowItem(await storage.get("i:session/" + child))?.data?.parentID
+  for (const d of pending ?? []) {
+    const child = d?.id
+    if (typeof child !== "string" || !Object.hasOwn(dropped, child) || !stays(d.parentID)) continue
+    const callers = new Set([...(named?.get(d.parentID) ?? []), ...namedChildren((await sessionIndex(storage, live, d.parentID)).tuples)])
+    if (!callers.has(child)) continue
+    delete dropped[child]
+    out.push(child)
+  }
+  for (const [caller, children] of named ?? []) {
+    // a dropped session's calls say nothing
+    if (!stays(caller)) continue
+    for (const child of children) {
+      if (typeof child !== "string" || !Object.hasOwn(dropped, child)) continue
+      if ((pending ?? []).some((d) => d?.id === child)) continue
+      if ((await storedParent(child)) !== caller) continue
+      delete dropped[child]
+      out.push(child)
+    }
+  }
+  for (const sid of linked ?? []) {
+    if (typeof sid !== "string" || !Object.hasOwn(dropped, sid)) continue
+    const record = (pending ?? []).find((d) => d?.id === sid)
+    if (!stays(record ? record.parentID : await storedParent(sid))) continue
+    delete dropped[sid]
+    out.push(sid)
+  }
+  return out
+}
+const NO_CHILDREN = new Set()
+
+/** Remove the sessions `sids` from the share: every row of theirs is
+ *  deleted in this transaction (nothing sealed is loaded), and the
+ *  control row loses their summary and private facts. Returns the rows
+ *  written. */
+async function dropSessions(storage, live, io, sids, partKeys) {
+  const keys = []
+  const maybe = []
+  const messageIds = new Set()
+  live.dropped ??= {}
+  for (const sid of sids) {
+    // its message ids from the index alone (buckets and window, no frozen
+    // row): their media references go, and legacy v1 part rows with them.
+    // A part key is `i:part/<message id>/<part id>`: its owner is exact
+    // only when neither id holds a slash, so such ids keep their rows
+    const ids = (await sessionIndex(storage, live, sid)).tuples.map((t) => t[0])
+    for (const id of ids) {
+      delete live.mrefs?.[id]
+      if (!id.includes("/")) messageIds.add(id)
+    }
+    // rows and buckets are listed on the content row, committed with them
+    for (const e of rowsOf(live, sid) ?? []) keys.push(segKey(sid, e[0]))
+    for (let b = 0, n = live.ix?.[sid] ?? 0; b < n; b++) keys.push(ixKey(sid, b))
+    maybe.push("i:session/" + sid, "i:model/" + sid, "i:session_diff/" + sid)
+    keys.push(...(await listKeys(storage, `i:system_prompt/${sid}/`)), ...(await listKeys(storage, `i:tools/${sid}/`)))
+    for (const [id, m] of Object.entries(live.winMeta)) {
+      if (m?.[0] !== sid) continue
+      delete live.win[id]
+      delete live.winMeta[id]
+      delete live.mrefs?.[id]
+    }
+    for (const [id, m] of Object.entries(live.winDel)) if (m?.sid === sid) delete live.winDel[id]
+    delete live.winTuples?.[sid]
+    delete live.open?.[sid]
+    delete live.rows?.[sid]
+    delete live.ix?.[sid]
+    delete live.ixD?.[sid]
+    delete live.sv?.[sid]
+    delete live.nextRow?.[sid]
+    delete live.summaries?.[sid]
+    if (Array.isArray(live.gc)) live.gc = live.gc.filter((k) => !k.startsWith(`m:${sid}:`))
+    live.dropped[sid] = 1
+  }
+  // the part rows, one pass over the listed keys
+  for (const k of partKeys) {
+    const rest = k.slice(7)
+    const slash = rest.indexOf("/")
+    // a remainder holding a slash may belong to a longer message id
+    if (slash < 0 || rest.indexOf("/", slash + 1) >= 0) continue
+    if (messageIds.has(rest.slice(0, slash))) keys.push(k)
+  }
+  // readers' index copies are keyed on the epoch: one change retires them all
+  live.epoch = crypto.randomUUID()
+  const gone = Object.keys(live.dropped)
+  for (const k of gone.slice(0, Math.max(0, gone.length - DROPPED_MAX))) delete live.dropped[k]
+  // a skeleton row the share never held is not deleted: a delete counts
+  // as a write whether or not anything goes (these three are small, so
+  // they are looked up; a frozen row is never loaded for this)
+  const held = await getMany(storage, [...new Set(maybe)])
+  const dead = [...new Set(keys)].concat(maybe.filter((k) => held.has(k)))
+  if (dead.length) await io.delete(dead)
+  let rows = dead.length
+  // the control row has writers off this chain: only these sessions'
+  // entries go, on the row as it is now
+  const meta = await storage.get("meta")
+  let touched = false
+  for (const sid of sids) {
+    if (meta?.summaries && Object.hasOwn(meta.summaries, sid)) {
+      delete meta.summaries[sid]
+      touched = true
+    }
+    if (meta?.private && Object.hasOwn(meta.private, sid)) {
+      delete meta.private[sid]
+      touched = true
+    }
+  }
+  if (touched) {
+    await io.put("meta", meta)
+    rows++
   }
   return rows
 }

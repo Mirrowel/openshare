@@ -480,6 +480,32 @@ logic; `worker.js` the frame chain around it):
   on disk, reported on the chip) instead of replaying it. Every other
   refusal is a standing state with its own handling: gone, paused,
   frozen, quota, fair share.
+- **Sessions another tool started.** A child session belongs to a share
+  only when a task call of the conversation spawned it. Magic Context's
+  dreamer, historian and note-compiler sessions carry the shared session
+  as their parent, but no call spawned them; plugins before 2026-11-30
+  synced them anyway. The server takes none of them: a frame's record of
+  one is refused on every write, and what an older plugin stored is
+  dropped once per share, when the plugin attaches or on the next write
+  (each with its rows, index, session, model and diff items and its
+  summary, about four rows a session; a payload sent for it in the
+  same frame goes with it). A dropped session is remembered, so a
+  replay of it lands nothing. A session some task call of the share
+  spawned is a subagent and never touched, whatever its title or agent,
+  and whoever made the call (a subagent's own subagent included): a
+  call counts from the same frame as the child's record, and a call
+  that arrives later takes the session back (its record can reach the
+  server one frame before its call), so long as the call is its own
+  parent's. Shares older than the call
+  stamp are judged by the child's prompts carrying the plugin's
+  back-link stamp instead, as the viewer judges them, and such a stamp
+  takes a session back too. A dropped session takes the children of
+  the tool's kind with it, whatever it called, and neither is the
+  share's own session a candidate.
+  The pass knows the tool by kind: session titles starting with
+  `magic-context-`, agents named `dreamer*`, `historian` or
+  `smart-note-compiler`. A child no call names of any other kind (say,
+  a subagent of a turn that was later reverted) stays as it was.
 - **Ids are keys.** Message and session ids become keys of plain-object
   maps on the content row, so a name that collides with
   `Object.prototype` (`constructor`, `__proto__`, ...) is refused with

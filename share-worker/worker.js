@@ -192,8 +192,8 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { LAYOUT, ROW_FORMAT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, convertRows, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget, storeAttachments, gcAttachments, readAttachment, readAttix, referencedHashes, BadAttachment, storedBytes, ATT_SNAPSHOT_MAX_CHARS, ATT_HASH_RE, ATT_MAX_B64 } from "./store.mjs"
-import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
+import { LAYOUT, ROW_FORMAT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, convertRows, pruneSessions, takeBackSessions, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget, storeAttachments, gcAttachments, readAttachment, readAttix, referencedHashes, BadAttachment, storedBytes, ATT_SNAPSHOT_MAX_CHARS, ATT_HASH_RE, ATT_MAX_B64 } from "./store.mjs"
+import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, PRUNE_VERSION, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
 import { fitItem } from "../tools/fit-item.mjs"
 import { attachmentResponse, encodeBase64 } from "../tools/attachment-type.mjs"
@@ -2811,11 +2811,56 @@ export class ShareDO {
     const stored = await this.state.storage.get("live")
     const current = stored && stored.layout === LAYOUT ? stored : control
     const shown = () => displayStatus({ paused: control.paused, status: current.status })
+    // a session the share dropped (another tool's, see pruneSessions)
+    // lands nothing again, whatever item of it a plugin re-sends
+    const dropped = stored?.dropped
+    const droppedSome = !!dropped && Object.keys(dropped).length > 0
+    // a frame whose items all belong to dropped sessions is no probe: it
+    // is answered as a frame that landed nothing, and its chunk is retired
+    // ...unless this frame may take the session back (below, inside the
+    // transaction): a task call of a session that stays may name it, or
+    // a prompt of its own may carry the plugin's back-link stamp. Its
+    // record can arrive one frame before its call (a plugin flushing
+    // between the two), so the items must get through to be judged
+    const maybe = new Set()
+    if (droppedSome) {
+      const final = new Map()
+      for (const raw of body.data ?? []) {
+        if (raw?.type !== "message" || typeof raw?.data?.id !== "string") continue
+        if (raw.del) final.delete(raw.data.id)
+        else final.set(raw.data.id, raw)
+      }
+      // the record of a remembered session may bring it back (a stored
+      // call of its parent): whatever the frame carries of it gets through
+      for (const raw of body.data ?? []) {
+        if (raw?.type === "session" && typeof raw?.data?.id === "string" && Object.hasOwn(dropped, raw.data.id)) maybe.add(raw.data.id)
+      }
+      for (const raw of final.values()) {
+        const sid = itemSession(raw) || control.sessionID
+        const stamped = (raw?.data?.type === "user" || raw?.data?.role === "user") && typeof raw?.data?.metadata?.toolCallID === "string"
+        // a dropped session's messages say nothing, but a prompt of its own
+        // with the back-link stamp proves it a subagent
+        if (Object.hasOwn(dropped, sid)) {
+          if (stamped) maybe.add(sid)
+          continue
+        }
+        if (stamped) maybe.add(sid)
+        for (const p of raw?.data?.content ?? []) {
+          if (p?.type !== "tool") continue
+          const child = p.state?.metadata?.sessionID ?? p.state?.metadata?.sessionId ?? p.metadata?.sessionID ?? p.metadata?.sessionId
+          if (typeof child === "string" && child) maybe.add(child)
+        }
+      }
+    }
+    // a session's record always gets through: tiny, and it is what the
+    // decision inside the transaction is made from
+    const allDropped = droppedSome && (body.data ?? []).length > 0 && (body.data ?? []).every((raw) => raw?.type !== "session" && Object.hasOwn(dropped, itemSession(raw)) && !maybe.has(itemSession(raw)))
+    const data = droppedSome ? (body.data ?? []).filter((raw) => raw?.type === "session" || !Object.hasOwn(dropped, itemSession(raw)) || maybe.has(itemSession(raw))) : body.data
     // a PROBE sync (no items, no status) is the parked plugin asking
     // "still paused?": answer as a read. It must not bump rev, write a
     // row, count as plugin contact (that would keep a parked+dead share
     // alive forever) or rebroadcast - the probe repeats every 30s
-    if (!(body.data ?? []).length && !body.status) {
+    if (!(data ?? []).length && !body.status && !allDropped) {
       return [200, { ok: true, rev: current.rev ?? 0, status: shown(), paused: !!control.paused, probe: true, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
     }
     // Wave 3 data-inventory split: pmeta items (machine-local facts:
@@ -2828,7 +2873,7 @@ export class ShareDO {
     const rest = []
     const summaries = control.summaries && typeof control.summaries === "object" ? { ...control.summaries } : {}
     let summariesDirty = false
-    for (const raw of body.data ?? []) {
+    for (const raw of data ?? []) {
       // an attachment is one payload up to the plugin's own cap, sent only
       // to a server that resolves references: it is never clipped
       const it = raw?.type === "attachment" ? raw : fitItem(raw)
@@ -2874,7 +2919,7 @@ export class ShareDO {
         }
       }
     }
-    const privChanged = JSON.stringify(priv) !== JSON.stringify(control.private && typeof control.private === "object" ? control.private : {})
+    let privChanged = JSON.stringify(priv) !== JSON.stringify(control.private && typeof control.private === "object" ? control.private : {})
     // one op per key: last-arrival action, so the broadcast order can
     // never contradict the storage result (a frame holding [tombstone K,
     // upsert K] must leave K live on the viewer too). Messages fold into
@@ -2955,6 +3000,74 @@ export class ShareDO {
       // the frame's own row budget: nothing a viewer sees changes, so
       // the rev stands; what the budget leaves, the steps below finish
       const converted = work.fmt === ROW_FORMAT ? 0 : await convertRows(tx, work, io, budget)
+      // sessions another tool started under the shared one go: what the
+      // share stored while a plugin older than the task-named rule synced
+      // them, once; and the frame's own record of one, every time. Dropped
+      // on the frame's own budget; what the frame carries of them lands
+      // nothing, and their summaries and private facts go with them
+      const pending = []
+      for (const op of skeleton.values()) if (!op.del && op.it?.type === "session" && op.it.data && typeof op.it.data === "object") pending.push(op.it.data)
+      // what the frame's own messages say (they are stored only below):
+      // the children its task calls name, by the session that made the
+      // call (one of them is no candidate whatever its record says), and
+      // the sessions whose prompt carries the plugin's back-link stamp
+      const frameNamed = new Map()
+      const frameLinked = new Set()
+      for (const op of msgs.values()) {
+        if (op.del) continue
+        // a prompt with the back-link stamp proves its session a subagent
+        // even when that session is remembered as dropped
+        if ((op.item?.data?.type === "user" || op.item?.data?.role === "user") && typeof op.item?.data?.metadata?.toolCallID === "string") frameLinked.add(op.sid)
+        // a dropped session's calls say nothing
+        if (Object.hasOwn(work.dropped ?? {}, op.sid)) continue
+        for (const p of op.item?.data?.content ?? []) {
+          if (p?.type !== "tool") continue
+          const child = p.state?.metadata?.sessionID ?? p.state?.metadata?.sessionId ?? p.metadata?.sessionID ?? p.metadata?.sessionId
+          if (typeof child !== "string" || !child) continue
+          if (!frameNamed.has(op.sid)) frameNamed.set(op.sid, new Set())
+          frameNamed.get(op.sid).add(child)
+        }
+      }
+      // a payload of a session goes with it unless a kept message of the
+      // frame still shows it (one payload, one hash)
+      const dropAttsOf = (sid) => {
+        for (const [hash, it] of atts) {
+          if (itemSession(it) !== sid) continue
+          const ref = `media:${hash}`
+          if (![...msgs.values()].some((op) => !op.del && JSON.stringify(op.item).includes(ref))) atts.delete(hash)
+        }
+      }
+      // sessions this frame takes back (a call of their parent, a stamped
+      // prompt of their own) land again. Every other candidate the
+      // up-front filter let through is cleared of the frame here
+      const takenBack = (await takeBackSessions(tx, work, frameNamed, frameLinked, pending)).length > 0
+      for (const [id, op] of msgs) if (Object.hasOwn(work.dropped ?? {}, op.sid)) msgs.delete(id)
+      for (const [shard, op] of skeleton) if (Object.hasOwn(work.dropped ?? {}, itemSession(op.it))) skeleton.delete(shard)
+      for (const sid of Object.keys(work.dropped ?? {})) {
+        dropAttsOf(sid)
+        // what the frame said of a session that stays dropped is no
+        // change: its summary and private facts go with it again
+        delete priv[sid]
+        delete summaries[sid]
+      }
+      const pruned = await pruneSessions(tx, work, io, budget, { pending, root: control.sessionID, named: frameNamed, linked: frameLinked })
+      for (const sid of pruned.dropped) {
+        if (Object.hasOwn(summaries, sid)) {
+          delete summaries[sid]
+          summariesDirty = true
+        }
+        if (Object.hasOwn(priv, sid)) {
+          delete priv[sid]
+          privChanged = true
+        }
+        for (const [id, op] of msgs) if (op.sid === sid) msgs.delete(id)
+        for (const [shard, op] of skeleton) if (itemSession(op.it) === sid) skeleton.delete(shard)
+        dropAttsOf(sid)
+      }
+      // both against the control row: a frame that only spoke of dropped
+      // sessions changed neither, and moves no rev (Bun parity)
+      summariesDirty = JSON.stringify(summaries) !== JSON.stringify(control.summaries && typeof control.summaries === "object" ? control.summaries : {})
+      privChanged = JSON.stringify(priv) !== JSON.stringify(control.private && typeof control.private === "object" ? control.private : {})
       // deletes an earlier step left behind (its object died between two
       // steps) finish first, out of the same block budget
       const drained = await drainDeferred(tx, work, io, budget)
@@ -3032,7 +3145,7 @@ export class ShareDO {
       // a finished debt is a write even when nothing else changed: the
       // cleared flag must reach the content row. A payload stored or swept
       // is a write too, and moves no rev: no page ever listed it
-      const landed = migrating || converted > 0 || content || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
+      const landed = migrating || converted > 0 || pruned.rows > 0 || pruned.marked || pruned.dropped.length > 0 || takenBack || content || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
       // past its fair share with slack, a frame that would write is refused
       // here, on what it would REALLY write (a frame whose items are all
       // stored already costs nothing and must not park the plugin); the
@@ -3111,11 +3224,14 @@ export class ShareDO {
    * the window is over its threshold), BLOCK_BUDGET rows in all across
    * the three, then the content row. Each step is its own transaction, so
    * the object serves other requests in between and a death between
-   * steps loses nothing (the next write drains first). */
+   * steps loses nothing (the next write drains first). A step that finds
+   * nothing to do writes nothing. */
   async finishStep(tx, owed = false) {
     const io = countingIo(tx)
     const work = forkLive((await tx.get("live")) ?? {})
     const budget = newBudget()
+    // the session prune comes first: it loads no row, only deletes
+    const prune = work.pruned === PRUNE_VERSION ? { complete: false } : await pruneSessions(tx, work, io, budget, { mark: false, root: (await tx.get("meta"))?.sessionID })
     if (work.fmt !== ROW_FORMAT) await convertRows(tx, work, io, budget)
     if (!budget.deferred) await drainDeferred(tx, work, io, budget)
     if (!budget.deferred) await sealIfNeeded(tx, work, io, owed, budget)
@@ -3124,24 +3240,30 @@ export class ShareDO {
       await io.delete(work.gc)
       work.gc = []
     }
+    // a step that writes the content row anyway marks the share as passed
+    // for free
+    if (prune.complete && (io.rows || owed || budget.deferred)) work.pruned = PRUNE_VERSION
+    if (!io.rows && !owed && !budget.deferred) return { more: false, rows: 0 }
     const wrote = io.rows + 1
     work.govRows = (work.govRows ?? 0) + wrote
     await io.put("live", work)
     return { more: budget.deferred, rows: wrote }
   }
 
-  /** Bring a share's rows to the block format when the plugin attaches:
-   *  bounded steps until nothing is left (a share's old rows, a few per
-   *  step). No rev moves and nothing is broadcast: readers saw the same
-   *  messages before. The rows count toward the day's budget like any
-   *  write; a share left with more than these steps take converts on
-   *  inside its next write. */
+  /** Bring a share up to date when the plugin attaches: rows from before
+   *  the block format convert, and sessions another tool started under
+   *  the shared one are dropped (the first write marks the share as
+   *  passed). Bounded steps until nothing is left. No rev moves and
+   *  nothing is broadcast: readers saw the same messages before. The
+   *  rows count toward the day's budget like any write; a share left
+   *  with more than these steps take goes on inside its next write. */
   async convertShare() {
     for (let step = 0; step < 64; step++) {
       const cur = await this.state.storage.get("live")
       // a share without a content row (an older layout) becomes this one
       // inside its first write, blocks included
-      if (!cur || cur.layout !== LAYOUT || cur.fmt === ROW_FORMAT) return
+      if (!cur || cur.layout !== LAYOUT) return
+      if (cur.fmt === ROW_FORMAT && cur.pruned === PRUNE_VERSION) return
       const s = await this.state.storage.transaction((tx) => this.finishStep(tx, false))
       if (!s.more) return
     }
@@ -3231,6 +3353,14 @@ function itemKey(item) {
   // request capture items, versioned per session by content hash
   if (t === "system_prompt" || t === "tools") return t + "/" + (item.sessionID ?? d?.sessionID ?? "") + "/" + (d?.id ?? "")
   return
+}
+
+/** The session an item belongs to, by the fields its key is built from.
+ *  "" for an item that names none (prefs, a delete the window places). */
+function itemSession(item) {
+  if (!item || typeof item !== "object") return ""
+  if (item.type === "session" || item.type === "pmeta") return item.sessionID ?? item.data?.id ?? ""
+  return item.sessionID ?? item.data?.sessionID ?? ""
 }
 
 /** Whether a stored item and an incoming one are the same write. A

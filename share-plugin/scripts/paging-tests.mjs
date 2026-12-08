@@ -632,6 +632,146 @@ try {
     await req(W, "DELETE", `/api/share/${AID}`, { body: { secret: AS } })
   }
 
+  // ---- P27 sessions another tool started under the shared one ---------
+  // A plugin older than the task-named-children rule still syncs Magic
+  // Context's dreamer and historian sessions. The server takes none of
+  // them: not from a frame, not from what an earlier frame stored.
+  {
+    const SID = "ses_paging_prune"
+    const NAMED = "ses_paging_kid"
+    const EXT = "ses_paging_mc_dream"
+    const LATE = "ses_paging_mc_late"
+    const ORPHAN = "ses_paging_orphan"
+    const c = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: SID } })
+    const PID = c.json?.id ?? ""
+    const PS = c.json?.secret ?? ""
+    ok("P27 a share is created", c.json?.ok === true && typeof PS === "string", JSON.stringify(c.json).slice(0, 120))
+    const post = (data) => req(W, "POST", `/api/share/${PID}/sync`, { body: { secret: PS, data } })
+    const user = (sid, i) => ({ type: "message", sessionID: sid, data: { id: `msg_${sid}_${i}`, type: "user", time: { created: i }, text: `prompt ${i} of ${sid.slice(-8)}` } })
+    const sk = (type, sid, data) => ({ type, sessionID: sid, data })
+    const call = { type: "tool", id: "call_p27", name: "task", state: { status: "completed", input: { agent: "explore" }, metadata: { sessionID: NAMED } } }
+    const first = await post([
+      sk("session", SID, { id: SID, title: "root", agent: "build", time: { created: 0 } }),
+      { type: "message", sessionID: SID, data: { id: "msg_root_1", type: "assistant", time: { created: 1 }, content: [call] } },
+      sk("session", NAMED, { id: NAMED, parentID: SID, title: "Audit A", agent: "explore", time: { created: 2 } }),
+      sk("model", NAMED, { id: "m" }),
+      user(NAMED, 1),
+      sk("session", EXT, { id: EXT, parentID: SID, title: "magic-context-dream-verify", agent: "dreamer-memory-mapper", time: { created: 3 } }),
+      sk("model", EXT, { id: "m" }),
+      sk("session_diff", EXT, {}),
+      { type: "pmeta", sessionID: EXT, data: { id: EXT, dir: "/dream" } },
+      user(EXT, 1),
+      user(EXT, 2),
+      sk("session", ORPHAN, { id: ORPHAN, parentID: SID, title: "Audit quota price math E", agent: "explore", time: { created: 4 } }),
+      user(ORPHAN, 1),
+    ])
+    ok("P27 a frame that introduces the external session lands", first.status === 200 && first.json?.ok === true && first.json.rev > 0, JSON.stringify(first.json).slice(0, 160))
+    const pageOf = async (sid) => fetch(`${W}/api/share/${PID}/data?paged=1&session=${sid}&budget=bulk`).then((r) => r.json())
+    const boot = await fetch(`${W}/api/share/${PID}/data?paged=1&budget=bulk`).then((r) => r.json())
+    const extPage = await pageOf(EXT)
+    const inIndex = Object.keys(boot.index?.messages ?? {})
+    ok("P27 and the server kept none of it: no page, no index, no session, model or diff item", extPage.total === 0 && (extPage.data ?? []).length === 0 && !inIndex.includes(EXT) && !(boot.index?.skeleton ?? []).some((i) => i.sessionID === EXT), JSON.stringify({ total: extPage.total, sessions: inIndex.length }))
+    const meta = await req(W, "GET", `/api/share/${PID}/meta`, { token: CREATE_TOKEN })
+    ok("P27 its summary and its private facts never reach the meta surface, the others' do", meta.json?.summaries && !meta.json.summaries[EXT] && meta.json.summaries[NAMED]?.title === "Audit A" && meta.json.summaries[ORPHAN] && !(meta.json.private && meta.json.private[EXT]), JSON.stringify(Object.keys(meta.json?.summaries ?? {})).slice(0, 160))
+    const replay = await post([user(EXT, 1), user(EXT, 2), sk("session", EXT, { id: EXT, parentID: SID, title: "magic-context-dream-curate", agent: "dreamer" })])
+    ok("P27 a replay of it lands nothing, moves no rev and is answered as a frame that landed nothing (never a probe: its chunk is retired)", replay.json?.probe !== true && replay.json?.noop === true && replay.json?.rev === first.json.rev && (await pageOf(EXT)).total === 0, JSON.stringify(replay.json).slice(0, 160))
+    // a payload sent for a session the same frame introduces goes with it
+    const hash = (await import("node:crypto")).createHash("sha256").update(Buffer.from("P27 picture for a dropped session")).digest("hex")
+    const withPayload = await post([{ type: "attachment", sessionID: EXT, data: { id: `att_${hash}`, hash, mime: "text/plain", name: "notes.txt", bytes: 33, data: Buffer.from("P27 picture for a dropped session").toString("base64") } }, user(EXT, 3)])
+    const payload = await fetch(`${W}/api/share/${PID}/attachment/${hash}`)
+    ok("P27 a payload sent for the dropped session is not stored", withPayload.status === 200 && payload.status === 404, `${withPayload.status}, payload ${payload.status}`)
+    // a task call and the child it spawned in ONE frame, the child of the
+    // tool's kind (the model asked for its historian agent): a real
+    // subagent, kept
+    const BYCALL = "ses_paging_mc_by_call"
+    const call2 = { type: "tool", id: "call_p27_b", name: "task", state: { status: "completed", input: { agent: "historian" }, metadata: { sessionID: BYCALL } } }
+    const sameFrame = await post([{ type: "message", sessionID: SID, data: { id: "msg_root_2", type: "assistant", time: { created: 9 }, content: [call2] } }, sk("session", BYCALL, { id: BYCALL, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 10 } }), user(BYCALL, 1)])
+    const bootSame = await fetch(`${W}/api/share/${PID}/data?paged=1&budget=bulk`).then((r) => r.json())
+    ok("P27 a task call and the child it spawned, of the tool's kind, in one frame: the child is kept", sameFrame.json?.ok === true && (await pageOf(BYCALL)).total === 1 && Object.keys(bootSame.index?.messages ?? {}).includes(BYCALL) && (bootSame.index?.skeleton ?? []).some((i) => i.sessionID === BYCALL), JSON.stringify({ total: (await pageOf(BYCALL)).total, ack: sameFrame.json }).slice(0, 160))
+    // a session stored before its record looked external (stored by an
+    // older rule, or renamed since): the record that names the tool takes
+    // everything of it back out
+    const stored = await post([sk("session", LATE, { id: LATE, parentID: SID, title: "Dream verify", agent: "explore", time: { created: 5 } }), sk("model", LATE, { id: "m" }), user(LATE, 1), user(LATE, 2)])
+    ok("P27 a session whose record does not name the tool is stored like any other", stored.json?.ok === true && (await pageOf(LATE)).total === 2, JSON.stringify(stored.json).slice(0, 120))
+    const renamed = await post([sk("session", LATE, { id: LATE, parentID: SID, title: "magic-context-dream-verify-broad", agent: "dreamer-memory-mapper", time: { created: 5 } })])
+    const latePage = await pageOf(LATE)
+    const boot2 = await fetch(`${W}/api/share/${PID}/data?paged=1&budget=bulk`).then((r) => r.json())
+    ok("P27 its record naming the tool takes the stored session out whole: messages, index, session and model items", renamed.json?.ok === true && latePage.total === 0 && !Object.keys(boot2.index?.messages ?? {}).includes(LATE) && !(boot2.index?.skeleton ?? []).some((i) => i.sessionID === LATE), JSON.stringify({ total: latePage.total, ack: renamed.json }).slice(0, 160))
+    const meta2 = await req(W, "GET", `/api/share/${PID}/meta`, { token: CREATE_TOKEN })
+    ok("P27 its summary goes with it", meta2.json?.summaries && !meta2.json.summaries[LATE] && meta2.json.summaries[NAMED]?.title === "Audit A", "")
+    const lateReplay = await post([user(LATE, 3)])
+    ok("P27 and a later message of it lands nothing either", lateReplay.json?.probe !== true && lateReplay.json?.noop === true && (await pageOf(LATE)).total === 0, JSON.stringify(lateReplay.json).slice(0, 120))
+    // the record of a real subagent arriving one frame BEFORE the call
+    // that spawned it (a plugin flushing between the two): dropped, and
+    // taken back by the call, so the next backfill lands it again
+    const FIRST = "ses_paging_mc_first"
+    const early = await post([sk("session", FIRST, { id: FIRST, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 11 } })])
+    const bootEarly = await fetch(`${W}/api/share/${PID}/data?paged=1&budget=bulk`).then((r) => r.json())
+    ok("P27 a kind record with no call anywhere is dropped, call or not yet", early.json?.ok === true && (await pageOf(FIRST)).total === 0 && !(bootEarly.index?.skeleton ?? []).some((i) => i.sessionID === FIRST) && (bootEarly.index?.skeleton ?? []).some((i) => i.sessionID === BYCALL), JSON.stringify({ total: (await pageOf(FIRST)).total }))
+    const call3 = { type: "tool", id: "call_p27_c", name: "task", state: { status: "completed", input: { agent: "historian" }, metadata: { sessionID: FIRST } } }
+    const lateCall = await post([{ type: "message", sessionID: SID, data: { id: "msg_root_3", type: "assistant", time: { created: 12 }, content: [call3] } }, sk("session", FIRST, { id: FIRST, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 11 } }), user(FIRST, 1)])
+    ok("P27 the call that names it takes it back: the session lands again like any subagent", lateCall.json?.ok === true && (await pageOf(FIRST)).total === 1, JSON.stringify(lateCall.json).slice(0, 140))
+    // a share older than the call stamp: the child's prompt carries the
+    // plugin's back-link stamp instead, the viewer's own fallback
+    const OLDBACK = "ses_paging_mc_backlink"
+    const prompt = user(OLDBACK, 1)
+    const stamped = await post([sk("session", OLDBACK, { id: OLDBACK, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 13 } }), { ...prompt, data: { ...prompt.data, metadata: { toolCallID: "call_p27_old" } } }])
+    ok("P27 a kind record whose prompt carries the back-link stamp is a subagent too", stamped.json?.ok === true && (await pageOf(OLDBACK)).total === 1, JSON.stringify(stamped.json).slice(0, 140))
+    // one payload shown by a kept message and by a message of the dropped
+    // session, its item for the dropped session last in the frame: the
+    // kept message keeps it
+    const hash2 = (await import("node:crypto")).createHash("sha256").update("P27 shared payload").digest("hex")
+    const b642 = Buffer.from("P27 shared payload").toString("base64")
+    const attFor = (sid) => ({ type: "attachment", sessionID: sid, data: { id: `att_${hash2}`, hash: hash2, mime: "text/plain", name: "shared.txt", bytes: 17, data: b642 } })
+    const file2 = { mime: "text/plain", source: { type: "inline" }, uri: `media:${hash2}`, name: "shared.txt", bytes: 17 }
+    const keptMsg = { type: "message", sessionID: SID, data: { id: "msg_root_shared", type: "user", time: { created: 20 }, text: "a kept message", files: [file2] } }
+    // ...introduced by this very frame, so the decision is the frame's own
+    const NEW = "ses_paging_mc_new"
+    const droppedMsg = { ...user(NEW, 9), data: { ...user(NEW, 9).data, files: [file2] } }
+    const both = await post([attFor(SID), keptMsg, sk("session", NEW, { id: NEW, parentID: SID, title: "magic-context-dream-verify", agent: "dreamer" }), droppedMsg, attFor(NEW)])
+    const sharedPayload = await fetch(`${W}/api/share/${PID}/attachment/${hash2}`)
+    ok("P27 a payload a kept message of the frame shows stays, whatever else the frame dropped", both.json?.ok === true && sharedPayload.status === 200 && (await sharedPayload.text()) === "P27 shared payload" && (await pageOf(NEW)).total === 0, `${both.status}, payload ${sharedPayload.status}`)
+    // the session a call took back keeps taking its messages on later frames
+    const afterTake = await post([user(FIRST, 2)])
+    ok("P27 a taken-back session is remembered as a subagent from then on", afterTake.json?.ok === true && afterTake.json?.noop !== true && (await pageOf(FIRST)).total === 2, JSON.stringify(afterTake.json).slice(0, 140))
+    // a call of a session that is not the parent takes nothing back
+    const strayCall = { type: "tool", id: "call_p27_stray", name: "task", state: { status: "completed", metadata: { sessionID: EXT } } }
+    const stray = await post([{ type: "message", sessionID: ORPHAN, data: { id: "msg_orphan_call", type: "assistant", time: { created: 21 }, content: [strayCall] } }, user(EXT, 5)])
+    ok("P27 a call of another session does not take a dropped one back", stray.json?.ok === true && (await pageOf(EXT)).total === 0, JSON.stringify(stray.json).slice(0, 140))
+    // ...a prompt of its own with the back-link stamp does
+    const BACK2 = "ses_paging_mc_back2"
+    const alone = await post([sk("session", BACK2, { id: BACK2, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 22 } })])
+    const latePrompt = user(BACK2, 1)
+    const stampedMsg = { ...latePrompt, data: { ...latePrompt.data, metadata: { toolCallID: "call_p27_late" } } }
+    const stampAlone = await post([stampedMsg])
+    ok("P27 a stamped prompt alone, with no record to say whose child it is, takes nothing back", alone.json?.ok === true && stampAlone.json?.probe !== true && stampAlone.json?.noop === true && (await pageOf(BACK2)).total === 0, JSON.stringify(stampAlone.json).slice(0, 200))
+    const stampedLater = await post([sk("session", BACK2, { id: BACK2, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 22 } }), stampedMsg])
+    const back2 = await pageOf(BACK2)
+    ok("P27 a stamped prompt takes its session back once the frame says whose child it is", stampedLater.json?.noop !== true && back2.total === 1, JSON.stringify({ ack: stampedLater.json, page: back2.total }).slice(0, 300))
+    // a dropped session takes the children of the tool's kind with it,
+    // and only those: a subagent of another kind under it stays
+    const X2 = "ses_paging_mc_parent"
+    const K2 = "ses_paging_kid_of_dream"
+    const nest = await post([sk("session", X2, { id: X2, parentID: SID, title: "magic-context-dream-verify", agent: "dreamer", time: { created: 30 } }), sk("session", X2 + "b", { id: X2 + "b", parentID: X2, title: "magic-context-compartment", agent: "historian", time: { created: 31 } }), sk("session", K2, { id: K2, parentID: X2, title: "Audit under a dream", agent: "explore", time: { created: 32 } }), user(X2, 1), user(X2 + "b", 1), user(K2, 1)])
+    ok("P27 a dropped session takes its kind children with it, never a subagent of another kind under it", nest.json?.ok === true && (await pageOf(X2)).total === 0 && (await pageOf(X2 + "b")).total === 0 && (await pageOf(K2)).total === 1, JSON.stringify({ parent: (await pageOf(X2)).total, kindChild: (await pageOf(X2 + "b")).total, other: (await pageOf(K2)).total }))
+    // a frame that speaks of a dropped session (its record, its private
+    // facts) leaves nothing of it on the meta surface
+    const revBefore = (await fetch(`${W}/api/share/${PID}/data?paged=1&budget=bulk`).then((r) => r.json())).rev
+    const spoken = await post([sk("session", EXT, { id: EXT, parentID: SID, title: "magic-context-dream-curate", agent: "dreamer" }), { type: "pmeta", sessionID: EXT, data: { id: EXT, dir: "/dream/again" } }])
+    const meta3 = await req(W, "GET", `/api/share/${PID}/meta`, { token: CREATE_TOKEN })
+    ok("P27 a frame that speaks of a dropped session leaves no summary or private fact of it behind, and moves no rev", spoken.json?.probe !== true && spoken.json?.noop === true && spoken.json?.rev === revBefore && !!meta3.json?.summaries && !meta3.json.summaries[EXT] && !(meta3.json.private && meta3.json.private[EXT]) && meta3.json.summaries[NAMED]?.title === "Audit A", JSON.stringify(Object.keys(meta3.json?.summaries ?? {})))
+    // the record in a frame after the call: the call is stored by then
+    const REC = "ses_paging_mc_rec"
+    const recAlone = await post([sk("session", REC, { id: REC, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 33 } })])
+    const callOnly = await post([{ type: "message", sessionID: SID, data: { id: "msg_root_5", type: "assistant", time: { created: 34 }, content: [{ type: "tool", id: "call_p27_rec", name: "task", state: { status: "completed", metadata: { sessionID: REC } } }] } }])
+    const recLater = await post([sk("session", REC, { id: REC, parentID: SID, title: "magic-context-compartment", agent: "historian", time: { created: 33 } }), user(REC, 1)])
+    ok("P27 a record arriving after the call that spawned it comes back by that stored call", recAlone.json?.ok === true && callOnly.json?.ok === true && recLater.json?.noop !== true && (await pageOf(REC)).total === 1, JSON.stringify({ later: recLater.json, total: (await pageOf(REC)).total, rootCalls: (await fetch(`${W}/api/share/${PID}/data?paged=1&budget=bulk`).then((r) => r.json())).index?.messages?.[SID]?.map((x) => x[6] ?? null) }).slice(0, 520))
+    const namedPage = await pageOf(NAMED)
+    const rootPage = await pageOf(SID)
+    ok("P27 the task call's child, the unnamed explore child and the root are untouched", namedPage.total === 1 && rootPage.total === 5 && (await pageOf(ORPHAN)).total === 2 && boot2.index?.messages?.[NAMED]?.length === 1 && boot2.index?.messages?.[ORPHAN]?.length === 1 && boot2.index?.messages?.[SID]?.[0]?.[6]?.[0]?.[1] === NAMED, JSON.stringify({ named: namedPage.total, root: rootPage.total, call: boot2.index?.messages?.[SID]?.[0]?.[6] }))
+    await req(W, "DELETE", `/api/share/${PID}`, { body: { secret: PS } })
+  }
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)

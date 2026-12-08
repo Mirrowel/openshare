@@ -258,6 +258,14 @@ try {
     const F3 = await mkFmt("ses_fmt_late")
     const s3 = await syncFmt(F3, Array.from({ length: 60 }, (_, i) => fmsg("ses_fmt_late", i + 1)), { seal: true, status: "completed" })
     if (s3.status !== 200) throw new Error(`prev-format share 3 failed: ${s3.status}`)
+    // a share holding a session Magic Context started under the shared
+    // one, as plugins before the task-named-children rule synced them
+    const MR = "ses_fmt_mc_root"
+    const MX = "ses_fmt_mc_dream"
+    const dreamItem = { type: "session", sessionID: MX, data: { id: MX, parentID: MR, title: "magic-context-dream-verify", agent: "dreamer-memory-mapper" } }
+    const F4 = await mkFmt(MR)
+    const s4 = await syncFmt(F4, [...Array.from({ length: 6 }, (_, i) => fmsg(MR, i + 1)), { type: "session", sessionID: MR, data: { id: MR, title: "root" } }, dreamItem, { type: "model", sessionID: MX, data: { id: "m" } }, ...Array.from({ length: 12 }, (_, i) => fmsg(MX, i + 1))], { seal: true, status: "completed" })
+    if (s4.status !== 200) throw new Error(`prev-format share 4 failed: ${s4.status}`)
     // the share must never be attached to by the time it converts, so its
     // day count is read through the previous worker's own handshake
     const rowsF3 = (await pluginInit(W, F3)).gov?.rows
@@ -265,6 +273,8 @@ try {
     const before1 = await snapshot(W, F1.id, CREATE_TOKEN)
     const before2 = await snapshot(W, F2.id, CREATE_TOKEN)
     const before3 = await snapshot(W, F3.id, CREATE_TOKEN)
+    const before4 = await snapshot(W, F4.id, CREATE_TOKEN)
+    ok("R8 the previous worker stored the external session like any other", Object.keys(before4.tuples).sort().join() === [MX, MR].sort().join() && JSON.parse(before4.tuples[MX]).length === 12 && Object.keys(before4.bodies).length === 18 && before4.skeleton.some((i) => i.sessionID === MX), `${Object.keys(before4.bodies).length} bodies`)
     ok("R1 the previous row format wrote the shares (frozen rows, a sealed delete, an open window)", Object.keys(before1.tuples).length === 2 && JSON.parse(before1.tuples[FR]).length === 301 && before1.status === "completed" && JSON.parse(before2.tuples["ses_fmt_sealed"]).length === 120, `${Object.keys(before1.bodies).length} + ${Object.keys(before2.bodies).length} bodies`)
     worker.kill()
     await waitFor(async () => false, "settle", 1500).catch(() => {})
@@ -345,6 +355,20 @@ try {
     ok("R7 a share the plugin never attached to converts inside its first write: one row per old frozen row, beside the write's own", lw3.status === 200 && lw3.json?.rev === before3.rev + 1 && lw3.json?.gov?.rows - rowsF3 === 2 && lateSnap.bodies[late3.data.id] && Object.keys(lateSnap.bodies).length === 61, `${lw3.json?.gov?.rows - rowsF3} rows`)
     const again3 = await req(W2f, "POST", `/api/share/${F3.id}/sync`, { token: CREATE_TOKEN, body: { data: [late3], status: "completed" }, timeoutMs: 60000 })
     ok("R7 and the replay after it writes nothing", again3.json?.noop === true && again3.json?.gov?.rows === lw3.json?.gov?.rows)
+    // 6. the attach drops the session another tool started under the
+    // shared one, with everything of it
+    const t4 = Date.now()
+    const a4 = await attach(F4, "completed")
+    const rows4 = a4.ack.gov?.rows - a4.init.gov?.rows
+    const after4 = await snapshot(W2f, F4.id, CREATE_TOKEN)
+    ok("R8 a plugin's attach drops it whole (frozen row, bucket, session and model items, its summary) and converts what stays: no rev moved", Object.keys(after4.tuples).join() === MR && JSON.parse(after4.tuples[MR]).length === 6 && Object.keys(after4.bodies).length === 6 && !after4.skeleton.some((i) => i.sessionID === MX) && after4.rev === before4.rev && after4.status === before4.status && rows4 === 7, `${rows4} rows in ${Date.now() - t4} ms, ${Object.keys(after4.bodies).length} bodies, ack ${JSON.stringify(a4.ack).slice(0, 140)}`)
+    const a4b = await attach(F4, "completed")
+    ok("R8 a second attach writes nothing", a4b.ack.gov?.rows === a4.ack.gov?.rows && a4b.ack.noop === true, `${a4b.ack.gov?.rows - a4.ack.gov?.rows} rows`)
+    const replay4 = await req(W2f, "POST", `/api/share/${F4.id}/sync`, { token: CREATE_TOKEN, body: { data: [fmsg(MX, 1), dreamItem], status: "completed" }, timeoutMs: 60000 })
+    ok("R8 a replay of the dropped session lands nothing and costs no row", replay4.json?.ok === true && replay4.json?.noop === true && replay4.json?.rev === before4.rev && replay4.json?.gov?.rows === a4b.ack.gov?.rows && Object.keys((await snapshot(W2f, F4.id, CREATE_TOKEN)).bodies).length === 6, JSON.stringify(replay4.json).slice(0, 160))
+    const meta4 = await req(W2f, "GET", `/api/share/${F4.id}/meta?root=1`, { token: CREATE_TOKEN })
+    ok("R8 its summary is gone from the meta surface and the root's stays", !!meta4.json?.summaries && !meta4.json.summaries[MX] && !!meta4.json.summaries[MR], Object.keys(meta4.json?.summaries ?? {}).join(","))
+    await req(W2f, "DELETE", `/api/share/${F4.id}`, { token: CREATE_TOKEN })
     await req(W2f, "DELETE", `/api/share/${F2.id}`, { token: CREATE_TOKEN })
     await req(W2f, "DELETE", `/api/share/${F3.id}`, { token: CREATE_TOKEN })
   }

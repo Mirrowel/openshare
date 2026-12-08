@@ -4,8 +4,8 @@
 //    node scripts/store-tests.mjs
 import { serialize } from "node:v8"
 import { createHash } from "node:crypto"
-import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, storedBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, WIN_ITEMS, BLOCK_BYTES, ROW_MAX, ROW_FORMAT, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES, convertRows, rowEntries, mediaRefsOf, readAttix, BadAttachment, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_BIN_BYTES } from "../../share-worker/store.mjs"
-import { pageBefore, pageKeys, indexKey as oldIndexKey, tupleOf } from "../../tools/share-index.mjs"
+import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, storedBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, WIN_ITEMS, BLOCK_BYTES, ROW_MAX, ROW_FORMAT, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES, convertRows, pruneSessions, takeBackSessions, rowEntries, mediaRefsOf, readAttix, BadAttachment, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_BIN_BYTES } from "../../share-worker/store.mjs"
+import { pageBefore, pageKeys, indexKey as oldIndexKey, tupleOf, isExternalSession, namedChildren, PRUNE_VERSION } from "../../tools/share-index.mjs"
 import { unpackBlock } from "../../tools/block-codec.mjs"
 
 let passed = 0
@@ -126,10 +126,12 @@ class Fake {
     const tx = {
       get: async (q) => {
         if (Array.isArray(q)) {
+          // the real bulk get lists the keys that exist only
           const out = new Map()
           for (const k of q) {
             if (String(k).startsWith("m:")) this.rowReads++
             if (gone.has(k)) continue
+            if (!pending.has(k) && !this.map.has(k)) continue
             out.set(k, structuredClone(pending.has(k) ? pending.get(k) : this.map.get(k)))
           }
           return out
@@ -1408,6 +1410,303 @@ const convert = async (s, live0, budget = newBudget()) =>
   const gone = []
   const swept = await gcAttachments(s, c.live, io, { now: 7_200_000, grace: 3_600_000, gone })
   ok("C8 the sweep then takes the picture the old body showed and keeps the one the message shows now", gone.length === 1 && gone[0] !== hashOf(3) && gone[0] === hashOf(1) && (await readAttachment(s, hashOf(3))) !== null && (await readAttachment(s, hashOf(2))) !== null && swept === 1, `gone ${gone.length}`)
+}
+
+// ---- sessions another tool started under the shared one -------------------
+// The rule (share-index.mjs): a parent, no task call naming it, and one
+// of Magic Context's kinds. Everything else stays, named or not.
+{
+  const named = new Set(["ses_named"])
+  const rec = (parentID, title, agent) => ({ id: "ses_x", parentID, title, agent })
+  ok("E1 the rule needs a parent, no naming call, and the tool's title or one of its agent names", isExternalSession(rec(R, "magic-context-dream-verify", "dreamer-memory-mapper"), named) && isExternalSession(rec(R, "untitled", "historian"), named) && isExternalSession(rec(R, "untitled", "dreamer-retrospective"), named) && isExternalSession(rec(R, "untitled", "smart-note-compiler"), named) && isExternalSession(rec(R, "magic-context-anything-new", "whatever"), named))
+  ok("E1 a task call's child, a session without a parent, and any other child stay", !isExternalSession({ ...rec(R, "magic-context-dream-verify", "dreamer"), id: "ses_named" }, named) && !isExternalSession(rec(undefined, "magic-context-dream-x", "dreamer"), named) && !isExternalSession(rec(null, "magic-context-dream-x", "dreamer"), named) && !isExternalSession(rec(R, "Audit quota price math E", "explore"), named) && !isExternalSession(rec(R, "Audit", "general"), named) && !isExternalSession(undefined, named) && !isExternalSession({ id: "ses_x" }, named))
+  ok("E1 a task call's child is found in its parent's tuples", namedChildren([["m", 1, 5, "assistant", 1, null, [["call_1", "ses_named"], ["call_2", "ses_other"]]], ["u", 0, 5, "user", 0, "p"]]).has("ses_named") && namedChildren([["m", 1, 5, "assistant", 1]]).size === 0)
+}
+
+{
+  // one pass: a named child, a Magic Context child and an unnamed explore
+  // child (one a reverted turn left behind) sit on one share
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const A = "ses_kid_named"
+  const X = "ses_mc_dream"
+  const O = "ses_orphan"
+  const T = "ses_mc_toplevel"
+  const call = { type: "tool", id: "call_1", name: "task", state: { status: "completed", input: { agent: "explore" }, metadata: { sessionID: A } } }
+  const rootMsg = { ...msg(R, 1), data: { ...msg(R, 1).data, type: "assistant", content: [call] } }
+  live = (await sync(s, live, [rootMsg, msg(A, 1), msg(A, 2), msg(X, 1), msg(X, 2), msg(X, 3), msg(O, 1), msg(T, 1)], 1, { force: true })).live
+  const skRow = (type, sid, data) => ({ r: 1, i: { type, sessionID: sid, data } })
+  await s.put("i:session/" + R, skRow("session", R, { id: R, title: "root", agent: "build" }))
+  await s.put("i:session/" + A, skRow("session", A, { id: A, parentID: R, title: "Audit A", agent: "explore" }))
+  await s.put("i:model/" + A, skRow("model", A, { id: "m" }))
+  await s.put("i:session/" + X, skRow("session", X, { id: X, parentID: R, title: "magic-context-dream-verify", agent: "dreamer-memory-mapper" }))
+  await s.put("i:model/" + X, skRow("model", X, { id: "m" }))
+  await s.put("i:session_diff/" + X, skRow("session_diff", X, {}))
+  await s.put("i:tools/" + X + "/abc", skRow("tools", X, { id: "abc" }))
+  await s.put("i:session/" + O, skRow("session", O, { id: O, parentID: R, title: "Audit quota price math E", agent: "explore" }))
+  await s.put("i:session/" + T, skRow("session", T, { id: T, title: "magic-context-dream-x", agent: "dreamer" }))
+  await s.put("meta", { sessionID: R, secret: "s", summaries: { [R]: { title: "root" }, [A]: { title: "Audit A" }, [X]: { title: "magic-context-dream-verify" } }, private: { [A]: { dir: "/a" }, [X]: { dir: "/x" } } })
+  const before = (await sessionIndex(s, live, X)).tuples.length
+  const io = ioOf(s)
+  const work = forkLive(live)
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, io, newBudget()))
+  ok("E2 one pass drops the Magic Context child alone and marks the share", r.dropped.length === 1 && r.dropped[0] === X && r.marked === true && work.pruned === PRUNE_VERSION, `${JSON.stringify(r)}`)
+  ok("E2 its frozen row, bucket, session, model, diff and tools rows are deleted, and the control row lost its entries", before === 3 && r.rows === 7 && ![segKey(X, 1), ixKey(X, 0), "i:session/" + X, "i:model/" + X, "i:session_diff/" + X, "i:tools/" + X + "/abc"].some((k) => s.map.has(k)), `${r.rows} rows`)
+  ok("E2 nothing of it stays on the content row", work.rows[X] === undefined && work.ix[X] === undefined && work.open?.[X] === undefined && Object.keys(work.winTuples).every((sid) => sid !== X) && Object.values(work.winMeta).every((m) => m[0] !== X) && work.dropped[X] === 1 && work.epoch !== live.epoch)
+  ok("E2 no read finds it any more: its page is empty, a delta and a whole render hold none of it, and the share is smaller", (await sessionIndex(s, work, X)).tuples.length === 0 && !(await deltaSince(s, work, 0)).some((i) => i.sessionID === X) && !(await fullMessages(s, work)).items.some((i) => i.sessionID === X) && (await fullMessages(s, work)).items.length === 5 && storedBytes(work) < storedBytes(live), `${(await fullMessages(s, work)).items.length} messages left`)
+  const meta = s.map.get("meta")
+  ok("E2 the control row keeps every other session's summary and facts", meta.summaries[X] === undefined && meta.private[X] === undefined && Object.keys(meta.summaries).sort().join() === [R, A].sort().join() && meta.private[A]?.dir === "/a" && meta.secret === "s")
+  const a = await sessionIndex(s, work, A)
+  const rootIdx = await sessionIndex(s, work, R)
+  ok("E2 the named child is whole: 2 messages behind its session item", a.tuples.length === 2 && (await bodiesFor(s, work, A, a.tuples, a)).items.length === 2 && s.map.has("i:session/" + A) && s.map.has("i:model/" + A))
+  ok("E2 the unnamed explore child stays too: the rule is the tool's kind, not the missing link", (await sessionIndex(s, work, O)).tuples.length === 1 && s.map.has("i:session/" + O) && work.dropped[O] === undefined)
+  ok("E2 the tool's own name without a parent is a session of its own right", (await sessionIndex(s, work, T)).tuples.length === 1 && s.map.has("i:session/" + T) && work.dropped[T] === undefined)
+  ok("E2 the root keeps its message and the call that names the child", rootIdx.tuples.length === 1 && rootIdx.tuples[0][6]?.[0]?.[1] === A && s.map.has("i:session/" + R))
+  const io2 = ioOf(s)
+  const again = await s.transaction(async (tx) => pruneSessions(tx, forkLive(work), io2, newBudget()))
+  ok("E2 a second pass writes nothing", again.rows === 0 && again.dropped.length === 0 && again.marked === false && io2.rows === 0)
+}
+
+{
+  // the attach pass leaves no trace on a share with nothing to drop: the
+  // next write marks it, riding on a row it writes anyway
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1)], 1, { force: true })).live
+  await s.put("i:session/" + R, { r: 1, i: { type: "session", sessionID: R, data: { id: R, title: "root" } } })
+  const ops = s.ops
+  const io = ioOf(s)
+  const work = forkLive(live)
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, io, newBudget(), { mark: false }))
+  ok("E3 an attach pass with nothing to drop writes nothing and marks nothing", r.rows === 0 && r.marked === false && work.pruned === undefined && s.ops === ops)
+  const r2 = await s.transaction(async (tx) => pruneSessions(tx, forkLive(live), io, newBudget()))
+  ok("E3 a write's pass marks it and writes nothing itself", r2.marked === true && r2.rows === 0 && forkLive(live).pruned === undefined)
+}
+
+{
+  // the frame's own session record: a plugin older than the rule sends
+  // the external session again, session item and messages in one frame
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, [msg(R, 1)], 1, { force: true })).live
+  await s.put("i:session/" + R, { r: 1, i: { type: "session", sessionID: R, data: { id: R, title: "root" } } })
+  const X = "ses_mc_dream"
+  const dream = { id: X, parentID: R, title: "magic-context-dream-curate", agent: "dreamer" }
+  const io = ioOf(s)
+  const work = forkLive(live)
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, io, newBudget(), { pending: [dream] }))
+  ok("E3b the frame's external session record is dropped at once: nothing to delete, remembered, the share marked", r.dropped.join() === X && r.rows === 0 && r.marked === true && work.dropped[X] === 1 && work.pruned === PRUNE_VERSION)
+  const io2 = ioOf(s)
+  const work2 = forkLive(work)
+  const again = await s.transaction(async (tx) => pruneSessions(tx, work2, io2, newBudget(), { pending: [dream, { ...dream, id: "ses_mc_dream_2" }] }))
+  ok("E3b on a marked share the frame's record still counts: the known one is left alone, a new one is dropped, no row written", again.dropped.join() === "ses_mc_dream_2" && again.rows === 0 && again.marked === false && work2.dropped[X] === 1)
+  const io3 = ioOf(s)
+  const work3 = forkLive(work2)
+  const none = await s.transaction(async (tx) => pruneSessions(tx, work3, io3, newBudget(), { pending: [{ id: "ses_real", parentID: R, title: "Audit quota", agent: "explore" }, dream] }))
+  ok("E3b a task call's child in a frame is never touched, and a frame without an external record costs nothing", none.dropped.length === 0 && io3.rows === 0 && work3.dropped.ses_real === undefined)
+  // the named check reads the parent's index: a call naming a session of the tool's kind keeps it
+  const call = { type: "tool", id: "call_9", name: "task", state: { status: "completed", metadata: { sessionID: "ses_mc_named" } } }
+  const s2 = new Fake()
+  let live2 = newLive({ rev: 0, status: "live" })
+  live2 = (await sync(s2, live2, [{ ...msg(R, 1), data: { ...msg(R, 1).data, type: "assistant", content: [call] } }], 1, { force: true })).live
+  const work4 = forkLive(live2)
+  const r4 = await s2.transaction(async (tx) => pruneSessions(tx, work4, ioOf(s2), newBudget(), { pending: [{ ...dream, id: "ses_mc_named" }] }))
+  ok("E3b ...and a session a call names is kept whatever its title", r4.dropped.length === 0 && r4.marked === true)
+  // a Magic Context session shared on purpose is the share's own session
+  const s3 = new Fake()
+  let live3 = newLive({ rev: 0, status: "live", sessionID: X })
+  live3 = (await sync(s3, live3, [msg(X, 1)], 1, { force: true })).live
+  await s3.put("i:session/" + X, { r: 1, i: { type: "session", sessionID: X, data: { ...dream } } })
+  const work5 = forkLive(live3)
+  const r5 = await s3.transaction(async (tx) => pruneSessions(tx, work5, ioOf(s3), newBudget(), { root: X }))
+  ok("E3b the share's own session is never a candidate, whatever its title", r5.dropped.length === 0 && r5.rows === 0 && work5.dropped === undefined && r5.marked === true)
+  // a task call and the child it spawned arrive in ONE frame, and the
+  // child is of the tool's kind (the model asked for the historian
+  // agent): the call is not stored yet when the prune runs, so the
+  // frame's own calls are handed in; without them the child is lost
+  const K = "ses_mc_by_call"
+  const kindRecord = { id: K, parentID: R, title: "magic-context-compartment", agent: "historian" }
+  const s4 = new Fake()
+  const w6 = forkLive(newLive({ rev: 0, status: "live", sessionID: R }))
+  const lost = await s4.transaction(async (tx) => pruneSessions(tx, w6, ioOf(s4), newBudget(), { pending: [kindRecord], root: R }))
+  ok("E3c handed the frame's records alone, the prune cannot know a call of the same frame names the child (what the caller must pass)", lost.dropped.join() === K && w6.dropped[K] === 1)
+  const w7 = forkLive(newLive({ rev: 0, status: "live", sessionID: R }))
+  const kept = await s4.transaction(async (tx) => pruneSessions(tx, w7, ioOf(s4), newBudget(), { pending: [kindRecord], root: R, named: new Map([[R, new Set([K])]]) }))
+  ok("E3c with the frame's calls the child is kept and the share is marked", kept.dropped.length === 0 && kept.rows === 0 && kept.marked === true && w7.dropped === undefined)
+  // on a marked share a record that survives costs no deferred step
+  const b7 = newBudget()
+  await s4.transaction(async (tx) => pruneSessions(tx, forkLive(w7), ioOf(s4), b7, { pending: [kindRecord], root: R, named: new Map([[R, new Set([K])]]) }))
+  ok("E3c a surviving record on a marked share leaves nothing deferred", b7.deferred === false)
+  // the frame's calls count for their own session only: a call made in
+  // one session does not vouch for a child of another
+  const w8 = forkLive(newLive({ rev: 0, status: "live", sessionID: R }))
+  const other = await s4.transaction(async (tx) => pruneSessions(tx, w8, ioOf(s4), newBudget(), { pending: [kindRecord], root: R, named: new Map([["ses_someone_else", new Set([K])]]) }))
+  ok("E3c a call of another session's message does not vouch for the child", other.dropped.join() === K)
+}
+
+{
+  // a share older than the call stamp: no index names the child, its
+  // first prompt carries the plugin's back-link stamp instead (the
+  // viewer's fallback for such shares)
+  const s = new Fake()
+  const X = "ses_mc_old"
+  let live = newLive({ rev: 0, status: "live" })
+  const linked = { ...msg(X, 2), data: { ...msg(X, 2).data, metadata: { toolCallID: "call_1" } } }
+  live = (await sync(s, live, [msg(X, 1), linked], 1, { force: true })).live
+  await s.put("i:session/" + X, { r: 1, i: { type: "session", sessionID: X, data: { id: X, parentID: R, title: "magic-context-compartment", agent: "historian" } } })
+  const reads = s.rowReads
+  const work = forkLive(live)
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, ioOf(s), newBudget()))
+  ok("E3d a session of the tool's kind whose stored first prompt carries the back-link stamp is kept (one frozen row read for it)", r.dropped.length === 0 && r.rows === 0 && work.dropped === undefined && s.rowReads === reads + 1, `${s.rowReads - reads} frozen rows read`)
+  const Y = "ses_mc_old_plain"
+  const w9 = forkLive(live)
+  const plain = await s.transaction(async (tx) => pruneSessions(tx, w9, ioOf(s), newBudget(), { pending: [{ id: Y, parentID: R, title: "magic-context-compartment", agent: "historian" }], linked: new Set([Y]) }))
+  ok("E3d ...and one whose prompt the frame itself carries with the stamp is kept too", plain.dropped.length === 0 && plain.marked === true, JSON.stringify(plain))
+  const w10 = forkLive(live)
+  const none = await s.transaction(async (tx) => pruneSessions(tx, w10, ioOf(s), newBudget(), { pending: [{ id: Y, parentID: R, title: "magic-context-compartment", agent: "historian" }] }))
+  ok("E3d without any stamp the same record is dropped", none.dropped.join() === Y)
+  // the read is bounded: a stamp beyond the first 64 prompts is not seen
+  const s5 = new Fake()
+  let live5 = newLive({ rev: 0, status: "live" })
+  const L = "ses_mc_long"
+  const many = Array.from({ length: 130 }, (_, i) => msg(L, i + 1))
+  many[129] = { ...many[129], data: { ...many[129].data, metadata: { toolCallID: "call_late" } } }
+  live5 = (await sync(s5, live5, many, 1, { force: true })).live
+  await s5.put("i:session/" + L, { r: 1, i: { type: "session", sessionID: L, data: { id: L, parentID: R, title: "magic-context-dream-verify", agent: "dreamer" } } })
+  const w11 = forkLive(live5)
+  const late = await s5.transaction(async (tx) => pruneSessions(tx, w11, ioOf(s5), newBudget()))
+  ok("E3d a stamp on the 65th prompt or later is not looked for (the read stays bounded)", late.dropped.join() === L, JSON.stringify(late))
+}
+
+{
+  // a dropped session takes the children of the tool's kind with it,
+  // whatever it called: a dreamer that itself ran a task call
+  const s = new Fake()
+  const X = "ses_mc_parent"
+  const K = "ses_mc_grandchild"
+  const live = forkLive(newLive({ rev: 0, status: "live", sessionID: R }))
+  const dream = { id: X, parentID: R, title: "magic-context-dream-verify", agent: "dreamer" }
+  const kindChild = { id: K, parentID: X, title: "magic-context-compartment", agent: "historian" }
+  const work = forkLive(live)
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, ioOf(s), newBudget(), { pending: [dream, kindChild], root: R, named: new Map([[X, new Set([K])]]) }))
+  ok("E3e a dropped session takes its kind children with it, even ones its own task call spawned", r.dropped.sort().join() === [X, K].sort().join() && work.dropped[X] === 1 && work.dropped[K] === 1, JSON.stringify(r))
+  const real = { id: K, parentID: X, title: "Audit quota price math", agent: "explore" }
+  const work2 = forkLive(live)
+  const r2 = await s.transaction(async (tx) => pruneSessions(tx, work2, ioOf(s), newBudget(), { pending: [dream, real], root: R, named: new Map([[X, new Set([K])]]) }))
+  ok("E3e a child of another kind is no candidate at all, whatever its parent", r2.dropped.join() === X && work2.dropped[K] === undefined, JSON.stringify(r2))
+}
+
+{
+  // what takes a remembered session back: a call of its own parent only
+  const s = new Fake()
+  const K = "ses_mc_taken"
+  const live = forkLive(newLive({ rev: 0, status: "live", sessionID: R }))
+  live.dropped = { [K]: 1, ses_mc_other: 1 }
+  const record = { id: K, parentID: R, title: "magic-context-compartment", agent: "historian" }
+  const w1 = forkLive(live)
+  const a = await s.transaction(async (tx) => takeBackSessions(tx, w1, new Map([["ses_other_session", new Set([K])]]), new Set(), [record]))
+  ok("E3f a call of a session that is not the child's parent takes nothing back", a.length === 0 && w1.dropped[K] === 1)
+  const w2 = forkLive(live)
+  const b = await s.transaction(async (tx) => takeBackSessions(tx, w2, new Map([[R, new Set([K])]]), new Set(), [record]))
+  ok("E3f a call of its parent does, by the frame's record", b.join() === K && w2.dropped[K] === undefined && w2.dropped.ses_mc_other === 1)
+  await s.put("i:session/" + K, { r: 1, i: { type: "session", sessionID: K, data: record } })
+  const w3 = forkLive(live)
+  const c2 = await s.transaction(async (tx) => takeBackSessions(tx, w3, new Map([[R, new Set([K])]]), new Set(), []))
+  ok("E3f ...or by the stored record when the frame carries none", c2.join() === K && w3.dropped[K] === undefined)
+  const w4 = forkLive(live)
+  const d = await s.transaction(async (tx) => takeBackSessions(tx, w4, new Map([["ses_mc_other", new Set([K])]]), new Set(), [record]))
+  ok("E3f a call made by a dropped session says nothing", d.length === 0 && w4.dropped[K] === 1)
+  const w5 = forkLive(live)
+  const e = await s.transaction(async (tx) => takeBackSessions(tx, w5, new Map(), new Set([K, "ses_never_dropped"]), []))
+  ok("E3f a prompt of its own with the back-link stamp takes it back", e.join() === K && w5.dropped[K] === undefined)
+  // the usual way back: the record arrives in a later frame than the
+  // call that stayed behind (stored), or the call is in this one
+  const s2 = new Fake()
+  let live2 = newLive({ rev: 0, status: "live", sessionID: R })
+  const call = { type: "tool", id: "call_1", name: "task", state: { status: "completed", metadata: { sessionID: K } } }
+  live2 = (await sync(s2, live2, [{ ...msg(R, 1), data: { ...msg(R, 1).data, type: "assistant", content: [call] } }], 1, { force: true })).live
+  live2.dropped = { [K]: 1 }
+  const w6 = forkLive(live2)
+  const f = await s2.transaction(async (tx) => takeBackSessions(tx, w6, new Map(), new Set(), [record]))
+  ok("E3f the record of a remembered session comes back when a stored call of its parent names it", f.join() === K && w6.dropped[K] === undefined)
+  const w7 = forkLive(live2)
+  live2.dropped = { [K]: 1, [R]: 1 }
+  const w7b = forkLive(live2)
+  const g = await s2.transaction(async (tx) => takeBackSessions(tx, w7b, new Map([[R, new Set([K])]]), new Set([K]), [record]))
+  ok("E3f ...never while its parent is dropped too, call or stamp notwithstanding", g.length === 0 && w7b.dropped[K] === 1)
+  void w7
+}
+
+{
+  // what a dropped session leaves behind beside its rows: the media
+  // references of its sealed messages and legacy v1 part rows
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const X = "ses_mc_dream"
+  live = (await sync(s, live, [msg(X, 1), msg(X, 2)], 1, { force: true })).live
+  live.mrefs = { msg_ses_mc_dream_1: ["a".repeat(64)], msg_ses_root_1: ["b".repeat(64)] }
+  live.mrefsBuilt = true
+  await s.put("i:part/msg_" + X + "_1/p1", { r: 1, i: { type: "part" } })
+  await s.put("i:part/msg_ses_root_1/p1", { r: 1, i: { type: "part" } })
+  await s.put("i:session/" + X, { r: 1, i: { type: "session", sessionID: X, data: { id: X, parentID: R, title: "magic-context-dream-verify", agent: "dreamer" } } })
+  const work = forkLive(live)
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, ioOf(s), newBudget()))
+  ok("E4b its sealed messages' media references go, so their payloads can be swept; every other message's stay", work.mrefs.msg_ses_mc_dream_1 === undefined && same(work.mrefs.msg_ses_root_1, ["b".repeat(64)]) && work.mrefsBuilt === true, JSON.stringify(Object.keys(work.mrefs)))
+  ok("E4b and legacy part rows of its messages go with them (the root's stay): frozen row, bucket, session item, part row", !s.map.has("i:part/msg_" + X + "_1/p1") && s.map.has("i:part/msg_ses_root_1/p1") && r.rows === 4, `${r.rows} rows`)
+}
+
+{
+  // a dropped session leaves unsealed work behind as well: its window
+  // entries and open row go with it, and a message of it that also sits
+  // in a frozen row is gone from there
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const X = "ses_mc_dream"
+  live = (await sync(s, live, [msg(X, 1), msg(X, 2)], 1, { force: true })).live
+  live = (await sync(s, live, [msg(X, 2, "changed"), msg(X, 3, prose(7, 300_000))], 2)).live
+  ok("E4 before the pass the session has a sealed row and an open row", live.rows[X].length === 1 && live.open[X].bytes > 0 && Object.keys(live.winMeta).length === 2)
+  await s.put("i:session/" + X, { r: 1, i: { type: "session", sessionID: X, data: { id: X, parentID: R, title: "magic-context-dream-verify", agent: "dreamer" } } })
+  const io = ioOf(s)
+  const work = forkLive(live)
+  const reads = s.rowReads
+  const r = await s.transaction(async (tx) => pruneSessions(tx, work, io, newBudget()))
+  ok("E4 the pass deletes without loading a frozen row", s.rowReads === reads && r.rows === 3, `${s.rowReads - reads} frozen rows read, ${r.rows} rows`)
+  ok("E4 and leaves neither window entry, open row, hash nor tuple", Object.keys(live.winMeta).length === 2 && Object.keys(work.winMeta).length === 0 && work.open[X] === undefined && work.winTuples[X] === undefined && windowBytes(work) < 200 && !s.map.has(segKey(X, 1)) && !s.map.has(ixKey(X, 0)))
+}
+
+{
+  // more external sessions than one transaction may drop: bounded steps
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  const kids = Array.from({ length: BLOCK_BUDGET * 2 + 8 }, (_, i) => `ses_mc_${i}`)
+  for (const sid of kids) {
+    live = (await sync(s, live, [msg(sid, 1), msg(sid, 2)], 1, { force: true })).live
+    await s.put("i:session/" + sid, { r: 1, i: { type: "session", sessionID: sid, data: { id: sid, parentID: R, title: "magic-context-dream-verify", agent: "dreamer" } } })
+    await s.put("i:model/" + sid, { r: 1, i: { type: "model", sessionID: sid, data: { id: "m" } } })
+  }
+  await s.put("i:session/" + R, { r: 1, i: { type: "session", sessionID: R, data: { id: R, title: "root" } } })
+  let steps = 0
+  let rows = 0
+  let more = true
+  let last
+  while (more && steps < 10) {
+    last = await s.transaction(async (tx) => {
+      const io = ioOf(tx)
+      const work = forkLive(live)
+      const b = newBudget()
+      const r = await pruneSessions(tx, work, io, b, { mark: steps > 0 })
+      if (io.rows) {
+        await io.put("live", work)
+        live = work
+      }
+      return { ...r, more: b.deferred }
+    })
+    rows += last.rows
+    steps++
+    more = last.more
+  }
+  ok("E5 every step drops at most a block budget of sessions and the steps finish the rest", steps === 3 && last.more === false && Object.keys(live.dropped).length === kids.length && kids.every((sid) => !s.map.has("i:session/" + sid) && !s.map.has("i:model/" + sid) && !s.map.has(segKey(sid, 1)) && !s.map.has(ixKey(sid, 0))) && s.map.has("i:session/" + R) && live.pruned === PRUNE_VERSION && last.marked === true, `${steps} steps`)
+  ok("E5 four rows a session (row, bucket, session, model)", rows === kids.length * 4 && Object.values(live.rows).flat().length === 0, `${rows} rows`)
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

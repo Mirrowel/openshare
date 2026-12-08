@@ -333,7 +333,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS shares (
   pluginSeen INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'live',
   ownerId TEXT, frozen INTEGER NOT NULL DEFAULT 0, auth TEXT, tokens TEXT NOT NULL DEFAULT '[]',
   attempts TEXT NOT NULL DEFAULT '{}', finalizeAt INTEGER, custom TEXT NOT NULL DEFAULT '{}', summaries TEXT NOT NULL DEFAULT '{}', lastViewerAt INTEGER NOT NULL DEFAULT 0,
-  title TEXT, paused INTEGER NOT NULL DEFAULT 0)`)
+  title TEXT, paused INTEGER NOT NULL DEFAULT 0, pruned INTEGER NOT NULL DEFAULT 0, dropped TEXT NOT NULL DEFAULT '[]')`)
 db.exec(`CREATE TABLE IF NOT EXISTS items (shareId TEXT NOT NULL, key TEXT NOT NULL, item TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 0, del INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (shareId, key))`)
 // pre-existing databases: add the delta-tracking columns (rev stamps +
 // delete markers for the /data `since` handshake)
@@ -378,12 +378,16 @@ try { db.exec("ALTER TABLE tokens ADD COLUMN sets TEXT NOT NULL DEFAULT '{}'") }
 try { db.exec("ALTER TABLE shares ADD COLUMN title TEXT") } catch {}
 try { db.exec("ALTER TABLE shares ADD COLUMN paused INTEGER NOT NULL DEFAULT 0") } catch {}
 try { db.exec("ALTER TABLE attachments ADD COLUMN packed INTEGER NOT NULL DEFAULT 0") } catch {}
+// the external-session prune's marker and its remembered sessions (2026-12-08)
+try { db.exec("ALTER TABLE shares ADD COLUMN pruned INTEGER NOT NULL DEFAULT 0") } catch {}
+try { db.exec("ALTER TABLE shares ADD COLUMN dropped TEXT NOT NULL DEFAULT '[]'") } catch {}
 
 type ShareRow = {
   id: string; secret: string; sessionID: string; ttlDays: number; ttlHours?: number; private?: string; createdAt: number; lastActive: number
   pluginSeen: number; rev: number; status: string; ownerId: string | null; frozen: number
   auth: string | null; tokens: string; attempts: string; finalizeAt: number | null; custom: string
   summaries?: string; lastViewerAt?: number; title?: string | null; paused?: number
+  pruned?: number; dropped?: string
 }
 
 const q = {
@@ -673,6 +677,12 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   let privChanged = false
   let summariesDirty = false
   const tx = db.transaction(() => {
+    // what the share stored goes once per rule version, the frame's own
+    // record of one every time (worker parity); what the frame carries
+    // of them lands nothing
+    const dropped = new Set<string>(JSON.parse(share.dropped || "[]"))
+    pruneExternalSessions(share, dropped, frameSessionRecords(body.data), frameLinks(body.data, share.sessionID))
+    share.dropped = JSON.stringify([...dropped])
     // Wave 3 data-inventory split: pmeta items (machine-local facts)
     // never become public item shards - they merge into shares.private
     // and reach only AUTHENTICATED viewers (worker parity)
@@ -681,6 +691,8 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     const atts: Array<{ hash: string; mime: string; name: string; bytes: number; data: Uint8Array; packed: number }> = []
     for (const raw of body.data ?? []) {
       const it = raw as { type?: string; del?: boolean; sessionID?: string; data?: unknown }
+      const itemSid = it.sessionID ?? (it.type === "session" || it.type === "pmeta" ? (it.data as { id?: string } | undefined)?.id ?? "" : ((it.data as { sessionID?: string } | undefined)?.sessionID ?? share.sessionID ?? ""))
+      if (dropped.has(itemSid)) continue
       if (it?.type === "attachment") {
         // a payload moved out of a message too large for the item cap
         // (worker parity): one payload up to the plugin's own cap, never
@@ -829,6 +841,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   // a payload stored or swept is a write too (worker parity): the reply
   // must not be a noop, or the plugin would never hear what was swept
   const attsWrote = attStored > 0 || attsGone.length > 0
+  // a frame that only dropped sessions is a noop too: its rev stands
   if (!wrote && !privChanged && !summariesDirty && !statusChanged && !attsWrote) {
     return { status: 200, body: { ok: true, rev: share.rev, noop: true, status: displayStatus(share), paused: !!share.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
   }
@@ -919,6 +932,241 @@ function messageIndex(share: ShareRow, sessionID: string): Array<Array<unknown>>
   if (built && !stale && built.schema >= INDEX_SCHEMA) return rows.map(tupleOfRow)
   rebuildMessageIndex(share)
   return select().map(tupleOfRow)
+}
+
+/** The children a session's task calls name (its index rows' call
+ *  cells). A call that spawns a child sits in the parent's transcript. */
+const childrenNamed = (shareId: string, parent: string, named: Set<string> = new Set()): Set<string> => {
+  const out = new Set<string>(named)
+  if (!parent) return out
+  for (const r of db.query("SELECT tasks FROM msg_index WHERE shareId = ? AND sessionID = ? AND tasks != ''").all(shareId, parent) as Array<{ tasks: string }>) {
+    for (const pair of JSON.parse(r.tasks) as unknown[][]) if (typeof pair?.[1] === "string") out.add(pair[1])
+  }
+  return out
+}
+const NO_CHILDREN = new Set<string>()
+
+/** The session records a frame carries, as they will land: one per
+ *  session id, the last arrival wins (worker parity). */
+function frameSessionRecords(data: unknown[] | undefined): Array<Record<string, unknown>> {
+  const final = new Map<string, Record<string, unknown>>()
+  for (const raw of data ?? []) {
+    const it = raw as { type?: string; del?: boolean; data?: { id?: unknown } } | null
+    const id = it?.data?.id
+    if (it?.type !== "session" || typeof id !== "string" || !id) continue
+    if (it.del) final.delete(id)
+    else if (it.data && typeof it.data === "object") final.set(id, it.data as Record<string, unknown>)
+  }
+  return [...final.values()]
+}
+
+/** What a frame's messages say, as they will land (one action per
+ *  message id, last arrival wins, an item clipped like the write clips
+ *  it): the children its task calls name, by the session that made the
+ *  call (the index rows are written after the prune reads the index),
+ *  and the sessions whose prompt carries the plugin's back-link stamp. */
+function frameLinks(data: unknown[] | undefined, root: string): { named: Map<string, Set<string>>; linked: Set<string> } {
+  const final = new Map<string, { sid: string; d: Record<string, unknown> }>()
+  for (const raw of data ?? []) {
+    const it = raw as { type?: string; sessionID?: string; del?: boolean; data?: { id?: string; sessionID?: string } } | null
+    const id = it?.data?.id
+    if (it?.type !== "message" || typeof id !== "string" || !id) continue
+    if (it.del) {
+      final.delete(id)
+      continue
+    }
+    const fitted = fitItem(raw) as { sessionID?: string; data?: Record<string, unknown> }
+    final.set(id, { sid: it.sessionID ?? it.data.sessionID ?? root, d: fitted.data ?? {} })
+  }
+  const named = new Map<string, Set<string>>()
+  const linked = new Set<string>()
+  for (const { sid, d } of final.values()) {
+    if ((d.type === "user" || d.role === "user") && typeof (d.metadata as { toolCallID?: unknown } | undefined)?.toolCallID === "string") linked.add(sid)
+    for (const p of (Array.isArray(d.content) ? (d.content as Array<Record<string, unknown>>) : [])) {
+      if (p?.type !== "tool") continue
+      const meta = ((p.state as { metadata?: Record<string, unknown> } | undefined)?.metadata ?? p.metadata) as Record<string, unknown> | undefined
+      const child = meta?.sessionID ?? meta?.sessionId
+      if (typeof child !== "string" || !child) continue
+      if (!named.has(sid)) named.set(sid, new Set())
+      named.get(sid)!.add(child)
+    }
+  }
+  return { named, linked }
+}
+
+const NO_LINKS = { named: new Map<string, Set<string>>(), linked: new Set<string>() }
+
+/** Drop the sessions another tool started under the shared one (Magic
+ *  Context's; `isExternalSession` in share-index.mjs, worker
+ *  `pruneSessions` parity) with everything of theirs: item rows, index
+ *  rows, their summary and private facts. Nothing a reader could reach
+ *  changes, so the rev stands and nothing is broadcast. Two passes in
+ *  one: the frame's own session records (`pending`) on every write, so
+ *  a plugin older than the task-named-children rule cannot put one
+ *  back; and what the share stores, once per rule version. `dropped`
+ *  receives them (kept on the share, the last 2000): a frame naming one
+ *  again lands nothing. Runs inside the caller's transaction. Returns
+ *  the sessions dropped. */
+function pruneExternalSessions(share: ShareRow, dropped: Set<string>, pending: Array<Record<string, unknown>>, links: { named: Map<string, Set<string>>; linked: Set<string> }): string[] {
+  const shareId = share.id
+  // a session remembered as dropped that this frame takes back: a task
+  // call of a session that stays, where the child's record (the frame's,
+  // else the stored one) names that session its parent; or a prompt of
+  // the session's own carrying the back-link stamp. Its record can reach
+  // the server one frame before its call (a plugin flushing between the
+  // two), and the next backfill sends the session again
+  // A session comes back only through its own parent: the frame's
+  // record of it, with a parent that stays and a task call of that
+  // parent naming it (this frame's, or one already stored); a call of
+  // the frame for a session whose record it does not carry (the stored
+  // record then names the parent); or a prompt of the session's own with
+  // the back-link stamp, again under a parent that stays.
+  let takenBack = false
+  const storedParent = (child: string): string => {
+    const row = db.query("SELECT item FROM items WHERE shareId = ? AND key = ?").get(shareId, `session/${child}`) as { item: string } | undefined
+    return row ? String((JSON.parse(row.item) as { data?: { parentID?: string } }).data?.parentID ?? "") : ""
+  }
+  for (const record of pending) {
+    const child = String(record.id ?? "")
+    const parent = String(record.parentID ?? "")
+    if (!child || !dropped.has(child) || !parent || dropped.has(parent)) continue
+    if (!(links.named.get(parent)?.has(child) || childrenNamed(shareId, parent).has(child))) continue
+    dropped.delete(child)
+    takenBack = true
+  }
+  for (const [caller, children] of links.named) {
+    // a dropped session's calls say nothing
+    if (dropped.has(caller)) continue
+    for (const child of children) {
+      if (!dropped.has(child) || pending.some((d) => String(d.id ?? "") === child)) continue
+      if (storedParent(child) !== caller) continue
+      dropped.delete(child)
+      takenBack = true
+    }
+  }
+  for (const sid of links.linked) {
+    if (!dropped.has(sid)) continue
+    const record = pending.find((d) => String(d.id ?? "") === sid)
+    const parent = record ? String(record.parentID ?? "") : storedParent(sid)
+    if (!parent || dropped.has(parent)) continue
+    dropped.delete(sid)
+    takenBack = true
+  }
+  const unpruned = (share.pruned ?? 0) < PRUNE_VERSION
+  if (unpruned) {
+    // the message ids to delete come from the index, and a child a call
+    // names from its rows: a share never read since the index shipped
+    // has none yet (it builds on first read)
+    messageIndex(share, share.sessionID)
+  }
+  // `external`: of the tool's kind, and nothing names it a subagent: no
+  // task call of its parent (stored, or in this frame), no prompt of its
+  // own with the back-link stamp (this frame's, else its stored prompts:
+  // shares older than the call stamp name a real subagent that way only,
+  // the viewer's fallback for them)
+  const external = (data: Record<string, unknown>): boolean => {
+    const sid = String(data?.id ?? "")
+    const parent = String(data.parentID ?? "")
+    if (isExternalSession(data, childrenNamed(shareId, parent, links.named.get(parent)))) {
+      if (links.linked.has(sid)) return false
+      // bounded like the worker: a subagent's stamp sits on the prompts its
+    // calls paired, and no session of the tool has anything near this many
+    for (const r of db.query("SELECT msgId FROM msg_index WHERE shareId = ? AND sessionID = ? AND role = 'user' ORDER BY created, msgId LIMIT 64").all(shareId, sid) as Array<{ msgId: string }>) {
+        const row = db.query("SELECT item FROM items WHERE shareId = ? AND key = ?").get(shareId, `message/${r.msgId}`) as { item: string } | undefined
+        const m = row ? (JSON.parse(row.item) as { data?: { metadata?: { toolCallID?: unknown } } }) : undefined
+        if (typeof m?.data?.metadata?.toolCallID === "string") return false
+      }
+      return true
+    }
+    return false
+  }
+  const verdict = new Map<string, boolean>() // candidate -> dropped
+  const judge = (data: Record<string, unknown> | undefined) => {
+    const sid = String(data?.id ?? "")
+    // only a session of the tool's kind is a candidate, here as everywhere
+    if (!sid || sid === share.sessionID || dropped.has(sid) || verdict.has(sid) || !isExternalSession(data, NO_CHILDREN)) return
+    const parent = String(data?.parentID ?? "")
+    // a dropped session's kind children follow it, whatever it called:
+    // its record is gone, and with it their line to the shared session
+    verdict.set(sid, dropped.has(parent) || external(data as Record<string, unknown>))
+  }
+  for (const data of pending) judge(data)
+  let stored: Array<{ data?: Record<string, unknown> }> = []
+  if (unpruned) {
+    stored = (db.query("SELECT item FROM items WHERE shareId = ? AND key LIKE 'session/%' AND del = 0").all(shareId) as Array<{ item: string }>).map((r) => ({ data: (JSON.parse(r.item) as { data?: Record<string, unknown> }).data }))
+    for (const { data } of stored) judge(data)
+  }
+  // a parent this pass drops takes the children of the tool's kind with it
+  const records = [...pending, ...stored.map((s) => s.data ?? {})]
+  for (let again = true; again; ) {
+    again = false
+    for (const data of records) {
+      const sid = String(data?.id ?? "")
+      if (verdict.get(sid) !== false || verdict.get(String(data?.parentID ?? "")) !== true) continue
+      verdict.set(sid, true)
+      again = true
+    }
+  }
+  const dropping = [...verdict].filter(([, d]) => d).map(([sid]) => sid)
+  for (const sid of dropping) dropped.add(sid)
+  if (unpruned) {
+    db.query("UPDATE shares SET pruned = ? WHERE id = ?").run(PRUNE_VERSION, shareId)
+    share.pruned = PRUNE_VERSION
+  }
+  if (!dropping.length && !takenBack) return dropping
+  if (dropping.length) {
+    // exact keys and exact prefixes (an id holds `_`, a wildcard to LIKE)
+    const del = db.query("DELETE FROM items WHERE shareId = ? AND (key = ? OR key = ? OR key = ? OR substr(key, 1, length(?)) = ? OR substr(key, 1, length(?)) = ?)")
+    // a part key is `part/<message id>/<part id>`: exact only when the
+    // message id holds no slash and the rest after it none either
+    const delParts = db.query("DELETE FROM items WHERE shareId = ? AND substr(key, 1, length(?)) = ? AND instr(substr(key, length(?) + 1), '/') = 0")
+    const delRow = db.query("DELETE FROM items WHERE shareId = ? AND key = ?")
+    const sel = db.query("SELECT msgId FROM msg_index WHERE shareId = ? AND sessionID = ?")
+    const delIdx = db.query("DELETE FROM msg_index WHERE shareId = ? AND sessionID = ?")
+    const gone = new Set(dropping)
+    for (const sid of dropping) {
+      const sp = `system_prompt/${sid}/`
+      const tl = `tools/${sid}/`
+      del.run(shareId, `session/${sid}`, `model/${sid}`, `session_diff/${sid}`, sp, sp, tl, tl)
+      for (const r of sel.all(shareId, sid) as Array<{ msgId: string }>) {
+        delRow.run(shareId, `message/${r.msgId}`)
+        const part = `part/${r.msgId}/`
+        delParts.run(shareId, part, part, part)
+      }
+      delIdx.run(shareId, sid)
+    }
+    // the tombstone rows of messages the host deleted before the drop
+    for (const r of db.query("SELECT key, item FROM items WHERE shareId = ? AND key LIKE 'message/%' AND del = 1").all(shareId) as Array<{ key: string; item: string }>) {
+      const m = JSON.parse(r.item) as { sessionID?: string; data?: { sessionID?: string } } | null
+      if (gone.has(m?.sessionID ?? m?.data?.sessionID ?? "")) delRow.run(shareId, r.key)
+    }
+    const summaries: Record<string, unknown> = JSON.parse(share.summaries || "{}")
+    const priv: Record<string, unknown> = JSON.parse(share.private || "{}")
+    let touched = false
+    for (const sid of dropping) {
+      if (sid in summaries) {
+        delete summaries[sid]
+        touched = true
+      }
+      if (sid in priv) {
+        delete priv[sid]
+        touched = true
+      }
+    }
+    if (touched) {
+      db.query("UPDATE shares SET summaries = ?, private = ? WHERE id = ?").run(JSON.stringify(summaries), JSON.stringify(priv), shareId)
+      // the rest of this frame reads the row's copies: left stale it would
+      // write the dropped entries back
+      share.summaries = JSON.stringify(summaries)
+      share.private = JSON.stringify(priv)
+    }
+  }
+  // remembered (the last 2000) on the row: the next frame reads it
+  db.query("UPDATE shares SET dropped = ? WHERE id = ?").run(JSON.stringify([...dropped].slice(-2000)), shareId)
+  share.dropped = JSON.stringify([...dropped])
+  // the cached whole-share envelopes still list the dropped sessions
+  dataCacheInvalidate(shareId)
+  return dropping
 }
 
 /** Rebuild every session's index of a share from the item rows, once.
@@ -2032,7 +2280,7 @@ function htmlEscape(s: string): string {
 // Bun imports the wasm module natively)
 import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP, INDEX_SCHEMA, pageBudget } from "../tools/share-index.mjs"
+import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP, INDEX_SCHEMA, pageBudget, isExternalSession, PRUNE_VERSION } from "../tools/share-index.mjs"
 import { fitItem } from "../tools/fit-item.mjs"
 import { attachmentResponse, decodeBase64, encodeBase64 } from "../tools/attachment-type.mjs"
 import { compressBytes, decompressBytes } from "../tools/block-codec.mjs"
@@ -2330,6 +2578,13 @@ async function pluginInit(ws: Bun.WebSocket<WsData>, data: PluginData, frame: Fr
     // attach = the plugin is actively here: cancel finalize, note the
     // contact, and keep TTL from expiring under a live-but-quiet session
     db.query("UPDATE shares SET pluginSeen = ?, lastActive = ?, finalizeAt = NULL WHERE id = ?").run(Date.now(), Date.now(), share.id)
+    // sessions another tool started, stored by an older plugin, go now
+    // (worker parity: the attach pass); a share never read since the
+    // index shipped builds it first
+    if ((share.pruned ?? 0) < PRUNE_VERSION) {
+      messageIndex(share, share.sessionID)
+      db.transaction(() => pruneExternalSessions(share, new Set<string>(JSON.parse(share.dropped || "[]")), [], NO_LINKS))()
+    }
     // resume retroactively applies/updates/clears the read gate (worker parity).
     // The plugin sends BOTH fields on EVERY attach — only rotate when the
     // credentials actually CHANGED (an unconditional re-hash logged every
