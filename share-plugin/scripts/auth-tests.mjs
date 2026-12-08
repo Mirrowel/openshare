@@ -700,6 +700,7 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     root.send({ op: "sync", seq: 1, items: [item45("msg_t45r", "ses_t45r")] })
     const ra = await root.wait("ack")
     ok("T45b an admin socket's ack carries the day's rows", typeof ra.gov?.rows === "number" && ra.gov.rows > 0, JSON.stringify(ra.gov))
+    ok("T45e an admin socket's ack carries the share's size on the server, as stored", typeof ra.gov?.bytes === "number" && ra.gov.bytes > 0 && ra.gov.bytes < 100_000, JSON.stringify(ra.gov))
     root.close()
     const user = wsSession(W1, E)
     await user.open()

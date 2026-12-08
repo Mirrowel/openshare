@@ -5,35 +5,55 @@
 // its size; reads are fifty times cheaper than writes):
 //
 //   live             {rev, status, presence, governor, win, winMeta,
-//                     winTuples, winDel, rows, nextRow, gc, ix, ixD,
-//                     sv, wd, epoch}
+//                     winTuples, winDel, open, mrefs, rows, nextRow, gc,
+//                     ix, ixD, sv, wd, epoch, fmt}. winTuples holds each
+//                     session's window tuples keyed by message id, so an
+//                     upsert is one write whatever the window holds (the
+//                     readers sort once, when they merge)
 //                     written once per sync, by the frame chain
 //                     only, inside the sync's transaction. `sv` counts
 //                     each session's index changes and `wd` the pending
 //                     delete changes: the readers' index cache is keyed
 //                     on them, so a sync invalidates exactly what it
 //                     touched
-//   m:<sid>:<n>      a frozen row: {n, rmax, items: {id: {r, i}}, h: {id:
-//                     hash}}, listed on `live` as [n, rmax, bytes]. Never
-//                     mutated once `live` points at it: a
-//                     changed or deleted message rewrites its row under a
-//                     NEW number (copy-on-write) and the old key is deleted
-//                     in the same sync, so no body outlives its message
+//   live.open[sid]   the session's open row, on the content row: the
+//                     messages changed since the last seal. A new
+//                     message joins its tail as plain JSON; a tail past
+//                     BLOCK_BYTES closes into a block (compressed once,
+//                     never edited); a seal turns the whole row into a
+//                     frozen row as it is, blocks untouched
+//   m:<sid>:<n>      a frozen row: {n, rmax, bytes, plain, blk: [{z,
+//                     rmax, plain, n, ids}]}, listed on `live` as [n,
+//                     rmax, bytes, plain]. Never mutated once `live`
+//                     points at it: a changed or deleted message
+//                     rewrites its row under a NEW number
+//                     (copy-on-write) and the old key is deleted in the
+//                     same sync, so no body outlives its message. Only
+//                     the one block the message sits in is compressed
+//                     again; every other block is carried over
 //   ix:<sid>:<b>     index bucket b of a session: {t: wire tuples, l: {id:
-//                     rowNo}, d: {id: {r}} (delete markers, kept for the
-//                     share's life), dmax}. At most IX_TUPLES tuples and
-//                     IX_TUPLES markers, so no row grows with a long session
+//                     [rowNo, hash]}, d: {id: {r}} (delete markers, kept
+//                     for the share's life), dmax}. At most IX_TUPLES
+//                     tuples and IX_TUPLES markers, so no row grows with
+//                     a long session
 //   i:session/...    skeleton items, one key each, unchanged
 //
-// The window (`win`) holds every message changed since the share's hot
-// row last sealed, each id once. When its serialized size passes
-// WIN_BYTES the window seals per session: new messages go into fresh
-// frozen rows, changed sealed ones rewrite theirs, the buckets are
-// rewritten, and the window empties. Readers merge bucket tuples with
-// window tuples (the window wins) and subtract deletes, so a seal never
-// changes what a reader sees. A delete whose row a step could not
-// rewrite yet is a pending marker (`winDel`) still naming that row; the
-// message is gone for every reader from the moment the delete landed.
+// Bodies live in compressed blocks (tools/block-codec.mjs): a block is
+// a JSON array of [id, rev, item], so 256 KB of transcript text is about
+// 45 KB on disk where a serialized object row was 290 KB. The window
+// (`win` names every message changed since the last seal, `open` holds
+// their bodies) seals when its real size passes WIN_BYTES or it holds
+// WIN_ITEMS messages. Per session: the open row becomes one frozen row,
+// changed sealed messages rewrite theirs, the buckets are rewritten, and
+// the session's window empties. Readers merge bucket tuples with window
+// tuples (the window wins) and subtract deletes, so a seal never changes
+// what a reader sees. A delete whose row a step could not rewrite yet is
+// a pending marker (`winDel`) still naming that row; the message is gone
+// for every reader from the moment the delete landed.
+//
+// `mrefs` holds the `media:` hashes each message references (only
+// messages that have any), so the attachment sweep decides from the
+// content row and reads no body.
 //
 // Everything here runs inside the caller's `storage.transaction()`:
 // a step either lands whole or not at all, and a replayed frame after a
@@ -44,16 +64,42 @@
 // naming its row, a changed sealed message as a window entry), readers
 // see the final state from the first step on, and the caller runs
 // `drainDeferred` and `sealIfNeeded` again until nothing is deferred.
+//
+// A share written before the block format (`fmt` absent: window bodies
+// as objects, rows as {items, h}) reads the same way until
+// `convertRows` rewrites it, on the plugin's next attach or first write.
 
-import { byCreated, indexApply, tupleOf, INDEX_SCHEMA } from "../tools/share-index.mjs"
+import { byCreated, tupleOf, INDEX_SCHEMA } from "../tools/share-index.mjs"
+import { packBlock, unpackBlock, compressBytes, decompressBytes } from "../tools/block-codec.mjs"
+import { decodeBase64 } from "../tools/attachment-type.mjs"
 
 export const LAYOUT = 3
 
-/** Serialized window (bodies, hashes, tuples and pending delete markers)
- * that triggers a seal. */
-export const WIN_BYTES = 2_000_000
-/** A frozen row's body budget; one oversize item gets a row of its own. */
-export const SEG_BYTES = 2_000_000
+/** Row format of the content row and the frozen rows: 4 = bodies in
+ *  compressed blocks. A row without it was written before and converts
+ *  (`convertRows`). */
+export const ROW_FORMAT = 4
+
+/** Real size of the window (blocks, tail, hashes, tuples and pending
+ * delete markers) that triggers a seal. Blocks are compressed, so this
+ * holds about eight times the transcript the same budget held as
+ * objects; every sync rewrites the content row, so this is also the most
+ * a sync writes and reads back. */
+export const WIN_BYTES = 3_000_000
+/** Or this many messages: the window's per-message maps are plain and
+ *  grow with the count, not with the bytes. */
+export const WIN_ITEMS = 5_000
+/** Plain characters a block packs before the next one starts; one
+ *  oversize message gets a block of its own. A page read decompresses
+ *  one block per screenful, about 2 ms. */
+export const BLOCK_BYTES = 256_000
+/** No stored value is written past this: the store's limit is 8 MB and
+ *  an over-limit value fails at the final write of a transaction. */
+export const ROW_MAX = 7_500_000
+/** A row built by a migration also stops at this much plain text, for
+ *  text that compresses better than WIN_BYTES worth (a migration packs
+ *  its rows as it goes and closes one at WIN_BYTES stored). */
+export const MIGRATE_ROW_PLAIN = 16_000_000
 /** Tuples, and separately delete markers, per index bucket. */
 export const IX_TUPLES = 4000
 /** A bucket is also kept under this serialized size: a tuple carries a
@@ -79,11 +125,12 @@ export const LIVE_MAX_BYTES = 6_000_000
 export const KEY_BATCH = 128
 
 /** Frozen rows one transaction may rewrite or drop from (`applyMessages`,
- * `sealIfNeeded`, `drainDeferred`). A transaction holds the whole object
- * while it runs and the object dies near 128 MB of writes in one commit
- * (measured: 60 rows of 2 MB pass, 70 die), so a frame that touches more
- * rows leaves the rest recorded on the content row and the worker's next
- * step finishes it. */
+ * `sealIfNeeded`, `drainDeferred`) or convert (`convertRows`). A
+ * transaction holds the whole object while it runs and the object dies
+ * near 128 MB of writes in one commit (measured on object rows: 60 rows
+ * of 2 MB pass, 70 die), so a frame that touches more rows leaves the
+ * rest recorded on the content row and the worker's next step finishes
+ * it. */
 export const BLOCK_BUDGET = 16
 
 /** A transaction's block budget: `left` rows may still be rewritten,
@@ -109,11 +156,15 @@ export function newLive(hot) {
   return {
     v: LAYOUT,
     layout: LAYOUT,
+    fmt: ROW_FORMAT,
     ...hot,
     win: {},
     winMeta: {},
     winTuples: {},
     winDel: {},
+    open: {},
+    mrefs: {},
+    mrefsBuilt: true,
     rows: {},
     nextRow: {},
     gc: [],
@@ -127,21 +178,31 @@ export function newLive(hot) {
 
 /** A working copy of a hot row: the maps a frame may change are copied
  * (one level), so a rolled-back transaction leaves the instance's cached
- * row untouched. A row written before the cache existed gets its epoch
+ * row untouched. An open row's blocks are never edited, so its copy
+ * shares them. A row written before the cache existed gets its epoch
  * here, so its next real write makes it cacheable. */
 export function forkLive(live) {
+  const open = {}
+  for (const [sid, o] of Object.entries(live.open ?? {})) open[sid] = { ...o, tail: Object.fromEntries(Object.entries(o.tail ?? {}).map(([id, t]) => [id, { ...t }])), blk: [...(o.blk ?? [])] }
+  const copy = (m) => Object.fromEntries(Object.entries(m ?? {}).map(([k, v]) => [k, { ...v }]))
   return {
     ...live,
-    win: { ...live.win },
-    winMeta: { ...live.winMeta },
-    winTuples: { ...live.winTuples },
-    winDel: { ...live.winDel },
-    rows: { ...live.rows },
-    nextRow: { ...live.nextRow },
-    gc: [...live.gc],
-    ix: { ...live.ix },
-    ixD: { ...live.ixD },
-    sv: { ...live.sv },
+    // the window's entries (the block and position a message sits at, the
+    // row a pending delete still waits for) are edited in place, so each
+    // gets its own copy
+    win: copy(live.win),
+    winMeta: { ...(live.winMeta ?? {}) },
+    // the window's tuples are edited in place too
+    winTuples: Object.fromEntries(Object.entries(live.winTuples ?? {}).map(([sid, list]) => [sid, Array.isArray(list) ? [...list] : { ...list }])),
+    winDel: copy(live.winDel),
+    open,
+    mrefs: { ...(live.mrefs ?? {}) },
+    rows: { ...(live.rows ?? {}) },
+    nextRow: { ...(live.nextRow ?? {}) },
+    gc: [...(live.gc ?? [])],
+    ix: { ...(live.ix ?? {}) },
+    ixD: { ...(live.ixD ?? {}) },
+    sv: { ...(live.sv ?? {}) },
     epoch: live.epoch ?? crypto.randomUUID(),
   }
 }
@@ -229,11 +290,6 @@ export async function listKeys(storage, prefix) {
 const rowItem = (v) => (v && typeof v === "object" && v.i !== undefined && (v.r !== undefined || v.d === 1) ? v.i : v)
 const sessionOf = (it) => it?.sessionID ?? it?.data?.sessionID ?? ""
 const tomb = (id, sid) => ({ type: "message", sessionID: sid, data: { id }, del: true })
-const rmaxOf = (items) => {
-  let m = 0
-  for (const w of Object.values(items)) if (w.r > m) m = w.r
-  return m
-}
 const rowsOf = (live, sid) => live.rows[sid]
 const setRows = (live, sid, list) => {
   live.rows[sid] = list
@@ -253,49 +309,359 @@ const locRow = (v) => (Array.isArray(v) ? v[0] : v)
 const locHash = (v) => (Array.isArray(v) ? v[1] : undefined)
 const locOf = (n, h) => (h === undefined ? n : [n, h])
 
+// ---- blocks, rows and the open row -----------------------------------------
+
+/** Picture references remembered on the content row, at most: past this
+ *  many the sweep reads the bodies instead (a session never comes near
+ *  it; the bound is here so the row cannot grow without one). */
+export const MREFS_MAX = 20_000
+
+/** What the content row's envelope costs per tail entry on top of its
+ * text, and per block on top of its bytes. */
+const TAIL_OVERHEAD = 24
+const BLOCK_OVERHEAD = 64
+
+const emptyRow = (n) => ({ n, rmax: 0, bytes: 0, plain: 0, blk: [] })
+/** An open row takes a row number only once it freezes into a frozen
+ *  row: most never do (their messages change again, or leave for a row
+ *  they already sit in). */
+const newOpen = () => ({ rmax: 0, bytes: 0, plain: 0, tail: {}, blk: [] })
+const openRow = (live, sid) => {
+  live.open ??= {}
+  return live.open[sid] ?? (live.open[sid] = newOpen(live, sid))
+}
+
+/** Recompute an open row's size and newest rev from its blocks and tail. */
+function recount(o) {
+  let bytes = 0
+  let plain = 0
+  let rmax = 0
+  for (const b of o.blk) {
+    bytes += b.z.length + BLOCK_OVERHEAD
+    plain += b.plain
+    if (b.rmax > rmax) rmax = b.rmax
+  }
+  for (const [id, t] of Object.entries(o.tail)) {
+    bytes += t.s.length + id.length + TAIL_OVERHEAD
+    plain += t.s.length
+    if (t.r > rmax) rmax = t.r
+  }
+  o.bytes = bytes
+  o.plain = plain
+  o.rmax = rmax
+}
+
+/** An entry as it is packed: `[id, rev, itemJson]`. */
+const toText = ([id, r, it]) => [id, r, typeof it === "string" ? it : JSON.stringify(it)]
+
+const packEntries = (entries) => ({ ...packBlock(entries), ids: entries.map((e) => e[0]) })
+
+/** Fold entries `[id, rev, itemJson]` into blocks of at most BLOCK_BYTES
+ * plain characters and wrap them in a row. */
+function buildRow(n, entries) {
+  const blk = []
+  let cur = []
+  let len = 0
+  const flush = () => {
+    if (!cur.length) return
+    blk.push(packEntries(cur))
+    cur = []
+    len = 0
+  }
+  for (const [id, r, s] of entries) {
+    const size = s.length + id.length + TAIL_OVERHEAD
+    if (cur.length && len + size > BLOCK_BYTES) flush()
+    cur.push([id, r, s])
+    len += size
+  }
+  flush()
+  return finishRow({ n, blk })
+}
+
+/** A row's size on disk, plain size and newest rev from its blocks. */
+function finishRow(row) {
+  let bytes = 0
+  let plain = 0
+  let rmax = 0
+  for (const b of row.blk) {
+    bytes += b.z.length + BLOCK_OVERHEAD
+    plain += b.plain
+    if (b.rmax > rmax) rmax = b.rmax
+  }
+  return { ...row, rmax, bytes, plain }
+}
+
+/** Every message a row holds and where: id -> [block, position]. */
+const rowPositions = (row) => {
+  const out = new Map()
+  row.blk.forEach((b, bi) => (b.ids ?? []).forEach((id, k) => out.set(id, [bi, k])))
+  return out
+}
+
+/** Rewrite one block without the ids in `drop` and with each entry of
+ * `change` (id -> [rev, item]) in place of its original. A block left
+ * empty stays as a placeholder so the other blocks keep their numbers. */
+function repack(block, drop, change) {
+  const entries = []
+  for (const e of unpackBlock(block)) {
+    if (drop.has(e[0])) continue
+    const c = change.get(e[0])
+    entries.push(c ? [e[0], c[0], typeof c[1] === "string" ? c[1] : JSON.stringify(c[1])] : toText(e))
+  }
+  return packEntries(entries)
+}
+
+/** The entries of a row in block order: `[id, rev, item]`. A row from
+ * before the block format (an `items` object) reads the same way until
+ * its conversion. */
+export function rowEntries(row) {
+  const out = []
+  if (!row) return out
+  if (Array.isArray(row.blk)) {
+    for (const b of row.blk) if (b.n) out.push(...unpackBlock(b))
+  } else {
+    for (const [id, w] of Object.entries(row.items ?? {})) out.push([id, w.r, w.i])
+  }
+  return out
+}
+
+/** Some messages of a frozen row by id: `{out: id -> [rev, item],
+ * missing}`. Of a block row only the blocks the asked ids sit in are
+ * decompressed; a row from before the format reads its object. */
+async function rowSome(storage, sid, n, ids) {
+  const row = await storage.get(segKey(sid, n))
+  const out = new Map()
+  if (!row) return { out, missing: ids.length }
+  if (!Array.isArray(row.blk)) {
+    for (const id of ids) {
+      const w = row.items?.[id]
+      if (w) out.set(id, [w.r, w.i])
+    }
+    return { out, missing: ids.length - out.size }
+  }
+  const pos = rowPositions(row)
+  const parsed = new Map()
+  let missing = 0
+  for (const id of ids) {
+    const p = pos.get(id)
+    if (!p) {
+      missing++
+      continue
+    }
+    if (!parsed.has(p[0])) parsed.set(p[0], unpackBlock(row.blk[p[0]]))
+    const e = parsed.get(p[0])[p[1]]
+    if (e && e[0] === id) out.set(id, [e[1], e[2]])
+    else missing++
+  }
+  return { out, missing }
+}
+
+/** Every entry of a session's open row: blocks first, then the tail. */
+function openEntries(o) {
+  const out = []
+  for (const b of o.blk) if (b.n) out.push(...unpackBlock(b))
+  for (const [id, t] of Object.entries(o.tail)) out.push([id, t.r, JSON.parse(t.s)])
+  return out
+}
+
+/** The item a window entry holds: from its session's tail, or from the
+ * closed block it sits in. Undefined when the entry has no body (a
+ * share from before the format, before its conversion). */
+function winItem(live, id) {
+  const o = live.open?.[live.winMeta[id]?.[0]]
+  if (!o) return undefined
+  const at = live.win[id]?.at
+  if (!Array.isArray(at)) return o.tail[id] ? JSON.parse(o.tail[id].s) : undefined
+  const e = unpackBlock(o.blk[at[0]])[at[1]]
+  return e && e[0] === id ? e[2] : undefined
+}
+
+/** Put a message on a session's open tail: `s` is its stored JSON. The
+ * window names it at position 0 (the tail). */
+function stage(live, o, id, r, s) {
+  o.tail[id] = { r, s }
+  o.bytes += s.length + id.length + TAIL_OVERHEAD
+  o.plain += s.length
+  if (r > o.rmax) o.rmax = r
+  live.win[id] = { r, at: 0 }
+}
+
+/** Take one message out of its session's open row (it changed again, or
+ * was deleted): out of the tail, or out of its closed block, which is
+ * the one block compressed again. */
+function unstage(live, o, id) {
+  const t = o.tail[id]
+  if (t) {
+    delete o.tail[id]
+    o.bytes -= t.s.length + id.length + TAIL_OVERHEAD
+    o.plain -= t.s.length
+    if (t.r === o.rmax) recount(o)
+    return
+  }
+  const at = live.win[id]?.at
+  if (!Array.isArray(at) || !o.blk[at[0]]) return
+  const entries = unpackBlock(o.blk[at[0]])
+    .filter((e) => e[0] !== id)
+    .map(toText)
+  o.blk[at[0]] = packEntries(entries)
+  entries.forEach((e, k) => {
+    live.win[e[0]].at = [at[0], k]
+  })
+  recount(o)
+}
+
+/** Close a session's open tail into blocks once it holds at least
+ * `threshold` plain characters (0 closes whatever is there). Each block
+ * is compressed once here and never edited again. */
+function closeTail(live, o, threshold = BLOCK_BYTES) {
+  let plain = 0
+  for (const t of Object.values(o.tail)) plain += t.s.length
+  if (!plain || plain < threshold) return
+  let cur = []
+  let len = 0
+  const flush = () => {
+    if (!cur.length) return
+    const bi = o.blk.push(packBlock(cur)) - 1
+    cur.forEach((e, k) => {
+      live.win[e[0]].at = [bi, k]
+    })
+    cur = []
+    len = 0
+  }
+  for (const [id, t] of Object.entries(o.tail)) {
+    const size = t.s.length + id.length + TAIL_OVERHEAD
+    if (cur.length && len + size > BLOCK_BYTES) flush()
+    cur.push([id, t.r, t.s])
+    len += size
+  }
+  flush()
+  o.tail = {}
+  recount(o)
+}
+
+/** Close every open tail that has reached its block size, and forget the
+ * open rows a frame left empty. */
+function settleOpen(live) {
+  for (const [sid, o] of Object.entries(live.open)) {
+    closeTail(live, o)
+    if (!o.blk.some((b) => b.n) && !Object.keys(o.tail).length) delete live.open[sid]
+  }
+}
+
+const MEDIA_RE = /media:([0-9a-f]{64})/g
+
+/** The stored content hash of a sealed message whose locator predates
+ *  the hash riding along: from its row's `h`, or from the block it sits
+ *  in. Undefined when the row no longer holds it. */
+async function sealedHashOf(storage, sid, n, id) {
+  const row = await storage.get(segKey(sid, n))
+  if (!row) return undefined
+  if (!Array.isArray(row.blk)) return row.h?.[id]
+  const p = rowPositions(row).get(id)
+  if (!p) return undefined
+  const e = unpackBlock(row.blk[p[0]])[p[1]]
+  return e && e[0] === id ? hashJson(JSON.stringify(e[2])) : undefined
+}
+
+/** Every `media:` hash an item's stored JSON references, once each. */
+export function mediaRefsOf(item) {
+  const text = typeof item === "string" ? item : JSON.stringify(item)
+  const out = []
+  MEDIA_RE.lastIndex = 0
+  for (const m of text.matchAll(MEDIA_RE)) if (!out.includes(m[1])) out.push(m[1])
+  return out
+}
+
+/** Remember (or forget) what a message references, as it enters the
+ * window or as an old row converts. */
+function noteRefs(live, id, item) {
+  live.mrefs ??= {}
+  // a share with more picture-bearing messages than this table may hold
+  // reads their references from the bodies again when it sweeps
+  if (Object.keys(live.mrefs).length >= MREFS_MAX && !live.mrefs[id]) {
+    live.mrefs = {}
+    live.mrefsBuilt = false
+    return
+  }
+  const refs = mediaRefsOf(item)
+  if (refs.length) live.mrefs[id] = refs
+  else delete live.mrefs[id]
+}
+
 /** Rewrite one frozen row without some of its messages: under a new
  * number when anything remains (every id it keeps is repointed), gone
  * when nothing does. The old key goes to the garbage list. A delete that
  * was left waiting for this row leaves with it, so no rewrite ever
- * carries a deleted body forward. Returns the buckets it repointed (the
- * caller marks them dirty). `idx` is the session's working-copy index. */
+ * carries a deleted body forward. Only the blocks that lose a message
+ * are compressed again. Returns the buckets it repointed (the caller
+ * marks them dirty). `idx` is the session's working-copy index. */
 async function dropFromRow(storage, live, sid, idx, n, ids, io) {
-  const row = (await storage.get(segKey(sid, n))) ?? { n, rmax: 0, items: {}, h: {} }
+  const old = (await storage.get(segKey(sid, n))) ?? emptyRow(n)
   const gone = new Set(ids)
   for (const id of pendingOn(live, sid, n)) {
     gone.add(id)
     delete live.winDel[id].n
   }
-  for (const id of gone) {
-    delete row.items[id]
-    delete row.h[id]
-  }
-  const kept = Object.keys(row.items)
   setRows(live, sid, [...(rowsOf(live, sid) ?? [])])
   live.gc.push(segKey(sid, n))
+  let row
+  if (Array.isArray(old.blk)) {
+    const pos = rowPositions(old)
+    const blk = [...old.blk]
+    const byBlock = new Map()
+    for (const id of gone) {
+      const p = pos.get(id)
+      if (!p) continue
+      if (!byBlock.has(p[0])) byBlock.set(p[0], new Set())
+      byBlock.get(p[0]).add(id)
+    }
+    for (const [bi, drop] of byBlock) blk[bi] = repack(blk[bi], drop, new Map())
+    row = finishRow({ ...old, blk })
+  } else {
+    // a row from before the block format becomes one as it is rewritten
+    const kept = rowEntries(old).filter((e) => !gone.has(e[0]))
+    // a message that also sits in the window shows that body: its frozen copy must not speak for it
+    for (const [id, , it] of kept) if (!live.win[id]) noteRefs(live, id, it)
+    row = buildRow(n, kept.map(toText))
+  }
+  const at = rowPositions(row)
   const touched = new Set()
-  if (!kept.length) {
+  if (!at.size) {
     setRows(live, sid, rowsOf(live, sid).filter((e) => e[0] !== n))
     return touched
   }
   const nn = allocRow(live, sid)
-  const bytes = JSON.stringify(row.items).length
-  const rmax = rmaxOf(row.items)
-  await io.put(segKey(sid, nn), { n: nn, rmax, items: row.items, h: row.h })
-  setRows(live, sid, rowsOf(live, sid).map((e) => (e[0] === n ? [nn, rmax, bytes] : e)))
+  row.n = nn
+  await io.put(segKey(sid, nn), row)
+  setRows(live, sid, rowsOf(live, sid).map((e) => (e[0] === n ? [nn, row.rmax, row.bytes, row.plain] : e)))
   // the frame's locator cache follows, for the ids the row still holds
   // that are not in the window (a window entry keeps its -1)
-  for (const keptId of kept) {
-    const b = idx.buckets.find((x) => keptId in x.l)
+  for (const id of at.keys()) {
+    const b = idx.buckets.find((x) => id in x.l)
     if (b) {
-      // a bare row number becomes a pair here: the bucket grows by the hash
-      if (!Array.isArray(b.l[keptId])) growBucket(b, 80)
-      b.l[keptId] = locOf(nn, row.h[keptId])
+      b.l[id] = locOf(nn, locHash(b.l[id]) ?? old.h?.[id])
       touched.add(b)
     }
-    if (!live.win[keptId]) idx.loc.set(keptId, nn)
+    if (!live.win[id]) idx.loc.set(id, nn)
   }
   return touched
+}
+
+/** A session's window tuples in whatever form the row holds them: an
+ *  object keyed by id, or the array a row from before the block format
+ *  carries until its conversion. */
+const winList = (live, sid) => {
+  const list = Object.hasOwn(live.winTuples ?? {}, sid) ? live.winTuples[sid] : undefined
+  return Array.isArray(list) ? list : Object.values(list ?? {})
+}
+
+/** A session's window tuples as the object form (a row from before the
+ *  block format is converted as it is written). */
+const winMap = (live, sid) => {
+  const list = live.winTuples[sid]
+  if (list && !Array.isArray(list)) return list
+  live.winTuples[sid] = Object.fromEntries((list ?? []).map((t) => [t[0], t]))
+  return live.winTuples[sid]
 }
 
 /** A session's sealed state plus the window on top: `tuples` in display
@@ -334,7 +700,7 @@ export async function sessionIndex(storage, live, sid, cache) {
       if (locHash(v) !== undefined) hashes.set(id, locHash(v))
     }
   }
-  for (const t of own(live.winTuples, sid) ?? []) {
+  for (const t of winList(live, sid)) {
     if (dead.has(t[0])) continue
     byId.set(t[0], t)
     loc.set(t[0], -1)
@@ -362,21 +728,43 @@ export async function sessionIndex(storage, live, sid, cache) {
   return read
 }
 
-/** The window's serialized size (bodies, hashes, tuples and pending
- * delete markers). */
+/** The window's real size: its per-message maps plus every session's
+ * open row (blocks as stored, tail as text). */
 export function windowBytes(live) {
-  return JSON.stringify(live.win).length + JSON.stringify(live.winMeta).length + JSON.stringify(live.winTuples).length + JSON.stringify(live.winDel).length
+  let n = JSON.stringify(live.win).length + JSON.stringify(live.winMeta).length + JSON.stringify(live.winTuples).length + JSON.stringify(live.winDel).length
+  for (const o of Object.values(live.open ?? {})) n += o.bytes
+  return n
 }
 
-/** Message bytes of the share: sealed plus window (what the
+/** Whether the window seals at the end of a sync. */
+export const windowFull = (live) => windowBytes(live) > WIN_BYTES || Object.keys(live.winMeta).length >= WIN_ITEMS
+
+/** Plain message bytes of the share: sealed plus window (what the
  * single-response ceiling is checked against). */
 export function messageBytes(live) {
   let w = 0
-  for (const e of Object.values(live.win)) w += JSON.stringify(e.i).length
-  return w + frozenBytes(live)
+  for (const o of Object.values(live.open ?? {})) w += o.plain
+  for (const e of Object.values(live.win ?? {})) if (e?.i !== undefined) w += JSON.stringify(e.i).length
+  return w + frozenPlain(live)
 }
 
-/** Bytes the share's frozen rows hold (their bodies as stored). */
+/** Plain bytes the share's frozen rows hold. */
+export function frozenPlain(live) {
+  let s = 0
+  for (const list of Object.values(live.rows)) for (const e of list) s += e[3] ?? e[2] ?? 0
+  return s
+}
+
+/** What the share holds on the server, as stored: the frozen rows, the
+ *  open rows on the content row, and the payloads (a share that moved no
+ *  payload since the count existed reports without them). */
+export function storedBytes(live) {
+  let n = frozenBytes(live) + (live.attBytes ?? 0)
+  for (const o of Object.values(live.open ?? {})) n += o.bytes
+  return n
+}
+
+/** Bytes the share's frozen rows hold as stored. */
 export function frozenBytes(live) {
   let s = 0
   for (const list of Object.values(live.rows)) for (const e of list) s += e[2] ?? 0
@@ -390,10 +778,10 @@ export function frozenBytes(live) {
  * del, json}` with `item` already fitted and `json` its stored form.
  * Only a delete of a sealed message writes rows now (its body must not
  * outlive it, and each touched frozen row is rewritten once per frame);
- * everything else lands in the window for the seal. Past the budget's
- * rows a delete still hides its message at once (its bucket marker) and
- * stays on the content row as a pending marker naming the row, for
- * `drainDeferred`. `io` counts rows: `io.put(key, value)`,
+ * everything else lands on its session's open tail for the seal. Past
+ * the budget's rows a delete still hides its message at once (its
+ * bucket marker) and stays on the content row as a pending marker naming
+ * the row, for `drainDeferred`. `io` counts rows: `io.put(key, value)`,
  * `io.delete(keys)`. Returns the items a viewer must hear about (changed
  * bodies and tombstones) and the rows written.
  */
@@ -423,9 +811,22 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
       // since its row was written): both copies must go, or the next seal
       // would surface the sealed one again
       if (live.win[op.id]) {
+        const o = live.open?.[sid]
+        if (o) {
+          unstage(live, o, op.id)
+          if (!o.blk.some((b) => b.n) && !Object.keys(o.tail).length) delete live.open[sid]
+        }
         delete live.win[op.id]
         delete live.winMeta[op.id]
-        live.winTuples[sid] = (live.winTuples[sid] ?? []).filter((t) => t[0] !== op.id)
+        const list = live.winTuples[sid]
+        if (Array.isArray(list)) {
+          const rest = list.filter((t) => t[0] !== op.id)
+          if (rest.length) live.winTuples[sid] = rest
+          else delete live.winTuples[sid]
+        } else if (list) {
+          delete list[op.id]
+          if (!Object.keys(list).length) delete live.winTuples[sid]
+        }
       }
       const b = idx.buckets.find((x) => op.id in x.l)
       if (b) {
@@ -452,6 +853,7 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
         live.winDel[op.id] = { r: rev, sid }
         live.wd = (live.wd ?? 0) + 1
       }
+      delete live.mrefs?.[op.id]
       idx.loc.delete(op.id)
       idx.hashes.delete(op.id)
       idx.dead.set(op.id, rev)
@@ -465,12 +867,15 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
     const n = idx.loc.get(op.id)
     if (n !== undefined && n >= 0) {
       const sealed = idx.hashes.get(op.id)
-      if (sealed !== undefined ? sealed === op.h : (await storage.get(segKey(sid, n)))?.h[op.id] === op.h) continue
+      if (sealed !== undefined ? sealed === op.h : (await sealedHashOf(storage, sid, n, op.id)) === op.h) continue
     }
-    live.win[op.id] = { r: rev, i: op.item }
+    const o = openRow(live, sid)
+    // the same id changing again before its seal: its earlier copy goes
+    if (live.win[op.id]) unstage(live, live.open[live.winMeta[op.id]?.[0]] ?? o, op.id)
+    stage(live, o, op.id, rev, op.json)
     live.winMeta[op.id] = [sid, op.h]
-    live.winTuples[sid] = [...(live.winTuples[sid] ?? [])]
-    indexApply(live.winTuples[sid], op.item, false, op.json.length)
+    noteRefs(live, op.id, op.json)
+    winMap(live, sid)[op.id] = tupleOf(op.item, op.json.length)
     changed.push(op.item)
   }
   // every frozen row this step removes messages from is rewritten once
@@ -491,6 +896,9 @@ export async function applyMessages(storage, live, ops, rev, io, budget = newBud
   }
   for (const sid of dirtyBuckets.keys()) touched.add(sid)
   for (const sid of touched) bump(live, sid)
+  // a tail that has reached its block size closes now: the content row
+  // carries compressed bytes from here on instead of plain text
+  settleOpen(live)
   return { changed, rows }
 }
 
@@ -542,61 +950,160 @@ export async function drainDeferred(storage, live, io, budget = newBudget()) {
 
 // ---- attachments -----------------------------------------------------------
 // A message too large for the item cap sends its payloads (screenshots,
-// files) as items of their own and keeps `media:<sha256>` references. The
-// payloads live in packed rows `a:<n>`, never under `i:`, so no page,
-// skeleton or delta ever lists them; `live.attAt` locates them:
-// {hash: [row, writtenAt]}, and `live.attBins` {next, open, openBytes}
-// names the row the next payload packs into.
+// files) as items of their own and keeps `media:<sha256>` references. A
+// payload is stored as its bytes, compressed when that saves at least a
+// tenth (text yes, a picture or any other already-compressed file
+// never), packed end to end into rows `a:<n>` of at most ATT_BIN_BYTES:
+// never under `i:`, so no page, skeleton or delta ever lists them.
+// `attix`, a row of its own that is written only when payloads come or
+// go, locates them: {next, open, openBytes, at: {hash: [row, offset,
+// length, packed, writtenAt]}, meta: {hash: {m, name, b}}}. The first
+// attachment format kept base64 text in `att` objects and its index on
+// the content row (`live.attAt`): a share still carrying that is
+// cleared of it by `convertRows`, and the plugin sends its payloads
+// again.
 
-/** one packed payload row holds at most this many characters: a stored
- *  value may reach 8 MB, and the row carries its envelope besides */
-export const ATT_BIN_BYTES = 6_500_000
+/** one packed payload row holds at most this many bytes: a stored value
+ *  may reach 8 MB, and the row carries its envelope besides */
+export const ATT_BIN_BYTES = ROW_MAX
 /** a single payload's base64 cap (the plugin sends at most 6,000,000) */
 export const ATT_MAX_B64 = 7_000_000
 export const ATT_HASH_RE = /^[0-9a-f]{64}$/
-const MEDIA_RE = /media:([0-9a-f]{64})/g
 /** a frame that removed or rewrote no message body still sweeps this
  *  often: a sealed message rewritten elsewhere leaves no churn signal */
 export const ATT_SWEEP_MS = 24 * 60 * 60_000
+export const ATT_KEY = "attix"
 export const attBinKey = (n) => `a:${n}`
+
+/** A payload whose bytes do not hash to the name it travels under: the
+ *  frame is refused as final (the plugin sets it aside and says so). */
+export class BadAttachment extends Error {
+  constructor(hash) {
+    super(`attachment ${hash.slice(0, 12)} does not hash to its name`)
+    this.hash = hash
+  }
+}
+
+/** The attachment index row: where every payload sits. */
+export async function readAttix(storage) {
+  const ix = await storage.get(ATT_KEY)
+  return ix && typeof ix === "object" && ix.at && typeof ix.at === "object" ? ix : { next: 1, open: 0, openBytes: 0, at: {}, meta: {} }
+}
+
+const shaHex = async (bytes) => {
+  const buf = await crypto.subtle.digest("SHA-256", bytes)
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+/** Append payloads to the bins. A payload is `{hash, mime, name?, b,
+ *  bytes, packed, w}` with `bytes` as stored and `b` its size as sent; a
+ *  hash the share already holds is skipped, so a replay stores nothing.
+ *  Each bin touched is written once, then the index row. Returns the
+ *  payloads stored. */
+async function packPayloads(storage, ix, list, io) {
+  ix.meta ??= {}
+  const bins = new Map() // bin number -> what it holds now and what joins
+  let stored = 0
+  for (const p of list) {
+    if (ix.at[p.hash]) continue
+    const size = p.bytes.length + 64
+    if (!ix.open || ix.openBytes + size > ATT_BIN_BYTES) {
+      ix.open = ix.next++
+      ix.openBytes = 0
+    }
+    let bin = bins.get(ix.open)
+    if (!bin) {
+      const prev = await storage.get(attBinKey(ix.open))
+      bin = { prev: prev && typeof prev === "object" && prev.buf ? prev.buf : new Uint8Array(0), parts: [], bytes: 0 }
+      bins.set(ix.open, bin)
+    }
+    ix.at[p.hash] = [ix.open, bin.prev.length + bin.bytes, p.bytes.length, p.packed ? 1 : 0, p.w]
+    ix.meta[p.hash] = { m: p.mime, ...(p.name ? { name: p.name } : {}), b: p.b }
+    bin.parts.push(p.bytes)
+    bin.bytes += p.bytes.length
+    ix.openBytes += size
+    ix.total = (ix.total ?? 0) + size
+    stored++
+  }
+  if (!stored) return 0
+  for (const [n, bin] of bins) {
+    const buf = new Uint8Array(bin.prev.length + bin.bytes)
+    buf.set(bin.prev, 0)
+    let at = bin.prev.length
+    for (const part of bin.parts) {
+      buf.set(part, at)
+      at += part.length
+    }
+    await io.put(attBinKey(n), { n, buf })
+  }
+  await io.put(ATT_KEY, ix)
+  return stored
+}
 
 /** Pack a frame's attachment items into the rows `a:<n>`. `atts` maps
  *  hash -> item; a hash the share already holds is skipped, so a replay
- *  stores nothing. Returns the payloads stored. */
+ *  stores nothing. A payload is stored once its bytes were checked
+ *  against its hash (`BadAttachment` otherwise). Returns the payloads
+ *  stored. */
 export async function storeAttachments(storage, live, atts, io, now = Date.now()) {
   if (!atts?.size) return 0
-  live.attBins ??= { next: 1, open: 0, openBytes: 0 }
-  live.attAt ??= {}
-  const bins = live.attBins
-  const touched = new Map() // row number -> the row as it will be written
-  let stored = 0
+  const ix = await readAttix(storage)
+  const list = []
   for (const [hash, it] of atts) {
-    if (live.attAt[hash]) continue
+    if (ix.at[hash]) continue
     const d = it.data
-    const size = d.data.length + 96 + (typeof d.name === "string" ? d.name.length : 0)
-    if (!bins.open || bins.openBytes + size > ATT_BIN_BYTES) {
-      bins.open = bins.next++
-      bins.openBytes = 0
-    }
-    let bin = touched.get(bins.open)
-    if (!bin) {
-      const prev = await storage.get(attBinKey(bins.open))
-      bin = { n: bins.open, att: prev && typeof prev === "object" && prev.att ? { ...prev.att } : {} }
-      touched.set(bins.open, bin)
-    }
-    bin.att[hash] = {
-      m: String(d.mime ?? "application/octet-stream").slice(0, 128),
-      ...(typeof d.name === "string" && d.name ? { name: d.name.slice(0, 512) } : {}),
-      b: Number(d.bytes) || 0,
+    const plain = decodeBase64(d.data)
+    if ((await shaHex(plain)) !== hash) throw new BadAttachment(hash)
+    const { bytes, packed } = compressBytes(plain)
+    list.push({
+      hash,
+      mime: String(d.mime ?? "application/octet-stream").slice(0, 128),
+      name: typeof d.name === "string" && d.name ? d.name.slice(0, 512) : undefined,
+      b: plain.length,
+      bytes,
+      packed,
       w: now,
-      d: d.data,
-    }
-    live.attAt[hash] = [bins.open, now]
-    bins.openBytes += size
-    stored++
+    })
   }
-  for (const bin of touched.values()) await io.put(attBinKey(bin.n), bin)
+  const stored = await packPayloads(storage, ix, list, io)
+  if (stored) live.attBytes = ix.total
   return stored
+}
+
+/** Move a share's payloads of the first attachment format (base64 text
+ *  in `att` objects, indexed on the content row) into byte rows. Each
+ *  is checked against its hash again; one that fails is left out. One
+ *  old row at a time, each deleted before its payloads are packed, so
+ *  memory holds one row's worth and no new row takes an old number. */
+async function convertLegacyAttachments(storage, live, io) {
+  const ix = await readAttix(storage)
+  const keys = await listKeys(storage, "a:")
+  for (const key of keys) {
+    const n = Number(key.slice(2))
+    if (n >= ix.next) ix.next = n + 1
+  }
+  for (const key of keys) {
+    const bin = await storage.get(key)
+    const list = []
+    for (const [hash, e] of Object.entries(bin && typeof bin === "object" ? bin.att ?? {} : {})) {
+      if (ix.at[hash] || !ATT_HASH_RE.test(hash) || typeof e?.d !== "string") continue
+      const plain = decodeBase64(e.d)
+      if ((await shaHex(plain)) !== hash) continue
+      const { bytes, packed } = compressBytes(plain)
+      list.push({
+        hash,
+        mime: String(e.m ?? "application/octet-stream").slice(0, 128),
+        name: typeof e.name === "string" && e.name ? e.name.slice(0, 512) : undefined,
+        b: Number(e.b) || plain.length,
+        bytes,
+        packed,
+        w: live.attAt[hash]?.[1] ?? e.w ?? 0,
+      })
+    }
+    await io.delete([key])
+    await packPayloads(storage, ix, list, io)
+  }
+  live.attBytes = ix.total
 }
 
 /** every `media:` hash a list of items references */
@@ -604,8 +1111,7 @@ export function referencedHashes(items) {
   const out = new Set()
   for (const item of items) {
     if (item === undefined || item === null) continue
-    MEDIA_RE.lastIndex = 0
-    for (const m of JSON.stringify(item).matchAll(MEDIA_RE)) out.add(m[1])
+    for (const h of mediaRefsOf(item)) out.add(h)
   }
   return out
 }
@@ -614,30 +1120,45 @@ export function referencedHashes(items) {
  *  file is built in one string, and a share may hold far more */
 export const ATT_SNAPSHOT_MAX_CHARS = 24_000_000
 
+/** Every `media:` hash the share's messages reference, decided from the
+ * content row. A share from before the block format carries no `mrefs`
+ * yet: its bodies are read once, here, until its conversion builds them. */
+async function referencedAll(storage, live) {
+  if (live.mrefsBuilt === true) return new Set(Object.values(live.mrefs ?? {}).flat())
+  const referenced = new Set()
+  const note = (it) => {
+    for (const h of mediaRefsOf(it)) referenced.add(h)
+  }
+  for (const w of Object.values(live.win ?? {})) if (w?.i !== undefined) note(w.i)
+  for (const o of Object.values(live.open ?? {})) for (const [, , it] of openEntries(o)) note(it)
+  for (const [sid, rows] of Object.entries(live.rows ?? {})) {
+    for (const [n] of rows) for (const [, , it] of rowEntries(await storage.get(segKey(sid, n)))) note(it)
+  }
+  return referenced
+}
+
 /** Delete the payloads no message references any more. The decision is a
- *  scan of EVERY message body (the window and every frozen row), never a
- *  running count: a miscount must not be able to delete a picture a
- *  message still shows. A payload younger than `grace` waits (its message
- *  may still be travelling: attachments ride ahead of it). One scan per
- *  `every`, or per `sweep` when `sweepOnly` (the frame itself removed and
- *  rewrote nothing). The scan reads every frozen row of the share, so it
- *  is deliberately rare and only runs on a share that holds payloads.
- *  Hashes deleted are appended to `gone` (the ack tells the plugin, which
- *  would otherwise never send them again). Returns the rows written. */
+ *  complete scan of every `media:` reference the share's messages hold
+ *  (the content row's `mrefs`), never a running count: a miscount must
+ *  not be able to delete a picture a message still shows. A payload
+ *  younger than `grace` waits (its message may still be travelling:
+ *  attachments ride ahead of it). One scan per `every`, or per `sweep`
+ *  when `sweepOnly` (the frame itself removed and rewrote nothing). A
+ *  share in the block format needs no body read for it. A payload
+ *  removed leaves no dead bytes: its row is rewritten without them and
+ *  the survivors behind it move up. Hashes deleted are appended to
+ *  `gone` (the ack tells the plugin, which would otherwise never send
+ *  them again). Returns the payload rows written or removed (the index
+ *  row is one more). */
 export async function gcAttachments(storage, live, io, { now = Date.now(), grace = 60 * 60_000, every = 5 * 60_000, sweep = ATT_SWEEP_MS, sweepOnly = false, gone } = {}) {
-  const at = live.attAt
-  if (!at || !Object.keys(at).length) return 0
+  const ix = await readAttix(storage)
+  const at = ix.at
+  if (!Object.keys(at).length) return 0
   const wait = sweepOnly ? sweep : every
   if (live.attGCAt !== undefined && now - live.attGCAt < wait) return 0
   live.attGCAt = now
-  const referenced = referencedHashes(Object.values(live.win ?? {}).map((w) => w?.i))
-  for (const [sid, rows] of Object.entries(live.rows ?? {})) {
-    for (const [n] of rows) {
-      const row = await storage.get(segKey(sid, n))
-      for (const hash of referencedHashes(Object.values(row?.items ?? {}).map((entry) => entry?.i))) referenced.add(hash)
-    }
-  }
-  const dead = Object.keys(at).filter((hash) => !referenced.has(hash) && now - at[hash][1] > grace)
+  const referenced = await referencedAll(storage, live)
+  const dead = Object.keys(at).filter((hash) => !referenced.has(hash) && now - at[hash][4] > grace)
   if (!dead.length) return 0
   const byRow = new Map()
   for (const hash of dead) {
@@ -649,27 +1170,56 @@ export async function gcAttachments(storage, live, io, { now = Date.now(), grace
   for (const [n, hashes] of byRow) {
     const key = attBinKey(n)
     const bin = await storage.get(key)
-    if (bin?.att) {
-      for (const hash of hashes) delete bin.att[hash]
-      if (Object.keys(bin.att).length) await io.put(key, bin)
+    const goneRanges = hashes.map((h) => at[h]).sort((a, b) => a[1] - b[1])
+    ix.total = Math.max(0, (ix.total ?? 0) - goneRanges.reduce((s, r) => s + r[2] + 64, 0))
+    if (bin?.buf) {
+      const keep = new Uint8Array(bin.buf.length - goneRanges.reduce((s, r) => s + r[2], 0))
+      let from = 0
+      let to = 0
+      for (const r of goneRanges) {
+        keep.set(bin.buf.subarray(from, r[1]), to)
+        to += r[1] - from
+        from = r[1] + r[2]
+      }
+      keep.set(bin.buf.subarray(from), to)
+      if (keep.length) await io.put(key, { n, buf: keep })
       else await io.delete([key])
-      rows++
+      // the survivors behind a removed payload move up
+      for (const [hash, loc] of Object.entries(at)) {
+        if (loc[0] !== n || hashes.includes(hash)) continue
+        loc[1] -= goneRanges.filter((r) => r[1] < loc[1]).reduce((s, r) => s + r[2], 0)
+      }
     }
+    rows++
     for (const hash of hashes) {
       delete at[hash]
+      delete ix.meta[hash]
       gone?.push(hash)
     }
   }
+  // the open bin's room is what it holds now
+  if (byRow.has(ix.open)) {
+    ix.openBytes = 0
+    for (const loc of Object.values(at)) if (loc[0] === ix.open) ix.openBytes += loc[2] + 64
+  }
+  await io.put(ATT_KEY, ix)
+  live.attBytes = ix.total
   return rows
 }
 
-/** One stored payload by hash, or null when the share holds none (never
- *  fetched, swept, or nothing ever referenced it). */
-export async function readAttachment(storage, live, hash) {
-  const at = live?.attAt?.[hash]
+/** One stored payload by hash: `{bytes, m, name, b, w}` with the bytes
+ *  as the plugin sent them, or null when the share holds none (never
+ *  fetched, swept, or nothing ever referenced it). `ix` is the index
+ *  row, for a caller that reads several. */
+export async function readAttachment(storage, hash, ix) {
+  const index = ix ?? (await readAttix(storage))
+  const at = index.at?.[hash]
   if (!at) return null
-  const entry = (await storage.get(attBinKey(at[0])))?.att?.[hash]
-  return typeof entry?.d === "string" ? entry : null
+  const buf = (await storage.get(attBinKey(at[0])))?.buf
+  if (!buf || at[1] + at[2] > buf.length) return null
+  let bytes = buf.slice(at[1], at[1] + at[2])
+  if (at[3]) bytes = decompressBytes(bytes)
+  return { bytes, m: index.meta?.[hash]?.m, name: index.meta?.[hash]?.name, b: bytes.length, w: at[4] }
 }
 
 /** A bucket with room for one more tuple. */
@@ -690,22 +1240,75 @@ const bucketForMarker = (buckets, last) => {
   return last
 }
 
+/** Turn a session's open row into a frozen row: the tail closes, every
+ * block is carried as it is, and the ids in `out` (changed sealed
+ * messages: written to their own rows already, or waiting for a later
+ * step) leave it; those in `waiting` move to the fresh open row that
+ * replaces this one. Returns the row, or null when nothing remains. The
+ * session's open row is gone (or replaced) afterwards. */
+function freezeOpen(live, sid, o, out, waiting) {
+  closeTail(live, o, 0)
+  const next = out.size ? newOpen() : null
+  const blk = []
+  const place = [] // index of the old row's blocks in the new one (-1 = gone)
+  o.blk.forEach((b, bi) => {
+    place[bi] = -1
+    if (!b.n) return
+    let keep = { ...b }
+    if (out.size) {
+      const entries = unpackBlock(b)
+      if (entries.some((e) => out.has(e[0]))) {
+        const stay = []
+        for (const e of entries) {
+          if (!out.has(e[0])) stay.push(e)
+          else if (waiting.has(e[0])) stage(live, next, e[0], e[1], JSON.stringify(e[2]))
+        }
+        if (!stay.length) return
+        keep = packEntries(stay.map(toText)) // its ids are its own: the positions the window knew no longer hold
+      }
+    }
+    place[bi] = blk.push(keep) - 1
+  })
+  // the ids of an untouched block, from the window's positions: the
+  // block is not decompressed for them
+  const ids = blk.map((b) => (b.ids ? null : []))
+  for (const [id, w] of Object.entries(live.win)) {
+    const at = w?.at
+    if (!Array.isArray(at) || live.winMeta[id]?.[0] !== sid) continue
+    const bi = place[at[0]]
+    if (bi >= 0 && ids[bi]) ids[bi][at[1]] = id
+  }
+  blk.forEach((b, bi) => {
+    if (b.ids) return
+    // a place the window did not name (it always does): read the block
+    // for its ids rather than store a hole
+    const list = ids[bi]
+    b.ids = list.length === b.n && list.every(Boolean) ? list : unpackBlock(b).map((e) => e[0])
+  })
+  if (next && (next.blk.length || Object.keys(next.tail).length)) {
+    recount(next)
+    live.open[sid] = next
+  } else delete live.open[sid]
+  return blk.length ? finishRow({ n: allocRow(live, sid), blk }) : null
+}
+
 /**
- * Seal the window when it has grown past WIN_BYTES. Per session: new
- * messages go into fresh frozen rows, changed sealed ones rewrite theirs
- * under a new number, the tuples fold into the buckets, pending delete
- * markers fold in, and the session's window empties. Changed sealed
- * messages rewrite whole rows, as many as `budget.left` allows: the rest
- * stay in the window (readers see a window entry over its frozen copy)
- * and set `budget.deferred`, for the caller's next step. Returns the rows
+ * Seal the window when it is full. Per session: the open row becomes a
+ * frozen row as it is, changed sealed messages rewrite theirs under a
+ * new number, the tuples fold into the buckets, pending delete markers
+ * fold in, and the session's window empties. Changed sealed messages
+ * rewrite whole rows, as many as `budget.left` allows: the rest stay in
+ * the window (readers see a window entry over its frozen copy) and set
+ * `budget.deferred`, for the caller's next step. Returns the rows
  * written.
  */
 export async function sealIfNeeded(storage, live, io, force = false, budget = newBudget()) {
-  if (!force && windowBytes(live) <= WIN_BYTES) return 0
+  if (!force && !windowFull(live)) return 0
   let rows = 0
   const sids = new Set()
   for (const e of Object.values(live.winMeta)) sids.add(e[0])
   for (const sid of Object.keys(live.winTuples)) sids.add(sid)
+  for (const sid of Object.keys(live.open ?? {})) sids.add(sid)
   for (const m of Object.values(live.winDel)) sids.add(m.sid)
   for (const sid of sids) {
     const idx = await sessionIndex(storage, live, sid)
@@ -713,7 +1316,13 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     // a window entry may still sit in a frozen row (a changed sealed
     // message): the buckets know, the overlay locator does not
     const sealedIn = new Map()
-    for (const b of buckets) for (const [id, v] of Object.entries(b.l)) sealedIn.set(id, locRow(v))
+    const sealedHash = new Map()
+    for (const b of buckets) {
+      for (const [id, v] of Object.entries(b.l)) {
+        sealedIn.set(id, locRow(v))
+        if (locHash(v) !== undefined) sealedHash.set(id, locHash(v))
+      }
+    }
     const wids = Object.keys(live.winMeta).filter((id) => live.winMeta[id][0] === sid)
     // changed sealed messages rewrite their rows: whole rows, oldest row
     // first, as many as this step's block budget allows
@@ -733,68 +1342,73 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     const todo = wids.filter((id) => !waiting.has(id))
     const rowOf = new Map() // id -> [the frozen row that holds it after the seal, its hash]
     const dirty = new Set()
-    // changed sealed messages: their rows rewrite under a new number
-    const rewrites = new Map()
-    for (const id of todo) {
-      const n = sealedIn.get(id)
-      if (n === undefined) continue
-      if (!rewrites.has(n)) rewrites.set(n, (await storage.get(segKey(sid, n))) ?? { n, rmax: 0, items: {}, h: {} })
-      const row = rewrites.get(n)
-      row.items[id] = live.win[id]
-      row.h[id] = live.winMeta[id][1]
-    }
-    for (const [n, row] of rewrites) {
+    // changed sealed messages: their rows rewrite under a new number, the
+    // one block each sits in compressed again
+    for (const [n, ids] of rowIds) {
+      const change = new Map() // id -> [rev, item]
+      for (const id of ids) {
+        if (waiting.has(id)) continue
+        const it = winItem(live, id)
+        if (it !== undefined) change.set(id, [live.win[id].r, it])
+      }
+      if (!change.size) continue
+      const old = (await storage.get(segKey(sid, n))) ?? emptyRow(n)
       // a delete still waiting for this row leaves with the rewrite
-      for (const id of pendingOn(live, sid, n)) {
-        delete row.items[id]
-        delete row.h[id]
-        delete live.winDel[id].n
+      const drop = new Set(pendingOn(live, sid, n))
+      for (const id of drop) delete live.winDel[id].n
+      let row
+      if (Array.isArray(old.blk)) {
+        const pos = rowPositions(old)
+        const blk = [...old.blk]
+        const byBlock = new Map()
+        const loose = []
+        for (const id of [...drop, ...change.keys()]) {
+          const p = pos.get(id)
+          if (!p) {
+            if (change.has(id)) loose.push(id) // its locator outlived its body: it joins the row rather than vanishing
+            continue
+          }
+          if (!byBlock.has(p[0])) byBlock.set(p[0], [new Set(), new Map()])
+          if (drop.has(id)) byBlock.get(p[0])[0].add(id)
+          if (change.has(id)) byBlock.get(p[0])[1].set(id, change.get(id))
+        }
+        for (const [bi, [gone, changed]] of byBlock) blk[bi] = repack(blk[bi], gone, changed)
+        if (loose.length) blk.push(packEntries(loose.map((id) => toText([id, ...change.get(id)]))))
+        row = finishRow({ ...old, blk })
+      } else {
+        // a row from before the block format becomes one as it is rewritten
+        const kept = rowEntries(old).filter((e) => !drop.has(e[0]) && !change.has(e[0]))
+        for (const [id, , it] of kept) if (!live.win[id]) noteRefs(live, id, it)
+        row = buildRow(n, [...kept.map(toText), ...[...change].map(([id, [r, it]]) => [id, r, JSON.stringify(it)])])
       }
       const nn = allocRow(live, sid)
-      const bytes = JSON.stringify(row.items).length
-      const rmax = rmaxOf(row.items)
-      await io.put(segKey(sid, nn), { n: nn, rmax, items: row.items, h: row.h })
+      row.n = nn
+      await io.put(segKey(sid, nn), row)
       live.gc.push(segKey(sid, n))
-      setRows(live, sid, [...(rowsOf(live, sid) ?? [])].map((e) => (e[0] === n ? [nn, rmax, bytes] : e)))
-      for (const id of Object.keys(row.items)) rowOf.set(id, [nn, row.h[id]])
+      setRows(live, sid, [...(rowsOf(live, sid) ?? [])].map((e) => (e[0] === n ? [nn, row.rmax, row.bytes, row.plain] : e)))
+      for (const id of rowPositions(row).keys()) rowOf.set(id, [nn, live.winMeta[id]?.[1] ?? sealedHash.get(id) ?? old.h?.[id]])
     }
-    // new messages, oldest first, into rows of at most SEG_BYTES
-    const fresh = todo.filter((id) => !rowOf.has(id))
-    const createdOf = new Map((live.winTuples[sid] ?? []).map((t) => [t[0], t[1]]))
-    fresh.sort((a, b) => (createdOf.get(a) ?? 0) - (createdOf.get(b) ?? 0) || (a < b ? -1 : 1))
-    let cur = null
-    let curBytes = 0
-    const flushRow = async () => {
-      if (!cur) return
-      const rmax = rmaxOf(cur.items)
-      await io.put(segKey(sid, cur.n), { n: cur.n, rmax, items: cur.items, h: cur.h })
-      setRows(live, sid, [...(rowsOf(live, sid) ?? []), [cur.n, rmax, curBytes]])
+    // new messages: the session's open row becomes a frozen row as it is
+    const open = live.open?.[sid]
+    // a window the conversion has not reached (a row from before the
+    // format) keeps its bodies: sealing them into nothing would lose them
+    if (!open && wids.some((id) => !sealedIn.has(id))) continue
+    const out = new Set() // window ids that must not join the new row
+    for (const id of wids) if (sealedIn.has(id)) out.add(id)
+    const frozen = open ? freezeOpen(live, sid, open, out, waiting) : null
+    if (frozen) {
+      await io.put(segKey(sid, frozen.n), frozen)
+      setRows(live, sid, [...(rowsOf(live, sid) ?? []), [frozen.n, frozen.rmax, frozen.bytes, frozen.plain]])
       rows++
+      for (const id of frozen.blk.flatMap((b) => b.ids)) if (id) rowOf.set(id, [frozen.n, live.winMeta[id]?.[1]])
     }
-    for (const id of fresh) {
-      const w = live.win[id]
-      const len = JSON.stringify(w.i).length
-      if (cur && curBytes + len > SEG_BYTES) {
-        await flushRow()
-        cur = null
-      }
-      if (!cur) {
-        cur = { n: allocRow(live, sid), items: {}, h: {} }
-        curBytes = 0
-      }
-      cur.items[id] = w
-      cur.h[id] = live.winMeta[id][1]
-      curBytes += len
-      rowOf.set(id, [cur.n, cur.h[id]])
-    }
-    await flushRow()
     // tuples fold into the buckets: an id keeps the bucket it had
     let last = buckets[buckets.length - 1]
     if (!last) {
       last = { t: [], l: {}, d: {}, dmax: 0 }
       buckets.push(last)
     }
-    for (const t of live.winTuples[sid] ?? []) {
+    for (const t of winList(live, sid)) {
       const id = t[0]
       if (waiting.has(id)) continue
       let b = buckets.find((x) => id in x.l)
@@ -807,10 +1421,8 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
       // tuple plus its locator
       growBucket(b, JSON.stringify(t).length + 110)
       b.t.push(t)
-      if (rowOf.has(id)) {
-        const at = rowOf.get(id)
-        b.l[id] = locOf(at[0], at[1])
-      }
+      const at = rowOf.get(id)
+      if (at) b.l[id] = locOf(at[0], at[1])
       dirty.add(b)
     }
     // pending delete markers fold in (one still naming its row waits for
@@ -851,27 +1463,35 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
       delete live.win[id]
       delete live.winMeta[id]
     }
-    const rest = (live.winTuples[sid] ?? []).filter((t) => waiting.has(t[0]))
-    if (rest.length) live.winTuples[sid] = rest
+    const rest = winMap(live, sid)
+    for (const id of Object.keys(rest)) if (!waiting.has(id)) delete rest[id]
+    if (Object.keys(rest).length) live.winTuples[sid] = rest
     else delete live.winTuples[sid]
     bump(live, sid)
   }
   return rows
 }
 
-/** Items changed since a rev, tombstones included: the window, the frozen
- * rows whose newest write is past the rev, and the pending and sealed
- * delete markers. Skeleton rows are the caller's. Returns null when the
- * rows the delta would read exceed `maxBytes` (the single-response
- * ceiling): the caller answers 413 instead of materializing the share. */
+/** Items changed since a rev, tombstones included: the window's entries
+ * and the frozen blocks whose newest write is past the rev, and the
+ * pending and sealed delete markers. Skeleton rows are the caller's.
+ * Returns null when the plain text the delta would read exceeds
+ * `maxBytes` (the single-response ceiling): the caller answers 413
+ * instead of materializing the share. */
 export async function deltaSince(storage, live, since, maxBytes = Infinity) {
   const plan = []
-  let bytes = JSON.stringify(live.win).length + JSON.stringify(live.winDel).length
+  let bytes = JSON.stringify(live.winDel).length
+  const open = live.open ?? {}
+  for (const o of Object.values(open)) {
+    for (const b of o.blk) if (b.rmax > since) bytes += b.plain
+    for (const t of Object.values(o.tail)) if (t.r > since) bytes += t.s.length
+  }
+  for (const [id, w] of Object.entries(live.win)) if (w?.i !== undefined && w.r > since) bytes += JSON.stringify(w.i).length
   for (const [sid, list] of Object.entries(live.rows)) {
     for (const e of list) {
       if (e[1] > since) {
         plan.push([sid, e[0]])
-        bytes += e[2] ?? 0
+        bytes += e[3] ?? e[2] ?? 0
       }
     }
   }
@@ -881,7 +1501,11 @@ export async function deltaSince(storage, live, since, maxBytes = Infinity) {
   if (bytes > maxBytes) return null
   const out = []
   const seenTombs = new Set()
-  for (const w of Object.values(live.win)) if (w.r > since) out.push(w.i)
+  for (const w of Object.values(live.win)) if (w?.i !== undefined && w.r > since) out.push(w.i)
+  for (const o of Object.values(open)) {
+    for (const t of Object.values(o.tail)) if (t.r > since) out.push(JSON.parse(t.s))
+    for (const b of o.blk) if (b.rmax > since) for (const [id, r, it] of unpackBlock(b)) if (r > since && !live.winDel[id]) out.push(it)
+  }
   for (const [id, m] of Object.entries(live.winDel)) {
     if (m.r > since) {
       seenTombs.add(id)
@@ -893,7 +1517,7 @@ export async function deltaSince(storage, live, since, maxBytes = Infinity) {
     if (!row) continue
     // the window holds the newest body of a changed sealed message: the
     // frozen copy is older, and a viewer merges last-wins
-    for (const [id, w] of Object.entries(row.items)) if (w.r > since && !live.winDel[id] && !live.win[id]) out.push(w.i)
+    for (const [id, r, it] of rowEntries(row)) if (r > since && !live.winDel[id] && !live.win[id]) out.push(it)
   }
   // sealed markers: every session with buckets, with or without rows left
   for (const [sid, dmax] of Object.entries(live.ixD)) {
@@ -916,19 +1540,30 @@ export async function deltaSince(storage, live, since, maxBytes = Infinity) {
 }
 
 /** Bodies for a page's tuples, in tuple order. `index` comes from
- * `sessionIndex`. A body that is missing (its row rewritten by a seal
- * that committed after the reader loaded the hot row) is counted, never
+ * `sessionIndex`. A window entry reads its session's tail or the one
+ * block it sits in; a sealed one its row, and of it only the blocks the
+ * page needs. A body that is missing (its row rewritten by a seal that
+ * committed after the reader loaded the hot row) is counted, never
  * skipped silently: the caller re-reads the hot row and retries. */
 export async function bodiesFor(storage, live, sid, tuples, index) {
-  const items = new Map()
+  const got = new Map() // id -> stored JSON
   const byRow = new Map()
+  const open = live.open?.[sid]
+  const parsed = new Map() // open-row block -> entries
   let missing = 0
   for (const t of tuples) {
     const id = t[0]
     const n = index.loc.get(id)
     if (n === undefined || n < 0) {
       const w = live.win[id]
-      if (w) items.set(id, w.i)
+      const at = w?.at
+      if (Array.isArray(at) && open?.blk[at[0]]) {
+        if (!parsed.has(at[0])) parsed.set(at[0], unpackBlock(open.blk[at[0]]))
+        const e = parsed.get(at[0])[at[1]]
+        if (e && e[0] === id) got.set(id, JSON.stringify(e[2]))
+        else missing++
+      } else if (at === 0 && open?.tail[id]) got.set(id, open.tail[id].s)
+      else if (w?.i !== undefined) got.set(id, JSON.stringify(w.i))
       else missing++
     } else {
       if (!byRow.has(n)) byRow.set(n, [])
@@ -936,31 +1571,27 @@ export async function bodiesFor(storage, live, sid, tuples, index) {
     }
   }
   for (const [n, ids] of byRow) {
-    const row = await storage.get(segKey(sid, n))
-    if (!row) {
-      missing += ids.length
-      continue
-    }
-    for (const id of ids) {
-      const w = row.items[id]
-      if (w) items.set(id, w.i)
-      else missing++
-    }
+    const r = await rowSome(storage, sid, n, ids)
+    for (const [id, [, it]] of r.out) got.set(id, JSON.stringify(it))
+    missing += r.missing
   }
-  return { items: tuples.map((t) => items.get(t[0])).filter(Boolean), missing }
+  const items = []
+  for (const t of tuples) if (got.has(t[0])) items.push(JSON.parse(got.get(t[0])))
+  return { items, missing }
 }
 
 /** Every message body of the share for a whole render: the window wins
  * over a frozen copy of the same id (a changed sealed message appears
  * once, as changed), a pending delete hides its body. `missing` counts
- * bodies a concurrent seal moved: the caller re-reads the hot row and
+ * rows a concurrent seal moved: the caller re-reads the hot row and
  * retries once. */
 export async function fullMessages(storage, live) {
   const out = []
   const overlay = new Set(Object.keys(live.win))
   const dead = new Set(Object.keys(live.winDel))
   let missing = 0
-  for (const w of Object.values(live.win)) out.push(w.i)
+  for (const w of Object.values(live.win)) if (w?.i !== undefined) out.push(w.i)
+  for (const o of Object.values(live.open ?? {})) for (const [id, , it] of openEntries(o)) if (!dead.has(id)) out.push(it)
   for (const [sid, list] of Object.entries(live.rows)) {
     for (let i = 0; i < list.length; i += KEY_BATCH) {
       const keys = list.slice(i, i + KEY_BATCH).map((e) => segKey(sid, e[0]))
@@ -971,11 +1602,80 @@ export async function fullMessages(storage, live) {
           missing++
           continue
         }
-        for (const [id, w] of Object.entries(row.items)) if (!overlay.has(id) && !dead.has(id)) out.push(w.i)
+        for (const [id, , it] of rowEntries(row)) if (!overlay.has(id) && !dead.has(id)) out.push(it)
       }
     }
   }
   return { items: out, missing }
+}
+
+/**
+ * Bring a share written before the block format up to it, inside a
+ * write's transaction: the window's object bodies move onto their
+ * sessions' open tails as text, and every frozen row still in the object
+ * format is rewritten in place as blocks (its row number stands, so no
+ * locator moves and no bucket is written), at most `budget.left` rows per
+ * call; the rest wait and set `budget.deferred`. `mrefs` is built from
+ * every body seen. A row a frame rewrites meanwhile converts as it is
+ * rewritten. `fmt` is set when nothing is left. Item revs stand, so
+ * `since` keeps working, and nothing a viewer sees changes. Returns the
+ * rows written.
+ */
+export async function convertRows(storage, live, io, budget = newBudget()) {
+  if (live.fmt === ROW_FORMAT) return 0
+  live.open ??= {}
+  live.mrefs ??= {}
+  let rows = 0
+  // payloads of the first attachment format (base64 text in `att`
+  // objects, indexed on the content row) become byte rows here, in
+  // place: nothing waits for the plugin to send them again
+  if (live.attAt) {
+    const before = io.rows
+    await convertLegacyAttachments(storage, live, io)
+    rows += io.rows - before
+    delete live.attAt
+    delete live.attBins
+  }
+  for (const [id, w] of Object.entries(live.win)) {
+    if (!w || w.i === undefined) continue
+    const sid = live.winMeta[id]?.[0]
+    if (!sid) {
+      delete live.win[id]
+      delete live.winMeta[id]
+      continue
+    }
+    const s = JSON.stringify(w.i)
+    stage(live, openRow(live, sid), id, w.r, s)
+    noteRefs(live, id, s)
+  }
+  outer: for (const sid of Object.keys(live.rows)) {
+    const list = [...(live.rows[sid] ?? [])]
+    setRows(live, sid, list)
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]
+      if (e.length >= 4) continue
+      if (budget.left <= 0) {
+        budget.deferred = true
+        break outer
+      }
+      budget.left--
+      const old = await storage.get(segKey(sid, e[0]))
+      const entries = old ? rowEntries(old) : []
+      // the window's bodies were noted above and win for a message that changed since its row was written
+      for (const [id, , it] of entries) if (!live.win[id]) noteRefs(live, id, it)
+      const row = buildRow(e[0], entries.map(toText))
+      await io.put(segKey(sid, row.n), row)
+      list[i] = [row.n, row.rmax, row.bytes, row.plain]
+      rows++
+    }
+  }
+  if (!budget.deferred) {
+    for (const sid of Object.keys(live.winTuples)) winMap(live, sid)
+    live.fmt = ROW_FORMAT
+    live.mrefsBuilt = true
+    settleOpen(live)
+  }
+  return rows
 }
 
 /**
@@ -1080,14 +1780,23 @@ export async function migrateLegacy(storage, meta, hot, io) {
     }
     const rowList = []
     let nn = 0
-    let cur = null
-    let curBytes = 0
+    let cur = null // the row being filled: {n, blocks, bytes, plain, pending, pendingPlain}
+    const closeBlock = () => {
+      if (!cur.pending.length) return
+      const b = packEntries(cur.pending)
+      cur.blocks.push(b)
+      cur.bytes += b.z.length + BLOCK_OVERHEAD
+      cur.pending = []
+      cur.pendingPlain = 0
+    }
     const flushRow = async () => {
       if (!cur) return
-      const rmax = rmaxOf(cur.items)
-      await io.put(segKey(sid, cur.n), { n: cur.n, rmax, items: cur.items, h: cur.h })
-      rowList.push([cur.n, rmax, curBytes])
+      closeBlock()
+      const row = finishRow({ n: cur.n, blk: cur.blocks })
+      await io.put(segKey(sid, row.n), row)
+      rowList.push([row.n, row.rmax, row.bytes, row.plain])
       rows++
+      cur = null
     }
     // bodies in display order, a batch of keys at a time (blob bodies by
     // their message id: real blobs keyed them that way, and a key that
@@ -1105,17 +1814,19 @@ export async function migrateLegacy(storage, meta, hot, io) {
           continue
         }
         const json = JSON.stringify(it)
-        if (cur && curBytes + json.length > SEG_BYTES) {
-          await flushRow()
-          cur = null
+        noteRefs(live, id, json)
+        // a block closes at the block size; a row once its stored size
+        // reaches WIN_BYTES (text that barely compresses, like inline
+        // base64, must not outgrow the value limit) or its text
+        // MIGRATE_ROW_PLAIN
+        if (cur && cur.pendingPlain + json.length > BLOCK_BYTES) {
+          closeBlock()
+          if (cur.bytes >= WIN_BYTES || cur.plain + json.length > MIGRATE_ROW_PLAIN) await flushRow()
         }
-        if (!cur) {
-          cur = { n: ++nn, items: {}, h: {} }
-          curBytes = 0
-        }
-        cur.items[id] = { r: v?.r ?? hot.rev ?? 0, i: it }
-        cur.h[id] = await hashJson(json)
-        curBytes += json.length
+        if (!cur) cur = { n: ++nn, blocks: [], bytes: 0, plain: 0, pending: [], pendingPlain: 0 }
+        cur.pending.push([id, v?.r ?? hot.rev ?? 0, json])
+        cur.pendingPlain += json.length
+        cur.plain += json.length
         if (bucket.t.length >= IX_TUPLES || Object.keys(bucket.d).length >= IX_TUPLES || bucketBytes(bucket) > BUCKET_BYTES) {
           await flushBucket()
           bucket = { t: [], l: {}, d: {}, dmax: 0 }
@@ -1123,7 +1834,7 @@ export async function migrateLegacy(storage, meta, hot, io) {
         const tuple = byId.get(id) ?? tupleOf(it, json.length)
         growBucket(bucket, JSON.stringify(tuple).length + 110)
         bucket.t.push(tuple)
-        bucket.l[id] = locOf(cur.n, cur.h[id])
+        bucket.l[id] = locOf(cur.n, await hashJson(json))
       }
     }
     await flushRow()

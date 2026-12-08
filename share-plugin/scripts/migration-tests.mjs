@@ -1,13 +1,16 @@
 // Layout migration, end to end on the real runtime: a share written by
 // the PREVIOUS worker (the per-message layout, checked out from git) is
 // read by the current worker unchanged, moves to the content row on its
-// first write, and reads identically afterwards.
+// first write, and reads identically afterwards. Then the same for the
+// row format before the compressed blocks: a share the object-row worker
+// wrote is read unchanged, converted when the plugin attaches (or inside
+// its first write), and written into like any other.
 //
 //   node scripts/migration-tests.mjs   (wrangler only; skipped on a shallow checkout)
 import { execFileSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync, existsSync, unlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, dirname } from "node:path"
+import { join, dirname, basename } from "node:path"
 import { fileURLToPath } from "node:url"
 import { CREATE_TOKEN, WORKER_PORT, killWranglerSuites, startWorker, waitFor } from "./suite-lib.mjs"
 
@@ -15,6 +18,10 @@ import { CREATE_TOKEN, WORKER_PORT, killWranglerSuites, startWorker, waitFor } f
 const PREV = "1968643"
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..")
 const PREV_FILE = join(ROOT, "share-worker", "worker.prev-layout.tmp.js")
+// the last commit that wrote layout 3 with object rows
+const PREV_FMT = "14c07d4"
+const PREV_FMT_FILE = join(ROOT, "share-worker", "worker.prev-format.tmp.js")
+const PREV_FMT_STORE = join(ROOT, "share-worker", "store.prev-format.tmp.mjs")
 
 let passed = 0
 let failed = 0
@@ -44,6 +51,28 @@ const C = "ses_mig_child"
 const msg = (sid, i, text = "the quick brown fox jumps over the lazy dog ".repeat(4)) => ({ type: "message", sessionID: sid, data: { id: `msg_mig_${sid}_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i }, content: [{ type: "text", text: `${text}#${i}` }] } })
 const N_ROOT = 420
 const N_CHILD = 60
+
+/** A plugin's handshake on one worker: the init frame it answers with. */
+const pluginInit = (base, sh) =>
+  new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${base}/api/share/${sh.id}/ws?role=plugin&token=${encodeURIComponent(CREATE_TOKEN)}`)
+    const timer = setTimeout(() => {
+      try { ws.close() } catch {}
+      reject(new Error("attach timeout"))
+    }, 30000)
+    ws.onopen = () => ws.send(JSON.stringify({ op: "init", attach: { id: sh.id, secret: sh.secret } }))
+    ws.onerror = () => {
+      clearTimeout(timer)
+      reject(new Error("ws error"))
+    }
+    ws.onmessage = (m) => {
+      const f = JSON.parse(m.data)
+      if (f.op !== "init") return
+      clearTimeout(timer)
+      try { ws.close() } catch {}
+      resolve(f)
+    }
+  })
 
 /** Everything a reader can see of the share, by the paged protocol. */
 async function snapshot(W, id, token) {
@@ -176,6 +205,149 @@ try {
     await req(W2, "DELETE", `/api/share/${OLD_B.id}`, { token: CREATE_TOKEN })
     await req(W2, "DELETE", `/api/share/${OLD_C.id}`, { token: CREATE_TOKEN })
   }
+  // ---- the row format before the blocks -----------------------------------
+  // Layout 3 as the worker wrote it until the block format (window bodies
+  // as objects, frozen rows as {items, h}): the current worker reads it
+  // unchanged, converts it when the plugin attaches, and writes into it.
+  let prevFmt = true
+  let srcFmt = ""
+  let storeFmt = ""
+  try {
+    srcFmt = execFileSync("git", ["show", `${PREV_FMT}:share-worker/worker.js`], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 20000 })
+    storeFmt = execFileSync("git", ["show", `${PREV_FMT}:share-worker/store.mjs`], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 20000 })
+  } catch {
+    prevFmt = false
+  }
+  if (!prevFmt || !srcFmt.includes('from "./store.mjs"')) {
+    ok("R0 the previous row format's source is not available (shallow checkout): conversion suite skipped", true)
+  } else {
+    worker.kill()
+    await waitFor(async () => false, "settle", 1500).catch(() => {})
+    killWranglerSuites(WORKER_PORT)
+    writeFileSync(PREV_FMT_STORE, storeFmt)
+    writeFileSync(PREV_FMT_FILE, srcFmt.replace('from "./store.mjs"', `from "./${basename(PREV_FMT_STORE)}"`))
+    const suffix = "fmt"
+    // 1. the previous format's worker writes two shares
+    worker = await startWorker(suiteDir, { port: WORKER_PORT, configSuffix: suffix, main: PREV_FMT_FILE })
+    const W = worker.url
+    const mkFmt = async (sid) => {
+      const c = await req(W, "POST", "/api/share/00", { token: CREATE_TOKEN, body: { sessionID: sid } })
+      return { id: c.json.id, secret: c.json.secret }
+    }
+    // the root token, so every ack carries the day's row count
+    const syncFmt = (sh, data, extra = {}) => req(W, "POST", `/api/share/${sh.id}/sync`, { token: CREATE_TOKEN, body: { secret: sh.secret, data, ...extra }, timeoutMs: 60000 })
+    const FR = "ses_fmt_root"
+    const FC = "ses_fmt_child"
+    const fmsg = (sid, i, text = "the quick brown fox jumps over the lazy dog ") => ({ type: "message", sessionID: sid, data: { id: `msg_fmt_${sid}_${i}`, type: i % 2 ? "assistant" : "user", time: { created: i }, content: [{ type: "text", text: `${text.repeat(3)}#${i}` }] } })
+    const F1 = await mkFmt(FR)
+    const rootF = Array.from({ length: 300 }, (_, i) => fmsg(FR, i + 1))
+    const childF = Array.from({ length: 40 }, (_, i) => fmsg(FC, i + 1))
+    const childItem = { type: "session", sessionID: FC, data: { id: FC, title: "child", parentID: FR } }
+    const chunksF = [rootF.slice(0, 100), rootF.slice(100, 200), [...rootF.slice(200), childItem, ...childF]]
+    for (const [i, ch] of chunksF.entries()) {
+      const a = await syncFmt(F1, ch, i === 0 ? { status: "live" } : i === chunksF.length - 1 ? { seal: true } : {})
+      if (a.status !== 200) throw new Error(`prev-format sync ${i} failed: ${a.status} ${JSON.stringify(a.json).slice(0, 200)}`)
+    }
+    await syncFmt(F1, [{ ...rootF[6], del: true }])
+    await syncFmt(F1, [fmsg(FR, 301), fmsg(FR, 302)])
+    await syncFmt(F1, [], { status: "completed" })
+    const F2 = await mkFmt("ses_fmt_sealed")
+    const sealedF = Array.from({ length: 120 }, (_, i) => fmsg("ses_fmt_sealed", i + 1))
+    const s2 = await syncFmt(F2, sealedF, { seal: true, status: "completed" })
+    if (s2.status !== 200) throw new Error(`prev-format share 2 failed: ${s2.status}`)
+    const F3 = await mkFmt("ses_fmt_late")
+    const s3 = await syncFmt(F3, Array.from({ length: 60 }, (_, i) => fmsg("ses_fmt_late", i + 1)), { seal: true, status: "completed" })
+    if (s3.status !== 200) throw new Error(`prev-format share 3 failed: ${s3.status}`)
+    // the share must never be attached to by the time it converts, so its
+    // day count is read through the previous worker's own handshake
+    const rowsF3 = (await pluginInit(W, F3)).gov?.rows
+    if (typeof rowsF3 !== "number") throw new Error("the previous format's handshake carries no row count")
+    const before1 = await snapshot(W, F1.id, CREATE_TOKEN)
+    const before2 = await snapshot(W, F2.id, CREATE_TOKEN)
+    const before3 = await snapshot(W, F3.id, CREATE_TOKEN)
+    ok("R1 the previous row format wrote the shares (frozen rows, a sealed delete, an open window)", Object.keys(before1.tuples).length === 2 && JSON.parse(before1.tuples[FR]).length === 301 && before1.status === "completed" && JSON.parse(before2.tuples["ses_fmt_sealed"]).length === 120, `${Object.keys(before1.bodies).length} + ${Object.keys(before2.bodies).length} bodies`)
+    worker.kill()
+    await waitFor(async () => false, "settle", 1500).catch(() => {})
+    killWranglerSuites(WORKER_PORT)
+
+    // 2. the current worker reads them as they are
+    worker = await startWorker(suiteDir, { port: WORKER_PORT, configSuffix: suffix })
+    const W2f = worker.url
+    ok("R2 the current worker reads the previous row format unchanged", JSON.stringify(await snapshot(W2f, F1.id, CREATE_TOKEN)) === JSON.stringify(before1) && JSON.stringify(await snapshot(W2f, F2.id, CREATE_TOKEN)) === JSON.stringify(before2) && JSON.stringify(await snapshot(W2f, F3.id, CREATE_TOKEN)) === JSON.stringify(before3), `rev ${(await req(W2f, "GET", `/api/share/${F1.id}/meta?root=1`, { token: CREATE_TOKEN })).json?.rev} vs ${before1.rev}`)
+
+    /** A plugin's attach. The handshake answers before the conversion
+     *  runs, so a status-only frame sent behind it is the first thing
+     *  answered after: its ack carries the day's row count. */
+    const attach = (sh, status) =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`${W2f}/api/share/${sh.id}/ws?role=plugin&token=${encodeURIComponent(CREATE_TOKEN)}`)
+        let init
+        const timer = setTimeout(() => {
+          try { ws.close() } catch {}
+          reject(new Error("attach timeout"))
+        }, 90000)
+        ws.onopen = () => ws.send(JSON.stringify({ op: "init", attach: { id: sh.id, secret: sh.secret } }))
+        ws.onerror = () => {
+          clearTimeout(timer)
+          reject(new Error("ws error"))
+        }
+        ws.onmessage = (m) => {
+          const f = JSON.parse(m.data)
+          if (f.op === "init") {
+            if (f.ok !== true) {
+              clearTimeout(timer)
+              try { ws.close() } catch {}
+              reject(new Error(`attach refused: ${f.error}`))
+              return
+            }
+            init = f
+            ws.send(JSON.stringify({ op: "sync", seq: 1, items: [], status }))
+          } else if (f.op === "ack") {
+            clearTimeout(timer)
+            try { ws.close() } catch {}
+            resolve({ init, ack: f })
+          } else if (f.op === "nack" || f.op === "error") {
+            clearTimeout(timer)
+            try { ws.close() } catch {}
+            reject(new Error(`frame refused: ${JSON.stringify(f).slice(0, 200)}`))
+          }
+        }
+      })
+
+    // 3. the plugin's attach converts the rows
+    const t0 = Date.now()
+    const a1 = await attach(F1, "completed")
+    const ms1 = Date.now() - t0
+    const rows1 = a1.ack.gov?.rows - a1.init.gov?.rows
+    ok("R3 a plugin's attach converts the share's rows: the first frame behind the handshake sees them counted and lands nothing itself", a1.ack.ok === true && a1.ack.noop === true && a1.ack.rev === before1.rev && rows1 === 3, `${rows1} rows (2 frozen rows and the content row), ack ${JSON.stringify(a1.ack).slice(0, 160)}`)
+    console.log(`    (row-format conversion of ${Object.keys(before1.bodies).length} messages on attach: ${ms1} ms including the handshake, ${rows1} rows)`)
+    ok("R3 every tuple and body read the same before and after the conversion", JSON.stringify(await snapshot(W2f, F1.id, CREATE_TOKEN)) === JSON.stringify(before1))
+    const a2 = await attach(F1, "completed")
+    ok("R4 a second attach on a converted share writes nothing", a2.ack.gov?.rows === a1.ack.gov?.rows && a2.ack.noop === true, `${a2.ack.gov?.rows - a1.ack.gov?.rows} rows`)
+    const a3 = await attach(F2, "completed")
+    ok("R4 a share with no open window converts on attach too", a3.ack.gov?.rows - a3.init.gov?.rows === 2 && JSON.stringify(await snapshot(W2f, F2.id, CREATE_TOKEN)) === JSON.stringify(before2), `${a3.ack.gov?.rows - a3.init.gov?.rows} rows`)
+    // 4. writes into a converted share
+    const changedF = fmsg(FR, 20, "changed after the conversion ")
+    const newF = [fmsg(FR, 303), fmsg(FR, 304)]
+    const w = await req(W2f, "POST", `/api/share/${F1.id}/sync`, { token: CREATE_TOKEN, body: { data: [changedF, { ...rootF[28], del: true }, ...newF], status: "live", seal: true }, timeoutMs: 60000 })
+    const after = await snapshot(W2f, F1.id, CREATE_TOKEN)
+    ok("R5 a converted share takes a change, a delete and new messages", w.status === 200 && w.json?.rev === before1.rev + 1 && after.bodies[changedF.data.id]?.includes("changed after the conversion") && !after.bodies[rootF[6].data.id] && !after.bodies[rootF[28].data.id] && after.bodies[newF[0].data.id] && JSON.parse(after.tuples[FR]).length === 302 && Object.keys(after.bodies).length === Object.keys(before1.bodies).length + 1, `${w.status} rev ${w.json?.rev}, ${Object.keys(after.bodies).length} bodies`)
+    const since = await req(W2f, "GET", `/api/share/${F1.id}/data?since=${before1.rev}`, { token: CREATE_TOKEN, timeoutMs: 60000 })
+    const sinceIds = (since.json?.data ?? []).map((i) => [i.data?.id, !!i.del])
+    ok("R5 a viewer catching up sees the change, the tombstone and the new messages, once each", sinceIds.length === 4 && sinceIds.some(([id, del]) => id === rootF[28].data.id && del) && sinceIds.some(([id, del]) => id === changedF.data.id && !del) && sinceIds.some(([id]) => id === newF[1].data.id), sinceIds.map(([id, del]) => `${del ? "-" : ""}${id}`).join(","))
+    const replay = await req(W2f, "POST", `/api/share/${F1.id}/sync`, { token: CREATE_TOKEN, body: { data: [...rootF.filter((m) => m !== rootF[6] && m !== rootF[28] && m !== rootF[19]), childItem, ...childF, changedF, fmsg(FR, 301), fmsg(FR, 302), ...newF], status: "live" }, timeoutMs: 120000 })
+    ok("R6 a replay of the whole converted share writes nothing", replay.json?.noop === true && replay.json?.rev === after.rev, JSON.stringify(replay.json?.gov))
+    await req(W2f, "DELETE", `/api/share/${F1.id}`, { token: CREATE_TOKEN })
+    // 5. a share the plugin never attached to converts inside its first write
+    const late3 = fmsg("ses_fmt_late", 61)
+    const lw3 = await req(W2f, "POST", `/api/share/${F3.id}/sync`, { token: CREATE_TOKEN, body: { data: [late3], status: "completed" }, timeoutMs: 60000 })
+    const lateSnap = await snapshot(W2f, F3.id, CREATE_TOKEN)
+    ok("R7 a share the plugin never attached to converts inside its first write: one row per old frozen row, beside the write's own", lw3.status === 200 && lw3.json?.rev === before3.rev + 1 && lw3.json?.gov?.rows - rowsF3 === 2 && lateSnap.bodies[late3.data.id] && Object.keys(lateSnap.bodies).length === 61, `${lw3.json?.gov?.rows - rowsF3} rows`)
+    const again3 = await req(W2f, "POST", `/api/share/${F3.id}/sync`, { token: CREATE_TOKEN, body: { data: [late3], status: "completed" }, timeoutMs: 60000 })
+    ok("R7 and the replay after it writes nothing", again3.json?.noop === true && again3.json?.gov?.rows === lw3.json?.gov?.rows)
+    await req(W2f, "DELETE", `/api/share/${F2.id}`, { token: CREATE_TOKEN })
+    await req(W2f, "DELETE", `/api/share/${F3.id}`, { token: CREATE_TOKEN })
+  }
 } catch (e) {
   failed++
   failures.push(`suite crashed: ${e?.stack || e}`)
@@ -187,6 +359,8 @@ try {
   await waitFor(async () => false, "settle", 1000).catch(() => {})
   killWranglerSuites(WORKER_PORT)
   if (existsSync(PREV_FILE)) unlinkSync(PREV_FILE)
+  if (existsSync(PREV_FMT_FILE)) unlinkSync(PREV_FMT_FILE)
+  if (existsSync(PREV_FMT_STORE)) unlinkSync(PREV_FMT_STORE)
   try { rmSync(suiteDir, { recursive: true, force: true }) } catch {}
 }
 

@@ -28,6 +28,7 @@ import { Database } from "bun:sqlite"
 import { existsSync, readFileSync } from "node:fs"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
+import { createHash } from "node:crypto"
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -360,7 +361,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS rate (ip TEXT PRIMARY KEY, n INTEGER NOT NUL
 db.exec(`CREATE TABLE IF NOT EXISTS dcreates (k TEXT PRIMARY KEY, n INTEGER NOT NULL)`)
 // payloads moved out of oversized messages (worker parity): one row per
 // payload, located by content hash; never page items, never broadcast
-db.exec(`CREATE TABLE IF NOT EXISTS attachments (shareId TEXT NOT NULL, hash TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, written INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (shareId, hash))`)
+db.exec(`CREATE TABLE IF NOT EXISTS attachments (shareId TEXT NOT NULL, hash TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, written INTEGER NOT NULL, data TEXT NOT NULL, packed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (shareId, hash))`)
 // the 2a columns are ALTERed after ALL creates: an ALTER before its
 // CREATE is swallowed on a fresh DB, leaving the column missing.
 try { db.exec("ALTER TABLE shares ADD COLUMN creatorTokenId TEXT") } catch {}
@@ -376,6 +377,7 @@ try { db.exec("UPDATE shares SET ttlHours = ttlDays * 24 WHERE ttlHours = 0") } 
 try { db.exec("ALTER TABLE tokens ADD COLUMN sets TEXT NOT NULL DEFAULT '{}'") } catch {}
 try { db.exec("ALTER TABLE shares ADD COLUMN title TEXT") } catch {}
 try { db.exec("ALTER TABLE shares ADD COLUMN paused INTEGER NOT NULL DEFAULT 0") } catch {}
+try { db.exec("ALTER TABLE attachments ADD COLUMN packed INTEGER NOT NULL DEFAULT 0") } catch {}
 
 type ShareRow = {
   id: string; secret: string; sessionID: string; ttlDays: number; ttlHours?: number; private?: string; createdAt: number; lastActive: number
@@ -644,11 +646,23 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   for (const raw of body.data ?? []) {
     const it = raw as { sessionID?: unknown; data?: { id?: unknown }; type?: unknown }
     if (unsafeId(it?.data?.id) || unsafeId(it?.sessionID)) return { status: 400, body: { ok: false, error: "invalid id" } }
-    // a payload is taken whole or refused (worker parity): it is never clipped
-    if (it?.type === "attachment") {
-      const d = (it as { data?: { hash?: unknown; data?: unknown } }).data
-      if (typeof d?.hash !== "string" || !ATT_HASH_RE.test(d.hash) || typeof d.data !== "string" || d.data.length > ATT_MAX_B64) return { status: 400, body: { ok: false, error: "bad attachment" } }
-    }
+  }
+  // a payload is taken whole or refused (worker parity): it is never
+  // clipped, and its bytes must hash to the name it travels under
+  const encoded = new Map<string, { bytes: Uint8Array; packed: number } | null | undefined>()
+  for (const raw of body.data ?? []) {
+    const it = raw as { type?: unknown; data?: { hash?: unknown; data?: unknown } }
+    if (it?.type !== "attachment") continue
+    const d = it.data
+    if (typeof d?.hash !== "string" || !ATT_HASH_RE.test(d.hash) || typeof d.data !== "string" || d.data.length > ATT_MAX_B64) return { status: 400, body: { ok: false, error: "bad attachment" } }
+    if (encoded.has(d.hash)) continue
+    // one the share already holds is neither decoded nor compressed again (worker parity)
+    encoded.set(d.hash, db.query("SELECT hash FROM attachments WHERE shareId = ? AND hash = ?").get(shareId, d.hash) ? null : undefined)
+    if (encoded.get(d.hash) === null) continue
+    const plain = decodeBase64(d.data)
+    if (createHash("sha256").update(plain).digest("hex") !== d.hash) return { status: 400, body: { ok: false, error: "bad attachment" } }
+    const kept = compressBytes(plain)
+    encoded.set(d.hash, { bytes: kept.bytes, packed: kept.packed ? 1 : 0 })
   }
   const rev = share.rev + 1
   const batch: unknown[] = []
@@ -664,7 +678,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     // and reach only AUTHENTICATED viewers (worker parity)
     let priv: Record<string, Record<string, string>> | null = null
     const rest: unknown[] = []
-    const atts: Array<{ hash: string; mime: string; name: string; bytes: number; data: string }> = []
+    const atts: Array<{ hash: string; mime: string; name: string; bytes: number; data: Uint8Array; packed: number }> = []
     for (const raw of body.data ?? []) {
       const it = raw as { type?: string; del?: boolean; sessionID?: string; data?: unknown }
       if (it?.type === "attachment") {
@@ -672,7 +686,10 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
         // (worker parity): one payload up to the plugin's own cap, never
         // clipped, never a page item, never broadcast (validated up front)
         const d = it.data as { hash?: string; data?: string; mime?: unknown; name?: unknown; bytes?: unknown }
-        atts.push({ hash: d!.hash!, mime: String(d?.mime ?? "application/octet-stream").slice(0, 128), name: typeof d?.name === "string" ? d.name.slice(0, 512) : "", bytes: Number(d?.bytes) || 0, data: d!.data! })
+        const kept = encoded.get(d!.hash!)
+        // one the share holds already was left out up front
+        if (!kept) continue
+        atts.push({ hash: d!.hash!, mime: String(d?.mime ?? "application/octet-stream").slice(0, 128), name: typeof d?.name === "string" ? d.name.slice(0, 512) : "", bytes: Number(d?.bytes) || 0, data: kept.bytes, packed: kept.packed })
         continue
       }
       if (it?.type === "pmeta") {
@@ -797,7 +814,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     // the frame's payloads (no rev, no broadcast), then the ones nothing
     // shows any more, once the frame's own writes are final
     for (const a of atts) {
-      if (db.query("INSERT OR IGNORE INTO attachments (shareId, hash, mime, name, bytes, written, data) VALUES (?, ?, ?, ?, ?, ?, ?)").run(shareId, a.hash, a.mime, a.name, a.bytes, Date.now(), a.data).changes > 0) attStored++
+      if (db.query("INSERT OR IGNORE INTO attachments (shareId, hash, mime, name, bytes, written, data, packed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(shareId, a.hash, a.mime, a.name, a.bytes, Date.now(), a.data, a.packed).changes > 0) attStored++
     }
     attsGone = sweepAttachments(shareId, Date.now(), !batch.some((it) => (it as { type?: string }).type === "message"))
     const status = body.status && STATUSES.has(body.status) ? body.status : share.status
@@ -841,10 +858,11 @@ function snapshotAttachments(shareId: string, itemsJson: string): string {
   let chars = 0
   for (const hash of hashes) {
     if (chars >= ATT_SNAPSHOT_MAX_CHARS) break
-    const row = db.query("SELECT mime, data FROM attachments WHERE shareId = ? AND hash = ?").get(shareId, hash) as { mime?: string; data: string } | null
+    const row = db.query("SELECT mime, data, packed FROM attachments WHERE shareId = ? AND hash = ?").get(shareId, hash) as { mime?: string; data: string | Uint8Array; packed?: number } | null
     if (!row) continue
-    out[hash] = { mime: row.mime || "application/octet-stream", data: row.data }
-    chars += row.data.length
+    const data = encodeBase64(attachmentBytes(row))
+    out[hash] = { mime: row.mime || "application/octet-stream", data }
+    chars += data.length
   }
   return Object.keys(out).length ? `,"attachments":${JSON.stringify(out).replace(/</g, "\\u003c")}` : ""
 }
@@ -1206,9 +1224,9 @@ async function httpHandler(req: Request): Promise<Response> {
     const share = q.share(id)
     if (!share) return json(404, { error: "not found" })
     if (share.auth && !(await validViewerToken(share, bearer(req) || cookieToken(req, id)))) return json(401, { authRequired: true })
-    const row = db.query("SELECT name, data FROM attachments WHERE shareId = ? AND hash = ?").get(id, op.slice(12)) as { name?: string; data: string } | null
+    const row = db.query("SELECT name, data, packed FROM attachments WHERE shareId = ? AND hash = ?").get(id, op.slice(12)) as { name?: string; data: string | Uint8Array; packed?: number } | null
     if (!row) return json(404, { error: "no such attachment" })
-    return attachmentResponse(op.slice(12), { d: row.data, name: row.name }, req.headers.get("if-none-match") ?? "", !!share.auth)
+    return attachmentResponse(op.slice(12), { bytes: attachmentBytes(row), name: row.name }, req.headers.get("if-none-match") ?? "", !!share.auth)
   }
 
   if (req.method === "POST" && op === "") {
@@ -2016,7 +2034,8 @@ import { renderOgPng } from "../share-worker/og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
 import { tupleOf, pageBefore, pageAfter, indexOfMessage, INDEX_TUPLE_CAP, INDEX_SCHEMA, pageBudget } from "../tools/share-index.mjs"
 import { fitItem } from "../tools/fit-item.mjs"
-import { attachmentResponse } from "../tools/attachment-type.mjs"
+import { attachmentResponse, decodeBase64, encodeBase64 } from "../tools/attachment-type.mjs"
+import { compressBytes, decompressBytes } from "../tools/block-codec.mjs"
 import { ATT_HASH_RE, ATT_MAX_B64 } from "../share-worker/store.mjs"
 
 // ---- attachments ----------------------------------------------------------
@@ -2035,6 +2054,14 @@ const envMs = (name: string, fallback: number) => {
 /** when each share last had its payloads swept (an in-memory throttle:
  *  a restarted server simply scans once more) */
 const attScans = new Map<string, number>()
+
+/** A stored payload back to the bytes the plugin sent: a row from before
+ *  the byte format holds base64 text, a newer one the bytes themselves
+ *  (compressed when `packed`; worker parity). */
+function attachmentBytes(row: { data: string | Uint8Array; packed?: number }): Uint8Array {
+  if (typeof row.data === "string") return decodeBase64(row.data)
+  return row.packed ? decompressBytes(row.data) : row.data
+}
 
 /** The attachment hashes the share holds, for a plugin's handshake: it
  *  sends none of them twice. Capped: past the cap a replay resends. */

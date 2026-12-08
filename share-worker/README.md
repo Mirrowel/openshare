@@ -15,9 +15,10 @@ whatever its size), so a share keeps two rows of its own: a small control
 row (`meta`: auth, pause, title, TTL, private facts) and one content row
 (`live`) that every persisted sync rewrites once, whatever the frame
 changed. Messages live on that content row in a window and, once the
-window fills, in frozen rows of about 2 MB per session that are never
-edited (a changed or deleted message gets a new row and the old one goes
-in the same sync); the message index is derived from both. A sync that
+window fills, in frozen rows per session, about 16 MB of transcript each,
+stored as compressed blocks; a frozen row is never edited (a changed or
+deleted message gets a new row and the old one goes in the same sync);
+the message index is derived from both. A sync that
 lands nothing (a plugin activation resending the session it already
 shares, a replayed chunk) answers `noop` and writes no row. A viewer
 that just loaded `/data` may open the WS with `?since=<rev>` — when the
@@ -408,20 +409,32 @@ logic; `worker.js` the frame chain around it):
 | row | holds | written |
 | --- | --- | --- |
 | `meta` | the control row: secret, auth, pause, title, TTL, private facts, per-session summaries | by the owner paths (auth, opts, attach), never by a sync unless a session summary or a private fact changed |
-| `live` | the content row: rev, status, presence, the governor's counters, the message **window**, the frozen-row lists, the next row number | once per persisted sync, by the frame chain only, inside the sync's transaction |
-| `m:<sid>:<n>` | a frozen row: up to about 2 MB of message bodies of one session, each id once, with a content hash per message | once; a row is never edited (see below) |
-| `ix:<sid>:<b>` | index bucket `b` of a session: at most 4 000 wire tuples `[id, created, bytes, role, tools, preview]`, each id's frozen row number, and the permanent delete markers | when the window seals or a sealed message is deleted |
+| `live` | the content row: rev, status, presence, the governor's counters, the message **window** and its **open rows**, the picture references, the frozen-row lists, the next row number | once per persisted sync, by the frame chain only, inside the sync's transaction |
+| `m:<sid>:<n>` | a frozen row of one session: up to about 3 MB of compressed blocks (about 16 MB of transcript), each message once | once; a row is never edited (see below) |
+| `ix:<sid>:<b>` | index bucket `b` of a session: at most 4 000 wire tuples `[id, created, bytes, role, tools, preview]`, each id's frozen row number and content hash, and the permanent delete markers | when the window seals or a sealed message is deleted |
+| `attix` | where every stored payload sits: `{hash: [row, offset, length, packed, writtenAt]}` and its type and name | only when payloads come or go |
+| `a:<n>` | payloads as bytes, packed end to end, at most 7.5 MB per row | when a payload joins its row, or the sweep compacts it |
 | `i:<type>/…` | every non-message item (session, model, prefs, diff, system prompt, tools) and legacy part shards: one key each | once, unless the item changes |
 
-- **Window.** Every message a sync changes lands in the content row's
-  window, each id once (a streaming message is replaced, never
-  appended). Readers merge the buckets' tuples with the window's (the
-  window wins) and subtract pending deletes, so the index a page walks is
-  always exact.
-- **Seal.** Past about 2 MB the window seals per session: new messages
-  go into fresh frozen rows (oldest first), changed sealed messages get
-  their row rewritten under a new number, the tuples fold into the
-  buckets, and the window empties. The plugin also asks for a seal with
+- **Bodies are text in compressed blocks.** A message is stored as the
+  JSON the plugin sent, and every multi-message row is made of blocks:
+  JSON arrays of `[id, rev, item]`, about 256 KB of text each, compressed
+  once with zstd (`tools/block-codec.mjs`; `node:zlib` in the worker,
+  which is why the compatibility date is 2026-12-01). 256 KB of
+  transcript is about 45 KB on disk; a page read decompresses the one
+  block its messages sit in. A change rewrites the one block it touches
+  and carries every other block over as it is.
+- **Window.** Every message a sync changes lands in its session's open
+  row on the content row, each id once (a streaming message is
+  replaced, never appended): as plain text on the row's tail, and once
+  the tail passes 256 KB, in a block. Readers merge the buckets' tuples
+  with the window's (the window wins) and subtract pending deletes, so
+  the index a page walks is always exact.
+- **Seal.** Past 3 MB on disk (about 16 MB of transcript) or 5 000
+  messages the window seals per session: the open row becomes one frozen
+  row, its blocks untouched; changed sealed messages get their row
+  rewritten under a new number; the tuples fold into the buckets; and
+  the window empties. The plugin also asks for a seal with
   `"seal": true` on the last chunk of a session backfill (plugin start,
   re-share, a server joining), so the row a share rests on is small
   again; a replay that lands nothing seals nothing. The seal is part of
@@ -445,27 +458,28 @@ logic; `worker.js` the frame chain around it):
   runs the leftover in further transactions of the same size and answers
   the frame after the last; the next write finishes anything a death
   between steps left.
-- **Payload rows.** Attachments (see Worker API) live in packed rows
-  `a:<n>` outside the `i:` namespace, located by `attAt {hash: [row,
-  writtenAt]}` on the content row; one write per attachment frame however
-  many payloads it carries. They are not part of any page, and a sweep
-  (every message body scanned, so a miscount can never delete a picture a
-  message still shows) rewrites or drops the rows of the payloads it
-  removes.
-- **Reads inside one transaction.** A page, a catch-up delta and a
-  viewer's first frame are each built inside one transaction, so no sync
-  lands while they are built and each parses the content row once. A
-  delta that would read more than the single-response ceiling is refused
-  (413) or, on the socket, replaced by a paged boot the viewer restarts
-  from.
+- **Payload rows.** Attachments (see Worker API) are stored as their
+  bytes, compressed too when that saves at least a tenth (text does, a
+  picture does not), packed end to end into `a:<n>` rows of at most
+  7.5 MB. They are not part of any page. The content row keeps which
+  `media:` hashes each message references, so a sweep reads no body: a
+  payload nothing references (and older than the grace) is removed
+  without a trace, its row rewritten and what follows moved up.
+- **Reads inside one transaction.** A page, a catch-up delta, a viewer's
+  first frame and a payload read are each built inside one transaction,
+  so no sync lands while they are built and each parses the content row
+  once. A delta that would read more than the single-response ceiling is
+  refused (413) or, on the socket, replaced by a paged boot the viewer
+  restarts from.
 - **Refusals that are final.** A frame the server can never take (a
   400: an id that collides with `Object.prototype`, a delete naming no
-  session) and a body past the size cap are refused with `fatal: true`
-  and a `reason` (`bad_frame`, `too_large`, `bad_json`) on the socket's
-  nack or error frame and on the HTTP status. The plugin sets such a
-  frame aside (kept on disk, reported on the chip) instead of replaying
-  it. Every other refusal is a standing state with its own handling:
-  gone, paused, frozen, quota, fair share.
+  session, a payload whose bytes do not hash to its name) and a body
+  past the size cap are refused with `fatal: true` and a `reason`
+  (`bad_frame`, `too_large`, `bad_json`) on the socket's nack or error
+  frame and on the HTTP status. The plugin sets such a frame aside (kept
+  on disk, reported on the chip) instead of replaying it. Every other
+  refusal is a standing state with its own handling: gone, paused,
+  frozen, quota, fair share.
 - **Ids are keys.** Message and session ids become keys of plain-object
   maps on the content row, so a name that collides with
   `Object.prototype` (`constructor`, `__proto__`, ...) is refused with
@@ -473,22 +487,23 @@ logic; `worker.js` the frame chain around it):
   prefix; nothing else needs another shape.
 - **Cost.** A sync that changes anything writes the content row, plus
   one row per changed non-message item, plus a seal's rows when the
-  window is full or a backfill ended (one frozen row and one bucket per
-  session that got new messages, once). A sync that changes nothing
-  writes nothing.
-- **Older shares** (written when every message had its own key) read
-  exactly as before and move to this layout inside their next sync, in
-  one pass that streams the old rows (never holding more than one frozen
-  row in memory) and deletes them; the rows that pass costs are counted
-  like any write, and the ack says `migrated: true`. A sync that changes
-  nothing else still migrates (every plugin re-attach replays the whole
-  share) without moving the rev. A share that is never written again is
-  never migrated. The move is one way: a previous worker version reads a
-  migrated share as empty, so do not roll the worker back past this
-  layout (roll forward instead).
+  window is full or a backfill ended (one frozen row and one or two
+  buckets per session that got new messages, once). A sync that changes
+  nothing writes nothing.
+- **Older shares.** Two generations read exactly as before and move to
+  the blocks in place, without moving the rev: a share written when
+  every message had its own key moves inside its next sync, in one pass
+  that streams the old rows and deletes them (the ack says
+  `migrated: true`); a share written with uncompressed rows converts on
+  the plugin's next attach, or inside its next write, one row at a time
+  under the same block budget, each row rewritten at its own key. The
+  rows these passes cost are counted like any write. The moves are one
+  way: a previous worker version reads a migrated share as empty, so do
+  not roll the worker back past the content-row layout (roll forward
+  instead).
 
-The Bun server keeps its SQLite tables (no row billing there) and the
-same wire protocol.
+The Bun server keeps its SQLite tables (no row billing there; payloads
+as bytes too) and the same wire protocol.
 
 ## Worker API
 
@@ -545,14 +560,17 @@ same wire protocol.
   sends this shape only to servers that say so (any other server gets the
   message with those payloads left out). Attachment items are never
   clipped by the item cap, never appear in a page, the skeleton or a
-  delta, and never move the rev: they land in one packed write per frame
-  (`a:<n>` rows, at most ~6.5 MB each). A hash the share already holds
+  delta, and never move the rev: they are stored as their bytes in
+  packed rows (`a:<n>`, at most 7.5 MB each, one write per row a frame
+  touches plus the index row), and refused as final when their bytes do
+  not hash to the name they travel under. A hash the share already holds
   is not stored twice; the init-ok of an attach lists what the share
   holds (`atts: [[hash, 1], ...]`) so a replay sends none of it again.
   Payloads are kept for images and text; anything else (a PDF) is an
   `omitted` note on the reference and never sent. A payload no message
-  references any more is deleted by a scan of every message body (never
-  by a running count), once it is older than
+  references any more is deleted from the reference list the content row
+  keeps of every message (a complete list, never a running count), once
+  it is older than
   `ATTACHMENT_GC_GRACE_MS` (default 1 h; its message may still be
   travelling), at most once per `ATTACHMENT_GC_EVERY_MS` (default 5 min)
   on writes that changed a message, and at least daily otherwise; the ack

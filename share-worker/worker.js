@@ -192,11 +192,11 @@ async function serveOgIndex(req, env, url) {
 
 import { renderOgPng } from "./og/og-card.js"
 import { buildSnapshotHtml } from "../tools/snapshot-builder.mjs"
-import { LAYOUT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_SNAPSHOT_MAX_CHARS, ATT_HASH_RE, ATT_MAX_B64 } from "./store.mjs"
+import { LAYOUT, ROW_FORMAT, newLive, forkLive, applyMessages, sealIfNeeded, drainDeferred, convertRows, sessionIndex, newIndexCache, bodiesFor, deltaSince, fullMessages, migrateLegacy, hashJson, countingIo, messageBytes as liveMessageBytes, BLOCK_BUDGET, newBudget, storeAttachments, gcAttachments, readAttachment, readAttix, referencedHashes, BadAttachment, storedBytes, ATT_SNAPSHOT_MAX_CHARS, ATT_HASH_RE, ATT_MAX_B64 } from "./store.mjs"
 import { PAGE_ITEMS, PAGE_BYTES, INDEX_TUPLE_CAP, INDEX_SCHEMA, indexKey, messageKey, indexApply, indexFromRows, indexFinish, pageBefore, pageAfter, pageKeys, indexOfMessage, pageBudget } from "../tools/share-index.mjs"
 import { ROW_BUDGET_PER_DAY, REQ_BUDGET_PER_DAY, PACE_WINDOW_MS, PACE_RECENT_MS, ACTIVITY_TTL_MS, FAIR_RETRY_MS, governPace, paceAdvice, windowRate, restoreGovern, overFair, hintMsFor } from "../tools/pace.mjs"
 import { fitItem } from "../tools/fit-item.mjs"
-import { attachmentResponse } from "../tools/attachment-type.mjs"
+import { attachmentResponse, encodeBase64 } from "../tools/attachment-type.mjs"
 
 /** The governor's tick: how often the sweeper re-counts the day's active
  * shares (one alarm row each) and how long a share trusts the count. */
@@ -874,8 +874,9 @@ async function pbkdf2(value, salt) {
 // ShareDO — one per share: items, rev, status, auth, viewer sockets and
 // the plugin's data socket.
 //
-// Item storage is sharded: one storage key per item ("i:<itemKey>", e.g.
-// "i:part/msg_x/prt_y"). The original single-blob layout ("items" key)
+// Skeleton items keep a storage key each ("i:<itemKey>", e.g.
+// "i:session/ses_x"); messages live on the content row and in its frozen
+// rows (store.mjs). The original single-blob layout ("items" key)
 // hard-capped a share at 2 MB total (SQLite-backed DO value limit) and
 // rewrote the whole map on every 200-item frame — big sessions could
 // never persist and failed into reconnect loops. Shares written by the
@@ -902,12 +903,12 @@ const MAX_CACHE_JSON = 8_000_000
 // ---- attachments ----------------------------------------------------------
 // A message too large for the item cap sends its payloads (screenshots,
 // files) as items of its own and keeps `media:<sha256>` references. The
-// payloads live in packed rows `a:<n>` (never under `i:`, so no page,
-// skeleton or delta ever lists them) and are located by `live.attAt`. The
-// packing and the sweep are store.mjs's (storeAttachments, gcAttachments):
-// one packed write per attachment frame however many payloads it carries,
-// and a payload no message references any more deleted only after a
-// confirming scan of every message body.
+// payloads live as bytes in packed rows `a:<n>` (never under `i:`, so no
+// page, skeleton or delta ever lists them), located by the `attix` row.
+// The packing and the sweep are store.mjs's (storeAttachments,
+// gcAttachments): one packed write per attachment frame however many
+// payloads it carries, and a payload no message references any more
+// deleted only after a complete scan of every reference.
 /** hashes listed to a plugin's handshake at most */
 const ATT_LIST_MAX = 2000
 /** what this server resolves, told to every plugin handshake */
@@ -1005,14 +1006,14 @@ export class ShareDO {
   /** One stored payload by hash, for the viewer: null when the share
    *  holds none (never fetched, swept, or the message named nothing). */
   async readAttachment(hash) {
-    return readAttachment(this.state.storage, await this.state.storage.get("live"), hash)
+    return readAttachment(this.state.storage, hash)
   }
 
   /** The attachment hashes the share holds, for a plugin's handshake: it
    *  sends none of them twice. Capped: past the cap a replay resends. */
   async attachmentList() {
-    const at = (await this.state.storage.get("live"))?.attAt
-    return at ? Object.keys(at).slice(0, ATT_LIST_MAX).map((hash) => [hash, 1]) : []
+    const at = (await readAttix(this.state.storage)).at
+    return Object.keys(at).length ? Object.keys(at).slice(0, ATT_LIST_MAX).map((hash) => [hash, 1]) : []
   }
 
 
@@ -1136,7 +1137,7 @@ export class ShareDO {
    * writes anything; the next apply does. */
   async handshakeGov() {
     const now = Date.now()
-    const { meta } = await this.load()
+    const { meta, live } = await this.load()
     const state = restoreGovern(meta ?? {}, Math.floor(now / DAY_MS), now)
     if (!this.advice || now - this.advice.at > PACE_ADVICE_TTL_MS) {
       let n = 1
@@ -1148,7 +1149,7 @@ export class ShareDO {
     }
     const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
     const reqBudget = Math.max(1, Number(this.env.DAILY_REQ_BUDGET) || REQ_BUDGET_PER_DAY)
-    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget, reqs: Math.round(meta.govReqs ?? 0) }
+    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget, reqs: Math.round(meta.govReqs ?? 0), bytes: live ? storedBytes(live) : 0 }
     return { factor: state.factor, gov, hintMs: hintMsFor(meta.govReqs ?? 0, reqBudget / this.advice.n, meta.govHintMs ?? 0) }
   }
 
@@ -1216,9 +1217,10 @@ export class ShareDO {
   }
 
   async webSocketClose(ws, code, reason) {
-    // complete the close handshake (the runtime's auto-reply needs a newer
-    // compatibility date): without it the socket lingers CLOSING and the
-    // peer sees 1006 instead of the code the server chose
+    // complete the close handshake here rather than rely on the runtime's
+    // auto-reply to a client Close, which does not reach hibernatable
+    // sockets (workerd #8426): without it the socket lingers CLOSING and
+    // the peer sees 1006 instead of the code the server chose
     try { ws.close(code, reason) } catch {}
     if (!this.sockState(ws)) return this.notifyViewers()
     return this.pluginLeft(ws)
@@ -1464,7 +1466,7 @@ export class ShareDO {
       // read after the attach succeeded: a share that is gone must answer
       // that, and the governor's read has no row to read without one
       const hs = await this.handshakeGov()
-      return send({
+      send({
         op: "init",
         ok: true,
         id: this.state.id.name,
@@ -1484,6 +1486,11 @@ export class ShareDO {
         atts: await this.attachmentList(),
         ...(ident.root ? { gov: hs.gov } : {}),
       })
+      // rows the share still holds from before the block format convert
+      // now that the plugin is back, in bounded steps: a share that is
+      // only read would keep them until its next write
+      await this.convertShare()
+      return
     }
     send({ op: "init", ok: false, error: "init needs create|attach" })
   }
@@ -2266,8 +2273,22 @@ export class ShareDO {
       const { meta } = await this.load()
       if (!meta) return json(404, { error: "not found" })
       if (meta.auth && !(await this.validToken(url.searchParams.get("token") ?? ""))) return json(401, { authRequired: true })
-      const entry = await this.readAttachment(hash)
-      if (!entry) return json(404, { error: "no such attachment" })
+      // one read transaction: a sweep may be moving payloads inside their
+      // row, and an index read before it with a row read after it would
+      // slice the wrong bytes
+      const found = await this.readTransaction(async () => {
+        const got = await this.readAttachment(hash)
+        if (got) return got
+        // a share still on the first payload format converts now: its
+        // plugin may be offline for a while yet
+        return (await this.state.storage.get("live"))?.attAt ? "legacy" : null
+      })
+      let entry = found
+      if (found === "legacy") {
+        await this.convertShare()
+        entry = await this.readTransaction(() => this.readAttachment(hash))
+      }
+      if (!entry || entry === "legacy") return json(404, { error: "no such attachment" })
       return attachmentResponse(hash, entry, req.headers.get("if-none-match") ?? "", !!meta.auth)
     }
 
@@ -2420,12 +2441,14 @@ export class ShareDO {
         // reference shows as not available offline)
         const attachments = {}
         let attChars = 0
+        const attix = await readAttix(this.readTx)
         for (const hash of referencedHashes(items)) {
           if (attChars >= ATT_SNAPSHOT_MAX_CHARS) break
-          const entry = await readAttachment(this.readTx, live, hash)
+          const entry = await readAttachment(this.readTx, hash, attix)
           if (!entry) continue
-          attachments[hash] = { mime: entry.m ?? "application/octet-stream", data: entry.d }
-          attChars += entry.d.length
+          const data = encodeBase64(entry.bytes)
+          attachments[hash] = { mime: entry.m ?? "application/octet-stream", data }
+          attChars += data.length
         }
         return [200, { island: { items, meta, attachments } }]
       })
@@ -2755,6 +2778,9 @@ export class ShareDO {
     try {
       return await this.applyInner(body)
     } catch (e) {
+      // a payload that does not hash to its name can never land as it is:
+      // final for the frame, like a frame the server will never take
+      if (e instanceof BadAttachment) return [400, { ok: false, error: e.message }]
       if (/exceeded|quota|daily limit/i.test(String(e?.message || e))) return [429, { ok: false, error: "quota exceeded", quota: true }]
       throw e
     }
@@ -2925,6 +2951,10 @@ export class ShareDO {
       const migrating = !(stored && stored.layout === LAYOUT)
       const work = migrating ? forkLive((await migrateLegacy(tx, control, hot0, io)).live) : forkLive(stored)
       Object.assign(work, hot0)
+      // rows from before the block format convert inside this write, on
+      // the frame's own row budget: nothing a viewer sees changes, so
+      // the rev stands; what the budget leaves, the steps below finish
+      const converted = work.fmt === ROW_FORMAT ? 0 : await convertRows(tx, work, io, budget)
       // deletes an earlier step left behind (its object died between two
       // steps) finish first, out of the same block budget
       const drained = await drainDeferred(tx, work, io, budget)
@@ -3002,7 +3032,7 @@ export class ShareDO {
       // a finished debt is a write even when nothing else changed: the
       // cleared flag must reach the content row. A payload stored or swept
       // is a write too, and moves no rev: no page ever listed it
-      const landed = migrating || content || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
+      const landed = migrating || converted > 0 || content || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
       // past its fair share with slack, a frame that would write is refused
       // here, on what it would REALLY write (a frame whose items are all
       // stored already costs nothing and must not park the plugin); the
@@ -3074,18 +3104,20 @@ export class ShareDO {
     return out
   }
 
-  /** One bounded step of a frame's leftover frozen-row work: the deletes
-   * still waiting for their rows, then the seal the frame started (a
-   * forced one runs to the end, an unforced one only while the window is
-   * over its threshold), at most BLOCK_BUDGET rows in all, then the
-   * content row. Each step is its own transaction, so the object serves
-   * other requests in between and a death between steps loses nothing
-   * (the next write drains first). */
+  /** One bounded step of a frame's leftover frozen-row work: the rows
+   * still to convert (a share from before the block format), then the
+   * deletes still waiting for their rows, then the seal the frame
+   * started (a forced one runs to the end, an unforced one only while
+   * the window is over its threshold), BLOCK_BUDGET rows in all across
+   * the three, then the content row. Each step is its own transaction, so
+   * the object serves other requests in between and a death between
+   * steps loses nothing (the next write drains first). */
   async finishStep(tx, owed = false) {
     const io = countingIo(tx)
     const work = forkLive((await tx.get("live")) ?? {})
     const budget = newBudget()
-    await drainDeferred(tx, work, io, budget)
+    if (work.fmt !== ROW_FORMAT) await convertRows(tx, work, io, budget)
+    if (!budget.deferred) await drainDeferred(tx, work, io, budget)
     if (!budget.deferred) await sealIfNeeded(tx, work, io, owed, budget)
     if (owed) work.sealOwed = budget.deferred
     if (work.gc.length) {
@@ -3098,9 +3130,26 @@ export class ShareDO {
     return { more: budget.deferred, rows: wrote }
   }
 
+  /** Bring a share's rows to the block format when the plugin attaches:
+   *  bounded steps until nothing is left (a share's old rows, a few per
+   *  step). No rev moves and nothing is broadcast: readers saw the same
+   *  messages before. The rows count toward the day's budget like any
+   *  write; a share left with more than these steps take converts on
+   *  inside its next write. */
+  async convertShare() {
+    for (let step = 0; step < 64; step++) {
+      const cur = await this.state.storage.get("live")
+      // a share without a content row (an older layout) becomes this one
+      // inside its first write, blocks included
+      if (!cur || cur.layout !== LAYOUT || cur.fmt === ROW_FORMAT) return
+      const s = await this.state.storage.transaction((tx) => this.finishStep(tx, false))
+      if (!s.more) return
+    }
+  }
+
   /** The governor's numbers for a root-token ack. */
   govInfo(gov, hot) {
-    return { rows: Math.round(hot.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((hot.govReqs ?? 0) + this.reqCount) }
+    return { rows: Math.round(hot.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((hot.govReqs ?? 0) + this.reqCount), bytes: storedBytes(hot) }
   }
 
   /** One-time session summaries for shares created before summaries were

@@ -2,8 +2,11 @@
 // Pure, against an in-memory store whose transaction rolls back on a
 // throw (the contract the worker's storage.transaction() gives):
 //    node scripts/store-tests.mjs
-import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_BIN_BYTES } from "../../share-worker/store.mjs"
-import { pageBefore, pageKeys, indexKey as oldIndexKey } from "../../tools/share-index.mjs"
+import { serialize } from "node:v8"
+import { createHash } from "node:crypto"
+import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, storedBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, WIN_ITEMS, BLOCK_BYTES, ROW_MAX, ROW_FORMAT, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES, convertRows, rowEntries, mediaRefsOf, readAttix, BadAttachment, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_BIN_BYTES } from "../../share-worker/store.mjs"
+import { pageBefore, pageKeys, indexKey as oldIndexKey, tupleOf } from "../../tools/share-index.mjs"
+import { unpackBlock } from "../../tools/block-codec.mjs"
 
 let passed = 0
 let failed = 0
@@ -19,6 +22,43 @@ const ok = (name, cond, detail = "") => {
   }
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+/** Bytes that do not compress (a seeded generator, so runs repeat). */
+const noiseBytes = (n, seed) => {
+  let x = (seed >>> 0) || 1
+  const b = Buffer.alloc(n)
+  for (let i = 0; i < n; i++) {
+    x = (x * 1664525 + 1013904223) >>> 0
+    b[i] = x >>> 24
+  }
+  return b
+}
+/** The messages a frozen row holds, whatever its format. */
+const rowIds = (row) => (Array.isArray(row?.blk) ? row.blk.flatMap((b) => b.ids ?? []) : Object.keys(row?.items ?? {}))
+const frozenRows = (s) => [...s.map.entries()].filter(([k]) => k.startsWith("m:")).map(([, row]) => row)
+/** Whether any frozen row still holds a body. */
+const bodyLeft = (s, id) => frozenRows(s).some((row) => rowIds(row).includes(id))
+/** Transcript-like text: words drawn from one shared vocabulary, so it
+ *  compresses like real messages, to about a fifth (a repeated letter
+ *  compresses to nothing and would never fill the window; a vocabulary
+ *  per message compresses to a half). `seed` picks the word sequence. */
+const PROSE_WORDS = (() => {
+  let x = 12345
+  const words = []
+  for (let i = 0; i < 2000; i++) {
+    x = (x * 1664525 + 1013904223) >>> 0
+    words.push(((x * 2654435761) >>> 0).toString(36).padEnd(6, "q").slice(0, 6))
+  }
+  return words
+})()
+const prose = (seed, chars) => {
+  let x = (seed >>> 0) || 1
+  let out = ""
+  while (out.length < chars) {
+    x = (x * 1664525 + 1013904223) >>> 0
+    out += PROSE_WORDS[x % PROSE_WORDS.length] + " "
+  }
+  return out.slice(0, chars)
+}
 
 /** In-memory store with 128-key pages and a rollback-on-throw transaction. */
 class Fake {
@@ -271,12 +311,12 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   const idx7 = await sessionIndex(s, live, R)
   ok("S6 the seal rewrites the row under a new number and collects the old one", !s.map.has(segKey(R, 1)) && s.map.has(segKey(R, 2)) && idx7.loc.get("msg_ses_root_3") === 2 && idx7.tuples.length === 3, `loc ${idx7.loc.get("msg_ses_root_3")}`)
   const row = s.map.get(segKey(R, 2))
-  ok("S6 no second copy: one frozen row holds each message once", Object.keys(row.items).length === 3 && [...s.map.keys()].filter((k) => k.startsWith("m:")).length === 1 && row.h.msg_ses_root_3 === (await hashJson(JSON.stringify(again))))
+  ok("S6 no second copy: one frozen row holds each message once", rowIds(row).length === 3 && frozenRows(s).length === 1 && idx7.hashes.get("msg_ses_root_3") === (await hashJson(JSON.stringify(again))))
   const h = await sync(s, live, [del(R, 2)], 8)
   live = h.live
   const idx8 = await sessionIndex(s, live, R)
   const bucket = s.map.get(ixKey(R, 0))
-  ok("S7 a delete removes the body at once (copy-on-write) and leaves a marker", !s.map.has(segKey(R, 2)) && s.map.has(segKey(R, 3)) && !s.map.get(segKey(R, 3)).items.msg_ses_root_2 && bucket.d.msg_ses_root_2?.r === 8 && idx8.tuples.length === 2, JSON.stringify([...s.map.keys()]))
+  ok("S7 a delete removes the body at once (copy-on-write) and leaves a marker", !s.map.has(segKey(R, 2)) && s.map.has(segKey(R, 3)) && !rowIds(s.map.get(segKey(R, 3))).includes("msg_ses_root_2") && bucket.d.msg_ses_root_2?.r === 8 && idx8.tuples.length === 2, JSON.stringify([...s.map.keys()]))
   ok("S7 a delta since before the delete carries the tombstone", (await deltaSince(s, live, 7)).some((i) => i.del && i.data.id === "msg_ses_root_2"))
   const i2 = await sync(s, live, [msg(R, 2)], 9)
   ok("S7 a stale replay of the deleted message stays dead", i2.changed.length === 0 && !(await sessionIndex(s, live, R)).tuples.some((t) => t[0] === "msg_ses_root_2"))
@@ -326,10 +366,11 @@ const rowsOfLive = (live, sid) => live.rows[sid]
     const items = Array.from({ length: 500 }, (_, i) => msg(R, f * 500 + i + 1, "y".repeat(80)))
     const r = await sync(s, live, items, ++rev)
     live = r.live
-    maxLive = Math.max(maxLive, JSON.stringify(live).length)
+    maxLive = Math.max(maxLive, serialize(live).length)
   }
   const idx = await sessionIndex(s, live, R)
   ok("S12 12,000 tiny messages in one session: the hot row stays small and the index whole", idx.tuples.length === 12_000 && maxLive < LIVE_MAX_BYTES && live.ix[R] === Math.ceil(12_000 / IX_TUPLES), `max live ${maxLive} B, ${live.ix[R]} buckets, window ${windowBytes(live)} B`)
+  ok("S12 the window seals on its message count: two rows hold the 10,000 sealed, 2,000 stay open", live.rows[R].length === 2 && Object.keys(live.win).length === 2000 && frozenRows(s).every((row) => rowIds(row).length === WIN_ITEMS), `${live.rows[R].length} rows of ${frozenRows(s).map((row) => rowIds(row).length).join("/")}, ${Object.keys(live.win).length} open`)
   const got = await fullMessages(s, live)
   ok("S12 a whole render reads every message once", got.items.length === 12_000 && got.missing === 0 && new Set(got.items.map((i) => i.data.id)).size === 12_000)
 }
@@ -340,18 +381,23 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   let rev = 0
   let seals = 0
   let prevRows = 0
-  for (let f = 0; f < 12; f++) {
-    const r = await sync(s, live, Array.from({ length: 60 }, (_, i) => msg(R, f * 60 + i + 1, "z".repeat(6000))), ++rev)
+  let maxLive = 0
+  let frames = 0
+  for (; frames < 400 && seals < 3; frames++) {
+    const r = await sync(s, live, Array.from({ length: 60 }, (_, i) => msg(R, frames * 60 + i + 1, prose(frames * 60 + i + 1, 6000))), ++rev)
     live = r.live
+    maxLive = Math.max(maxLive, serialize(live).length)
     const nRows = (live.rows[R] ?? []).length
     if (nRows > prevRows) {
       seals++
       prevRows = nRows
     }
   }
-  ok("S13 the window seals itself past WIN_BYTES and never stays past it", seals >= 2 && windowBytes(live) <= WIN_BYTES, `${seals} seals, window ${windowBytes(live)} B`)
+  ok("S13 the content row stays under its bound while the window fills with blocks", maxLive < LIVE_MAX_BYTES && maxLive > WIN_BYTES / 2, `max live ${maxLive} B`)
+  ok("S13 the window seals itself past WIN_BYTES and never stays past it", seals === 3 && windowBytes(live) <= WIN_BYTES, `${seals} seals in ${frames} frames, window ${windowBytes(live)} B`)
   const idx = await sessionIndex(s, live, R)
-  ok("S13 the index is whole across self-seals", idx.tuples.length === 720 && (await fullMessages(s, live)).items.length === 720)
+  ok("S13 the index is whole across self-seals", idx.tuples.length === frames * 60 && (await fullMessages(s, live)).items.length === frames * 60)
+  ok("S13 each seal is one frozen row of blocks, none past the row limit", live.rows[R].length === 3 && frozenRows(s).every((row) => row.blk.length >= 10 && row.blk.every((b) => b.plain <= BLOCK_BYTES) && row.bytes <= WIN_BYTES + 400_000 && row.bytes < ROW_MAX), `${frozenRows(s).map((row) => row.blk.length + " blocks, " + row.plain + " plain, " + row.bytes + " B").join(" | ")}`)
 }
 
 {
@@ -473,7 +519,7 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   ok("S20 setup: a changed sealed message is in the window and still named by a bucket", !!live.win.msg_ses_root_2 && idx2.buckets.some((b) => "msg_ses_root_2" in b.l))
   live = (await sync(s, live, [del(R, 2)], 3)).live
   const whole = await fullMessages(s, live)
-  ok("S20 deleting it removes the frozen copy at once and leaves no body in a whole render", ![...s.map.values()].some((v) => v?.items?.msg_ses_root_2) && !whole.items.some((i) => i.data.id === "msg_ses_root_2") && whole.missing === 0)
+  ok("S20 deleting it removes the frozen copy at once and leaves no body in a whole render", !bodyLeft(s, "msg_ses_root_2") && !whole.items.some((i) => i.data.id === "msg_ses_root_2") && whole.missing === 0)
   live = (await sync(s, live, [], 4, { force: true })).live
   const idx4 = await sessionIndex(s, live, R)
   const page = await bodiesFor(s, live, R, idx4.tuples, idx4)
@@ -606,13 +652,16 @@ const rowsOfLive = (live, sid) => live.rows[sid]
 }
 
 {
-  // one sync past a single frozen row's budget splits into several rows
+  // one big sync seals into ONE frozen row made of blocks
   const s = new Fake()
   let live = newLive({ rev: 0, status: "live" })
-  live = (await sync(s, live, Array.from({ length: 600 }, (_, i) => msg(R, i + 1, "y".repeat(6000))), 1, { force: true })).live
+  const big = Array.from({ length: 600 }, (_, i) => msg(R, i + 1, prose(i + 1, 6000)))
+  const plain = big.reduce((n, m) => n + JSON.stringify(m).length, 0)
+  live = (await sync(s, live, big, 1, { force: true })).live
   const idx = await sessionIndex(s, live, R)
   const page = await bodiesFor(s, live, R, idx.tuples, idx)
-  ok("S30 one sync of 600 x 6 KB messages seals into several frozen rows and reads back whole", live.rows[R].length >= 2 && live.rows[R].every((e) => e[2] <= SEG_BYTES + 7000) && idx.tuples.length === 600 && page.items.length === 600 && page.missing === 0, `${live.rows[R].length} rows`)
+  const row = frozenRows(s)[0]
+  ok("S30 one sync of 600 x 6 KB messages seals into one frozen row of blocks and reads back whole", live.rows[R].length === 1 && row.plain === plain && live.rows[R][0][3] === plain && row.blk.length >= Math.floor(plain / BLOCK_BYTES) && row.blk.every((b) => b.plain <= BLOCK_BYTES) && row.bytes < ROW_MAX && idx.tuples.length === 600 && page.items.length === 600 && page.missing === 0, `${live.rows[R].length} row, ${row?.blk.length} blocks, ${row?.plain} plain, ${row?.bytes} B`)
 }
 
 
@@ -797,14 +846,14 @@ const two = () => ({ left: 2, deferred: false })
   const a = await sync(s, sealed, victims.map((i) => del(R, i)), 100, { budget: two() })
   ok("B1 run to the end, every transaction stays within the budget", same(a.blockPuts, [2, 2, 1]), `${a.blockPuts}`)
   const rows = [...s.map.entries()].filter(([k]) => k.startsWith("m:"))
-  ok("B1 run to the end, no deleted body survives in any row and nothing waits", waiting(a.live) === 0 && a.live.gc.length === 0 && rows.length === 5 && !rows.some(([, row]) => victims.some((i) => row.items[`msg_${R}_${i}`])), `${rows.length} rows`)
+  ok("B1 run to the end, no deleted body survives in any row and nothing waits", waiting(a.live) === 0 && a.live.gc.length === 0 && rows.length === 5 && !rows.some(([, row]) => victims.some((i) => rowIds(row).includes(`msg_${R}_${i}`))), `${rows.length} rows`)
 }
 {
   const N = 40
   const { s, live: sealed } = await rowsEach(N, 2)
   const victims = Array.from({ length: N }, (_, i) => i * 2 + 1)
   const a = await sync(s, sealed, victims.map((i) => del(R, i)), 100)
-  ok("B1 at the shipped budget, 40 rows delete in transactions of at most BLOCK_BUDGET rewrites", a.blockPuts.every((n) => n <= BLOCK_BUDGET) && same(a.blockPuts, [16, 16, 8]) && (await ids(s, a.live)).length === N && ![...s.map.values()].some((v) => v?.items && victims.some((i) => v.items[`msg_${R}_${i}`])), `${a.blockPuts}`)
+  ok("B1 at the shipped budget, 40 rows delete in transactions of at most BLOCK_BUDGET rewrites", a.blockPuts.every((n) => n <= BLOCK_BUDGET) && same(a.blockPuts, [16, 16, 8]) && (await ids(s, a.live)).length === N && ![...s.map.values()].some((v) => v?.blk && victims.some((i) => rowIds(v).includes(`msg_${R}_${i}`))), `${a.blockPuts}`)
 }
 {
   const { s, live: sealed } = await oneRowEach(9)
@@ -830,9 +879,9 @@ const two = () => ({ left: 2, deferred: false })
   live = (await sync(s, live, [msg(R, 3), msg(R, 4)], 2, { force: true })).live
   const none = () => ({ left: 0, deferred: false })
   live = (await sync(s, live, [del(R, 1)], 3, { budget: none(), steps: false })).live
-  ok("B3 a delete with no budget left waits for its row", waiting(live) === 1 && s.map.get(segKey(R, 1)).items.msg_ses_root_1 !== undefined && same(await ids(s, live), ["msg_ses_root_2", "msg_ses_root_3", "msg_ses_root_4"]))
+  ok("B3 a delete with no budget left waits for its row", waiting(live) === 1 && rowIds(s.map.get(segKey(R, 1))).includes("msg_ses_root_1") && same(await ids(s, live), ["msg_ses_root_2", "msg_ses_root_3", "msg_ses_root_4"]))
   live = await direct(s, live, [await opOf(msg(R, 2, "changed 2"))], 4, { seal: true })
-  ok("B3 a seal that rewrites the row takes the waiting delete with it", waiting(live) === 0 && live.winDel.msg_ses_root_1?.n === undefined && ![...s.map.values()].some((v) => v?.items?.msg_ses_root_1) && same(await ids(s, live), ["msg_ses_root_2", "msg_ses_root_3", "msg_ses_root_4"]) && (await fullMessages(s, live)).items.find((i) => i.data.id === "msg_ses_root_2").data.content[0].text === "changed 2 2")
+  ok("B3 a seal that rewrites the row takes the waiting delete with it", waiting(live) === 0 && live.winDel.msg_ses_root_1?.n === undefined && !bodyLeft(s, "msg_ses_root_1") && same(await ids(s, live), ["msg_ses_root_2", "msg_ses_root_3", "msg_ses_root_4"]) && (await fullMessages(s, live)).items.find((i) => i.data.id === "msg_ses_root_2").data.content[0].text === "changed 2 2")
   live = (await sync(s, live, [del(R, 3)], 5, { budget: none(), steps: false })).live
   live = await direct(s, live, [await opOf(del(R, 4))], 6)
   ok("B4 an immediate rewrite of the row takes the waiting delete with it", waiting(live) === 0 && same(await ids(s, live), ["msg_ses_root_2"]) && ![...s.map.keys()].some((k) => k === segKey(R, 2)))
@@ -936,50 +985,411 @@ const two = () => ({ left: 2, deferred: false })
 }
 
 {
-  // attachments: packed one row per frame, located by hash, and swept only
-  // on a scan of every message body that confirms nothing shows them
+  // attachments: bytes packed end to end into rows, located by a row of
+  // their own, swept only on a complete scan of every reference
   const s = new Fake()
   const io = countingIo(s)
-  const H = (n) => n.toString(16).padStart(64, "0")
-  const payload = (n) => ({ type: "attachment", sessionID: R, data: { id: `att_${H(n)}`, hash: H(n), mime: "image/png", name: `p${n}.png`, bytes: 750, data: "A".repeat(1000) } })
-  const frame = (ns) => new Map(ns.map((n) => [H(n), payload(n)]))
+  // four distinct 750-byte payloads under their real hashes (a payload
+  // is stored only once its bytes hashed to its name); picture-like
+  // bytes, so they do not compress and the row holds them as they are
+  const payload = (n) => {
+    const raw = noiseBytes(750, n * 7919 + 13)
+    const hash = createHash("sha256").update(raw).digest("hex")
+    return { type: "attachment", sessionID: R, data: { id: `att_${hash}`, hash, mime: "image/png", name: `p${n}.png`, bytes: 750, data: raw.toString("base64") } }
+  }
+  const payloads = Object.fromEntries([1, 2, 3, 4].map((n) => [n, payload(n)]))
+  const H = (n) => payloads[n]?.data.hash ?? String(n).padStart(64, "0")
+  const asSent = (n) => Buffer.from(payloads[n].data.data, "base64")
+  const frame = (ns) => new Map(ns.map((n) => [H(n), payloads[n]]))
+  const attix = async () => readAttix(s)
   const T0 = 1_000_000
   const live = newLive({ rev: 0, status: "live" })
   const before = s.ops
   const stored = await storeAttachments(s, live, frame([1, 2, 3]), io, T0)
-  ok("S42 one frame's payloads pack into one row", stored === 3 && s.ops - before === 1 && live.attBins.open === 1 && Object.keys(live.attAt).length === 3 && Object.keys(s.map.get("a:1").att).length === 3, `${stored} stored, ${s.ops - before} writes`)
-  const got = await readAttachment(s, live, H(2))
-  ok("S42 a hash reads back its payload", got?.d === "A".repeat(1000) && got.m === "image/png" && got.name === "p2.png" && got.w === T0 && (await readAttachment(s, live, H(99))) === null)
+  const ix1 = await attix()
+  ok("S42 one frame's payloads pack into one row and one index row", stored === 3 && s.ops - before === 2 && ix1.open === 1 && Object.keys(ix1.at).length === 3 && s.map.get("a:1").buf.length === 2250 && live.attBytes === 3 * 814, `${stored} stored, ${s.ops - before} writes, ${s.map.get("a:1").buf.length} bytes`)
+  const got = await readAttachment(s, H(2))
+  ok("S42 a hash reads back its payload, as the bytes the plugin sent", got.bytes.length === 750 && Buffer.from(got.bytes).equals(asSent(2)) && got.m === "image/png" && got.name === "p2.png" && got.w === T0 && (await readAttachment(s, H(99))) === null)
   const mid = s.ops
   ok("S42 a replay stores nothing", (await storeAttachments(s, live, frame([1, 2, 3]), io, T0 + 1)) === 0 && s.ops === mid, `${s.ops - mid} writes`)
-  ok("S42 the next frame's payloads pack into the row still open", (await storeAttachments(s, live, frame([4]), io, T0 + 2)) === 1 && s.ops - mid === 1 && Object.keys(s.map.get("a:1").att).length === 4 && live.attBins.next === 2, `${s.ops - mid} writes, ${Object.keys(s.map.get("a:1")?.att ?? {}).length} payloads`)
-  // a payload nothing fetched yet is bounded by the packing: one alone
-  // past the row budget still gets a row of its own
-  ok("S42 an oversized payload gets a row of its own and closes the open one", (await storeAttachments(s, live, new Map([[H(5), { type: "attachment", data: { hash: H(5), mime: "text/plain", data: "B".repeat(ATT_BIN_BYTES) } }]]), io, T0 + 3)) === 1 && s.map.get("a:2").att[H(5)].d.length === ATT_BIN_BYTES && live.attBins.open === 2 && live.attBins.next === 3)
+  ok("S42 the next frame's payloads pack into the row still open", (await storeAttachments(s, live, frame([4]), io, T0 + 2)) === 1 && s.ops - mid === 2 && s.map.get("a:1").buf.length === 3000 && (await attix()).next === 2 && (await attix()).open === 1, `${s.ops - mid} writes, ${s.map.get("a:1").buf.length} bytes`)
+  // a payload too large for the room left in the open row opens the next
+  // one: bytes that do not compress, so the row budget is what stops it
+  const noise = noiseBytes(ATT_BIN_BYTES - 2000, 987654321)
+  const big = { type: "attachment", data: { hash: "", mime: "application/octet-stream", data: Buffer.from(noise).toString("base64") } }
+  big.data.hash = createHash("sha256").update(noise).digest("hex")
+  ok("S42 a payload with too little room left opens the next row and leaves the open one closed", (await storeAttachments(s, live, new Map([[big.data.hash, big]]), io, T0 + 3)) === 1 && s.map.get("a:2").buf.length === noise.length && s.map.get("a:1").buf.length === 3000 && (await attix()).open === 2 && (await attix()).next === 3, `${s.map.get("a:2").buf.length} bytes in a:2`)
+  const bigBack = await readAttachment(s, big.data.hash)
+  ok("S42 the large payload reads back byte for byte", bigBack.bytes.length === noise.length && Buffer.from(bigBack.bytes).equals(Buffer.from(noise)))
   // the message that shows two of them lands and seals into a frozen row
-  const shown = { type: "message", sessionID: R, data: { id: "msg_att_1", type: "user", time: { created: 5 }, text: "shots", files: [{ mime: "image/png", uri: `media:${H(1)}` }, { mime: "image/png", uri: `media:${H(2)}` }] } }
+  const shown = { type: "message", sessionID: R, data: { id: "msg_att_1", type: "user", time: { created: 5 }, text: "shots", files: [{ mime: "image/png", uri: `media:${H(2)}` }, { mime: "image/png", uri: `media:${H(4)}` }] } }
   const sealedLive = forkLive((await sync(s, forkLive(live), [shown], 1, { force: true })).live)
-  const frozen = () => [...s.map].filter(([k]) => k.startsWith("m:")).map(([, v]) => JSON.stringify(v.items ?? {})).join("")
-  ok("S42 the sealed message keeps the references the scan must find", Object.keys(sealedLive.win).length === 0 && frozen().includes(`media:${H(1)}`) && frozen().includes(`media:${H(2)}`) && sealedLive.attAt[H(4)] !== undefined)
+  ok("S42 the sealed message's references sit on the content row for the sweep", Object.keys(sealedLive.win).length === 0 && same(sealedLive.mrefs.msg_att_1, [H(2), H(4)]))
   const g0 = s.ops
-  ok("S42 a young payload is never swept", (await gcAttachments(s, sealedLive, io, { now: T0 + 1000, grace: 3_600_000 })) === 0 && s.ops === g0 && Object.keys(sealedLive.attAt).length === 5)
+  ok("S42 a young payload is never swept", (await gcAttachments(s, sealedLive, io, { now: T0 + 1000, grace: 3_600_000 })) === 0 && s.ops === g0 && Object.keys((await attix()).at).length === 5)
   const rowsRead = s.rowReads
   const sweptHashes = []
   const swept = await gcAttachments(s, sealedLive, io, { now: T0 + 2 * 3_600_000, grace: 3_600_000, gone: sweptHashes })
-  ok("S42 past the grace the payloads no message shows are swept, each row rewritten once, and the ack is told which", swept === 2 && Object.keys(sealedLive.attAt).sort().join() === [H(1), H(2)].sort().join() && Object.keys(s.map.get("a:1").att).length === 2 && !s.map.has("a:2") && (await readAttachment(s, sealedLive, H(3))) === null && sweptHashes.sort().join() === [H(3), H(4), H(5)].sort().join(), `${swept} rows, left: ${Object.keys(sealedLive.attAt).length}, gone: ${sweptHashes.length}`)
-  ok("S42 the scan read the frozen rows, and the shown pictures stay", s.rowReads > rowsRead && (await readAttachment(s, sealedLive, H(1)))?.d === "A".repeat(1000) && (await readAttachment(s, sealedLive, H(2)))?.d === "A".repeat(1000))
+  const ix2 = await attix()
+  ok("S42 past the grace the payloads no message shows are swept, each row rewritten once, and the ack is told which", swept === 2 && same(Object.keys(ix2.at).sort(), [H(2), H(4)].sort()) && !s.map.has("a:2") && (await readAttachment(s, H(3))) === null && sweptHashes.sort().join() === [H(1), H(3), big.data.hash].sort().join(), `${swept} rows, left: ${Object.keys(ix2.at).length}, gone: ${sweptHashes.length}`)
+  ok("S42 a swept payload leaves no dead bytes: the survivor behind it moves up", s.map.get("a:1").buf.length === 1500 && ix2.at[H(2)][1] === 0 && ix2.at[H(4)][1] === 750 && sealedLive.attBytes === 2 * 814, `${s.map.get("a:1").buf.length} bytes, offsets ${ix2.at[H(2)][1]} and ${ix2.at[H(4)][1]}`)
+  ok("S42 the sweep read no body (the references were on the content row), and the shown pictures stay", s.rowReads === rowsRead && (await readAttachment(s, H(2)))?.bytes.length === 750 && Buffer.from((await readAttachment(s, H(4))).bytes).equals(asSent(4)))
   const g1 = s.ops
   ok("S42 scans are throttled", (await gcAttachments(s, sealedLive, io, { now: T0 + 2 * 3_600_000 + 1000, grace: 3_600_000, every: 300_000 })) === 0 && s.ops === g1)
   ok("S42 a frame that removed nothing sweeps only for the daily sweep", (await gcAttachments(s, sealedLive, io, { now: T0 + 2 * 3_600_000 + 300_000, grace: 3_600_000, every: 300_000, sweepOnly: true, sweep: 86_400_000 })) === 0)
   // the last pictures go with their message
   const gone = forkLive((await sync(s, sealedLive, [{ type: "message", sessionID: R, del: true, data: { id: "msg_att_1" } }], 2, {})).live)
   const last = await gcAttachments(s, gone, io, { now: T0 + 10 * 3_600_000, grace: 3_600_000, every: 300_000 })
-  ok("S42 a deleted message's pictures are swept and their row removed", last === 1 && Object.keys(gone.attAt).length === 0 && !s.map.has("a:1"), `${last} rows, left: ${Object.keys(gone.attAt).length}`)
+  ok("S42 a deleted message's pictures are swept and their row removed", last === 1 && Object.keys((await attix()).at).length === 0 && !s.map.has("a:1"), `${last} rows`)
   ok("S42 a share without attachments scans nothing", (await gcAttachments(s, gone, io, { now: T0 + 20 * 3_600_000 })) === 0)
   // the reference scan the sweep and the snapshot share: every hash a
   // message mentions, once, wherever it sits in the item
   const refs = [...referencedHashes([shown, shown, { type: "message", data: { files: [{ uri: `media:${H(7)}` }] } }, `media:${H(8)}`])].sort().join()
-  ok("S42 the reference scan lists every hash the items mention, once", refs === [H(1), H(2), H(7), H(8)].sort().join() && referencedHashes([undefined, null]).size === 0, refs)
+  ok("S42 the reference scan lists every hash the items mention, once", refs === [H(2), H(4), H(7), H(8)].sort().join() && referencedHashes([undefined, null]).size === 0, refs)
+}
+
+{
+  // what a payload costs on disk, and what never lands
+  const s = new Fake()
+  const io = countingIo(s)
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex")
+  const textRaw = Buffer.from("a line of text\n".repeat(20_000))
+  const picRaw = noiseBytes(750, 4242)
+  const TEXT = sha(textRaw)
+  const PIC = sha(picRaw)
+  const text = { type: "attachment", data: { hash: TEXT, mime: "text/plain", data: textRaw.toString("base64") } }
+  const pic = { type: "attachment", data: { hash: PIC, mime: "image/png", data: picRaw.toString("base64") } }
+  const stored = await storeAttachments(s, newLive({ rev: 0, status: "live" }), new Map([[TEXT, text], [PIC, pic]]), io)
+  const ix = await readAttix(s)
+  ok("S43 a text payload is stored compressed, a picture as its bytes", stored === 2 && ix.at[TEXT][3] === 1 && ix.at[TEXT][2] < 30_000 && ix.at[PIC][3] === 0 && ix.at[PIC][2] === 750, `text ${ix.at[TEXT][2]} of ${textRaw.length} bytes, picture ${ix.at[PIC][2]} bytes`)
+  ok("S43 both read back as sent", Buffer.from((await readAttachment(s, TEXT)).bytes).equals(textRaw) && (await readAttachment(s, PIC)).bytes.length === 750)
+  const FORGED = "0".repeat(63) + "9"
+  const forged = { type: "attachment", data: { hash: FORGED, mime: "image/png", data: "A".repeat(1000) } }
+  let refused = null
+  const before = s.ops
+  try {
+    await storeAttachments(s, newLive({ rev: 0, status: "live" }), new Map([[FORGED, forged]]), io)
+  } catch (e) {
+    refused = e
+  }
+  ok("S43 a payload whose bytes do not hash to its name is refused and stores nothing", refused instanceof BadAttachment && s.ops === before && (await readAttix(s)).at[FORGED] === undefined, String(refused?.message))
+  // the first attachment format (base64 text, indexed on the content
+  // row) moves into byte rows by the conversion, in place: nothing waits
+  // for the plugin to send its payloads again
+  const s2 = new Fake()
+  const io2 = countingIo(s2)
+  const old = newLive({ rev: 0, status: "live" })
+  delete old.fmt
+  old.attAt = { [TEXT]: [1, 7] }
+  old.attBins = { next: 2, open: 1, openBytes: 10 }
+  const FORGED2 = "0".repeat(63) + "7"
+  await s2.put("a:1", { n: 1, att: { [TEXT]: { m: "text/plain", name: "notes.txt", b: textRaw.length, w: 5, d: textRaw.toString("base64") }, [FORGED2]: { m: "image/png", w: 5, d: "A".repeat(1000) } } })
+  const moved = await s2.transaction(async (tx) => {
+    const io3 = ioOf(tx)
+    const work = forkLive(old)
+    const rows = await convertRows(tx, work, io3)
+    await io3.put("live", work)
+    return { rows, work }
+  })
+  const movedIx = await readAttix(s2)
+  const movedEntry = await readAttachment(s2, TEXT)
+  ok("S43 a share still holding first-format payloads gets them as bytes, in place, under the name and time it knew", !s2.map.has("a:1") && movedIx.at[TEXT] !== undefined && s2.map.get("a:2") !== undefined && movedEntry.bytes.equals(textRaw) && movedEntry.m === "text/plain" && movedEntry.name === "notes.txt" && movedEntry.w === 7 && moved.work.attAt === undefined && moved.work.attBins === undefined && moved.work.attBytes === movedIx.total && moved.work.fmt === ROW_FORMAT, `${moved.rows} rows`)
+  ok("S43 three rows: the old one deleted, the byte row, the index; a payload that fails its hash again is left out, and no new row takes an old number", moved.rows === 3 && movedIx.at[FORGED2] === undefined && movedIx.next === 3 && movedIx.open === 2, `${moved.rows} rows, next ${movedIx.next}`)
+  const thirdRaw = noiseBytes(750, 777)
+  const THIRD = sha(thirdRaw)
+  const third = { type: "attachment", data: { hash: THIRD, mime: "image/png", data: thirdRaw.toString("base64") } }
+  const again = await storeAttachments(s2, moved.work, new Map([[THIRD, third]]), io2)
+  ok("S43 and a new payload then packs into the row still open behind the converted one", again === 1 && s2.map.get("a:2").buf.length === movedIx.at[TEXT][2] + 750 && movedIx.next === 3, `${again} stored`)
+}
+
+// ---- block format ----------------------------------------------------------
+// Bodies live in compressed blocks: a window tail closes into blocks past
+// BLOCK_BYTES, a seal carries the blocks over as they are, and a change or
+// a delete compresses again the one block it touches.
+
+const zOf = (b) => Buffer.from(b.z).toString("base64")
+const winBodies = async (s, live, sid) => {
+  const idx = await sessionIndex(s, live, sid)
+  return bodiesFor(s, live, sid, idx.tuples, idx)
+}
+const byId = (items) => Object.fromEntries(items.map((i) => [i.data.id, JSON.stringify(i)]).sort(([a], [b]) => (a < b ? -1 : 1)))
+/** every window entry that sits in a closed block points at its own message */
+const placed = (s, live, sid) => {
+  const o = live.open[sid]
+  const at = Object.entries(live.win).filter(([id, w]) => Array.isArray(w.at) && live.winMeta[id][0] === sid)
+  return { count: at.length, ok: at.every(([id, w]) => unpackBlock(o.blk[w.at[0]])[w.at[1]][0] === id) }
+}
+
+{
+  // a small sync stays plain text on the content row
+  const s = new Fake()
+  const live = (await sync(s, newLive({ rev: 0, status: "live" }), [msg(R, 1), msg(R, 2)], 1)).live
+  ok("K1 a small sync keeps its messages as tail text: no block is compressed", live.open[R].blk.length === 0 && Object.keys(live.open[R].tail).length === 2 && Object.values(live.win).every((w) => w.at === 0) && windowBytes(live) < 1000, `window ${windowBytes(live)} B`)
+  const forked = forkLive(live)
+  forked.win.msg_ses_root_1.at = [9, 9]
+  forked.open[R].tail.msg_ses_root_2.s = "x"
+  ok("K1 a working copy owns its window entries and its open row (a rolled-back frame cannot move the cached row's)", live.win.msg_ses_root_1.at === 0 && live.open[R].tail.msg_ses_root_2.s === JSON.stringify(msg(R, 2)) && forked.open[R].blk !== live.open[R].blk)
+}
+
+{
+  // a tail past BLOCK_BYTES closes into blocks on the content row
+  const s = new Fake()
+  const big = Array.from({ length: 60 }, (_, i) => msg(R, i + 1, prose(i + 1, 6000)))
+  const live = (await sync(s, newLive({ rev: 0, status: "live" }), big, 1)).live
+  const o = live.open[R]
+  const plain = big.reduce((n, m) => n + JSON.stringify(m).length, 0)
+  ok("K2 a sync past the block size closes its tail into blocks, none past BLOCK_BYTES of text", Object.keys(o.tail).length === 0 && o.blk.length >= Math.floor(plain / BLOCK_BYTES) && o.blk.every((b) => b.plain <= BLOCK_BYTES) && o.plain === plain && frozenRows(s).length === 0, `${o.blk.length} blocks, ${o.plain} plain`)
+  const p = placed(s, live, R)
+  ok("K2 the window names each message's block and place", p.count === 60 && p.ok, `${p.count} placed, ${p.ok}`)
+  const got = await winBodies(s, live, R)
+  ok("K2 every message reads back from the window's blocks, in order", got.missing === 0 && same(got.items.map((i) => i.data.id), big.map((m) => m.data.id)) && got.items[59].data.content[0].text === big[59].data.content[0].text)
+  ok("K2 the content row carries compressed bytes: the window is a fraction of its text", windowBytes(live) < plain / 2 && windowBytes(live) > o.blk.reduce((n, b) => n + b.z.length, 0), `window ${windowBytes(live)} B for ${plain} plain`)
+  const again = await sync(s, live, big, 2)
+  ok("K2 a replay while the window is in blocks changes nothing, reads no row and writes nothing", again.changed.length === 0 && again.rows === 0 && again.live === live)
+  const d = await deltaSince(s, live, 0)
+  ok("K2 a delta from before the window reads its blocks", d.length === 60 && same(byId(d), byId(big)))
+}
+
+{
+  // a message changing again after its block closed
+  const s = new Fake()
+  const big = Array.from({ length: 60 }, (_, i) => msg(R, i + 1, prose(i + 1, 6000)))
+  let live = (await sync(s, newLive({ rev: 0, status: "live" }), big, 1)).live
+  const blockOf = live.win.msg_ses_root_30.at[0]
+  const before = live.open[R].blk.map(zOf)
+  const changed = msg(R, 30, prose(30, 6000) + " changed")
+  live = (await sync(s, live, [changed], 2)).live
+  const o = live.open[R]
+  const after = o.blk.map(zOf)
+  const moved = after.map((z, i) => z !== before[i])
+  ok("K3 the change replaces the message: its block is the only one compressed again, and the new body joins the tail", after.length === before.length && moved.filter(Boolean).length === 1 && moved.indexOf(true) === blockOf && live.win.msg_ses_root_30.at === 0 && o.tail.msg_ses_root_30.s === JSON.stringify(changed), `${after.length} blocks, ${moved.filter(Boolean).length} rewritten`)
+  const p = placed(s, live, R)
+  ok("K3 the message is out of its block, and every other one still points at itself", p.count === 59 && p.ok, `${p.count} placed, ${p.ok}`)
+  const got = await winBodies(s, live, R)
+  ok("K3 readers see the new body and all the others, once each", got.missing === 0 && got.items.length === 60 && got.items.find((i) => i.data.id === "msg_ses_root_30").data.content[0].text.includes(" changed") && same(got.items.map((i) => i.data.id), big.map((m) => m.data.id)))
+}
+
+{
+  // a delete takes a message out of its closed block; the seal then
+  // carries the blocks over untouched
+  const s = new Fake()
+  const big = Array.from({ length: 60 }, (_, i) => msg(R, i + 1, prose(i + 1, 6000)))
+  let live = (await sync(s, newLive({ rev: 0, status: "live" }), big, 1)).live
+  const before = live.open[R].blk.map(zOf)
+  live = (await sync(s, live, [del(R, 30)], 2)).live
+  const o = live.open[R]
+  const after = o.blk.map(zOf)
+  const moved = after.map((z, i) => z !== before[i])
+  ok("K4 a delete takes the message out of its block: that block alone is compressed again", !live.win.msg_ses_root_30 && live.winDel.msg_ses_root_30?.r === 2 && moved.filter(Boolean).length === 1 && Object.keys(o.tail).length === 0, `${moved.filter(Boolean).length} blocks rewritten`)
+  const p = placed(s, live, R)
+  ok("K4 every other message still points at itself", p.count === 59 && p.ok, `${p.count} placed, ${p.ok}`)
+  const got = await winBodies(s, live, R)
+  ok("K4 readers no longer see it", got.missing === 0 && got.items.length === 59)
+  ok("K4 a delta since the delete carries the tombstone", (await deltaSince(s, live, 1)).some((i) => i.del && i.data.id === "msg_ses_root_30"))
+  live = (await sync(s, live, [], 3, { force: true })).live
+  const row = frozenRows(s)[0]
+  ok("K4 the seal turns the open row into one frozen row carrying the very same blocks", frozenRows(s).length === 1 && same(row.blk.map(zOf), after) && rowIds(row).length === 59 && row.plain === o.plain && Object.keys(live.win).length === 0, `${row.blk.length} blocks`)
+  ok("K4 the share's stored size is its frozen rows and its open rows", storedBytes(live) === row.bytes && storedBytes({ ...live, open: { [R]: { bytes: 1234 } } }) === row.bytes + 1234 && storedBytes({ ...live, attBytes: 500 }) === row.bytes + 500, `${storedBytes(live)} B`)
+}
+
+{
+  // a frozen row of blocks: a delete, then a change, each rewrite the one
+  // block they touch and carry every other over byte for byte
+  const s = new Fake()
+  const big = Array.from({ length: 120 }, (_, i) => msg(R, i + 1, prose(i + 1, 6000)))
+  let live = (await sync(s, newLive({ rev: 0, status: "live" }), big, 1, { force: true })).live
+  const row0 = s.map.get(segKey(R, live.rows[R][0][0]))
+  const z0 = row0.blk.map(zOf)
+  live = (await sync(s, live, [del(R, 90)], 2)).live
+  const row1 = s.map.get(segKey(R, live.rows[R][0][0]))
+  const z1 = row1.blk.map(zOf)
+  const d1 = z1.map((z, i) => z !== z0[i])
+  ok("K5 a delete from a frozen row rewrites only the block that held the message, under a new row number", row1.blk.length === row0.blk.length && d1.filter(Boolean).length === 1 && row1.blk[d1.indexOf(true)].n === row0.blk[d1.indexOf(true)].n - 1 && row1.n !== row0.n && !s.map.has(segKey(R, row0.n)) && live.gc.length === 0, `${d1.filter(Boolean).length} of ${row1.blk.length} blocks rewritten`)
+  ok("K5 the row reports what it holds", rowIds(row1).length === 119 && live.rows[R][0][3] === row0.plain - JSON.stringify(big[89]).length && row1.rmax === 1, `${rowIds(row1).length} messages, plain ${row1.plain}`)
+  const sealed = (await sync(s, live, [msg(R, 10, "rewritten body")], 3)).live
+  ok("K5 a changed sealed message lands in the window first, reading no row", !!sealed.win.msg_ses_root_10 && sealed.open[R].tail.msg_ses_root_10 !== undefined)
+  live = (await sync(s, sealed, [], 4, { force: true })).live
+  const row2 = s.map.get(segKey(R, live.rows[R][0][0]))
+  const z2 = row2.blk.map(zOf)
+  const d2 = z2.map((z, i) => z !== z1[i])
+  const idx = await sessionIndex(s, live, R)
+  ok("K5 its row then rewrites with only its block compressed again, and the locator carries the new hash", row2.blk.length === row1.blk.length && d2.filter(Boolean).length === 1 && d2.indexOf(true) !== d1.indexOf(true) && row2.rmax === 3 && same(idx.buckets[0].l.msg_ses_root_10, [row2.n, await hashJson(JSON.stringify(msg(R, 10, "rewritten body")))]) && Object.keys(live.win).length === 0, `${d2.filter(Boolean).length} blocks rewritten`)
+  const got = await winBodies(s, live, R)
+  ok("K5 every remaining message reads, the changed one as changed", got.missing === 0 && got.items.length === 119 && got.items.find((i) => i.data.id === "msg_ses_root_10").data.content[0].text.startsWith("rewritten body") && rowIds(row2).length === 119)
+  const d = await deltaSince(s, live, 1)
+  ok("K5 a delta since before both changes carries the tombstone and the new body, nothing else", d.length === 2 && d.some((i) => i.del && i.data.id === "msg_ses_root_90") && d.some((i) => i.data.id === "msg_ses_root_10" && i.data.content[0].text.startsWith("rewritten body")), d.map((i) => i.data.id).join(","))
+  const replay = await sync(s, live, [msg(R, 10, "rewritten body"), del(R, 90)], 5)
+  ok("K5 a replay of both after the seal writes nothing", replay.changed.length === 0 && replay.rows === 0)
+}
+
+{
+  // a message past the block size gets a block of its own
+  const s = new Fake()
+  const huge = msg(R, 2, prose(2, 500_000))
+  const items = [msg(R, 1), huge, msg(R, 3)]
+  let live = (await sync(s, newLive({ rev: 0, status: "live" }), items, 1)).live
+  ok("K7 a message past the block size gets a block of its own, between its neighbors", live.open[R].blk.length === 3 && live.open[R].blk.every((b) => b.n === 1) && live.open[R].blk[1].plain === JSON.stringify(huge).length && live.win.msg_ses_root_1.at[0] === 0 && live.win[huge.data.id].at[0] === 1 && live.win.msg_ses_root_3.at[0] === 2 && Object.keys(live.open[R].tail).length === 0, live.open[R].blk.map((b) => b.n).join("/"))
+  live = (await sync(s, live, [], 2, { force: true })).live
+  const got = await winBodies(s, live, R)
+  ok("K7 it seals and reads back whole", frozenRows(s).length === 1 && got.missing === 0 && got.items.length === 3 && got.items[1].data.content[0].text === huge.data.content[0].text && messageBytes(live) === items.reduce((n, m) => n + JSON.stringify(m).length, 0))
+}
+
+// ---- conversion from the object rows ---------------------------------------
+// A share written before the block format (window bodies as objects,
+// frozen rows as {items, h}) reads as it is until `convertRows` rewrites
+// it in place: same keys, same revs, no bucket written.
+
+/** three 300-byte payloads under their real hashes, for the references
+ *  the fixture's messages carry */
+const OLD_ATTS = [1, 2, 3].map((tag) => {
+  const raw = noiseBytes(300, tag * 7919 + 13)
+  return { tag, hash: createHash("sha256").update(raw).digest("hex"), raw }
+})
+const hashOf = (tag) => OLD_ATTS[tag - 1].hash
+/** A share as the worker wrote it before the block format: two frozen
+ *  rows, a window of two, a media reference in a sealed message and in a
+ *  window one. */
+async function oldFormatShare() {
+  const s = new Fake()
+  const live = newLive({ rev: 0, status: "live" })
+  for (const k of ["open", "mrefs", "mrefsBuilt", "fmt"]) delete live[k]
+  const withRef = (m, n) => ({ ...m, data: { ...m.data, files: [{ mime: "image/png", uri: `media:${hashOf(n)}` }] } })
+  const rowA = [msg(R, 1), msg(R, 2), withRef(msg(R, 3), 1)]
+  const rowB = [msg(R, 4), msg(R, 5)]
+  const w = [msg(R, 6), withRef(msg(R, 7), 2)]
+  const tuples = []
+  const l = {}
+  const rowsList = []
+  for (const [n, items] of [[1, rowA], [2, rowB]]) {
+    const itemsObj = {}
+    const h = {}
+    for (const m of items) {
+      const json = JSON.stringify(m)
+      itemsObj[m.data.id] = { r: 1, i: m }
+      h[m.data.id] = await hashJson(json)
+      tuples.push(tupleOf(m, json.length))
+      l[m.data.id] = [n, h[m.data.id]]
+    }
+    await s.put(segKey(R, n), { n, rmax: 1, items: itemsObj, h })
+    rowsList.push([n, 1, JSON.stringify(itemsObj).length])
+  }
+  await s.put(ixKey(R, 0), { t: tuples, l, d: {}, dmax: 0 })
+  const winTuples = []
+  for (const m of w) {
+    const json = JSON.stringify(m)
+    live.win[m.data.id] = { r: 2, i: m }
+    live.winMeta[m.data.id] = [R, await hashJson(json)]
+    winTuples.push(tupleOf(m, json.length))
+  }
+  Object.assign(live, { rev: 2, rows: { [R]: rowsList }, nextRow: { [R]: 2 }, ix: { [R]: 1 }, ixD: { [R]: [0] }, winTuples: { [R]: winTuples } })
+  await s.put("live", live)
+  return { s, live, all: [...rowA, ...rowB, ...w] }
+}
+const convert = async (s, live0, budget = newBudget()) =>
+  s.transaction(async (tx) => {
+    const io = ioOf(tx)
+    const work = forkLive(live0)
+    const rows = await convertRows(tx, work, io, budget)
+    await io.put("live", work)
+    return { live: work, rows, deferred: budget.deferred, writes: io.rows }
+  })
+
+{
+  const { s, live, all } = await oldFormatShare()
+  const bucketBefore = structuredClone(s.map.get(ixKey(R, 0)))
+  const before = await fullMessages(s, live)
+  ok("C1 an object-row share reads as it is: every body, a page, and deltas by rev", before.missing === 0 && same(byId(before.items), byId(all)) && (await winBodies(s, live, R)).items.length === 7 && (await deltaSince(s, live, 0)).length === 7 && (await deltaSince(s, live, 1)).length === 2 && live.fmt === undefined, `${before.items.length} bodies`)
+  const c = await convert(s, live)
+  const rowA = s.map.get(segKey(R, 1))
+  ok("C2 conversion rewrites each old row in place and nothing else: no bucket, the same keys and revs", c.rows === 2 && c.writes === 3 && !c.deferred && c.live.fmt === ROW_FORMAT && same([...s.map.keys()].sort(), ["ix:ses_root:0", "live", "m:ses_root:1", "m:ses_root:2"]) && same(s.map.get(ixKey(R, 0)), bucketBefore) && rowA.rmax === 1 && c.live.rev === 2 && c.live.nextRow[R] === 2, `${c.rows} rows, ${c.writes} writes`)
+  ok("C2 the rows are blocks now, listed with their plain size", Array.isArray(rowA.blk) && rowA.h === undefined && rowIds(rowA).length === 3 && same(c.live.rows[R].map((e) => e.length), [4, 4]) && c.live.rows[R][0][3] === all.slice(0, 3).reduce((n, m) => n + JSON.stringify(m).length, 0) && rowA.bytes < rowA.plain, `${rowA.bytes} B for ${rowA.plain} plain`)
+  ok("C2 the window's bodies moved onto the open tail as text", c.live.open[R].blk.length === 0 && same(Object.keys(c.live.open[R].tail).sort(), ["msg_ses_root_6", "msg_ses_root_7"]) && c.live.open[R].tail.msg_ses_root_6.s === JSON.stringify(all[5]) && c.live.win.msg_ses_root_6.at === 0 && c.live.win.msg_ses_root_6.r === 2 && c.live.win.msg_ses_root_7.i === undefined)
+  const after = await fullMessages(s, c.live)
+  ok("C2 every body reads the same before and after, and so does a page and a delta", after.missing === 0 && same(byId(after.items), byId(before.items)) && (await winBodies(s, c.live, R)).items.length === 7 && (await deltaSince(s, c.live, 1)).length === 2 && (await deltaSince(s, c.live, 0)).length === 7)
+  ok("C2 the media references of every message are on the content row now", c.live.mrefsBuilt === true && same(c.live.mrefs.msg_ses_root_3, [hashOf(1)]) && same(c.live.mrefs.msg_ses_root_7, [hashOf(2)]) && Object.keys(c.live.mrefs).length === 2)
+  const replay = await sync(s, c.live, all, 3)
+  ok("C3 a replay of the whole share after the conversion is a no-op", replay.changed.length === 0 && replay.rows === 0 && replay.live === c.live, `${replay.changed.length} changed, ${replay.rows} rows`)}
+
+{
+  // after a conversion the rows take changes, deletes and seals like any other
+  const { s, live, all } = await oldFormatShare()
+  let cur = (await convert(s, live)).live
+  const sealed = (await sync(s, cur, [msg(R, 2, "changed after conversion"), del(R, 1)], 3, { force: true })).live
+  const got = await fullMessages(s, sealed)
+  ok("C4 a converted row takes a change and a delete in one seal", got.missing === 0 && got.items.length === 6 && got.items.find((i) => i.data.id === "msg_ses_root_2").data.content[0].text.startsWith("changed after conversion") && !got.items.some((i) => i.data.id === "msg_ses_root_1") && frozenRows(s).length === 3 && frozenRows(s).every((row) => Array.isArray(row.blk)) && Object.keys(sealed.win).length === 0, `${got.items.length} bodies, ${frozenRows(s).length} rows`)
+  const d = await deltaSince(s, sealed, 2)
+  ok("C4 the delta carries the change and the delete; the window that sealed with them is older than the rev asked for", d.length === 2 && d.some((i) => i.del && i.data.id === "msg_ses_root_1") && d.some((i) => i.data.id === "msg_ses_root_2" && i.data.content[0].text.startsWith("changed after conversion")), d.map((i) => i.data.id).join(","))
+}
+
+{
+  // a conversion is bounded like every step: rows per transaction, and a
+  // share half converted still reads whole
+  const { s, live } = await oldFormatShare()
+  const first = await convert(s, live, { left: 1, deferred: false })
+  ok("C5 one row per step while the budget lasts: the debt stays on the content row", first.rows === 1 && first.deferred === true && first.live.fmt === undefined && Array.isArray(s.map.get(segKey(R, 1)).blk) && !Array.isArray(s.map.get(segKey(R, 2)).blk) && Object.keys(first.live.win.msg_ses_root_6).sort().join() === "at,r", `${first.rows} rows, fmt ${first.live.fmt}`)
+  const mid = await fullMessages(s, first.live)
+  ok("C5 a half-converted share reads whole, from both formats", mid.missing === 0 && mid.items.length === 7 && (await winBodies(s, first.live, R)).items.length === 7)
+  const second = await convert(s, first.live, { left: 1, deferred: false })
+  ok("C5 the next step finishes it", second.rows === 1 && second.deferred === false && second.live.fmt === ROW_FORMAT && Array.isArray(s.map.get(segKey(R, 2)).blk))
+  const idle = await convert(s, second.live)
+  ok("C5 a converted share converts nothing again", idle.rows === 0 && idle.writes === 1, `${idle.rows} rows, ${idle.writes} writes`)
+}
+
+{
+  // the first write on an old share converts inside its own transaction
+  const { s, live, all } = await oldFormatShare()
+  const out = await s.transaction(async (tx) => {
+    const io = ioOf(tx)
+    const work = forkLive(live)
+    const budget = newBudget()
+    const converted = await convertRows(tx, work, io, budget)
+    const item = msg(R, 8)
+    const json = JSON.stringify(item)
+    const r = await applyMessages(tx, work, [{ sid: R, id: item.data.id, item, del: false, json, h: await hashJson(json) }], 3, io, budget)
+    await sealIfNeeded(tx, work, io, false, budget)
+    await io.put("live", work)
+    return { work, converted, changed: r.changed.length, writes: io.rows }
+  })
+  const got = await fullMessages(s, out.work)
+  ok("C6 a frame on an old share lands together with its conversion, in one transaction", out.converted === 2 && out.changed === 1 && out.writes === 3 && out.work.fmt === ROW_FORMAT && got.missing === 0 && got.items.length === 8 && out.work.rev === 2, `${out.converted} rows converted, ${out.writes} writes in all`)
+  ok("C6 the frame's own write counted toward nothing it did not do: the new message sits on the tail", out.work.open[R].tail.msg_ses_root_8 !== undefined && Object.keys(out.work.open[R].tail).length === 3)
+}
+
+{
+  // the attachment sweep on a share not converted yet: no reference table,
+  // so the bodies are read once for it
+  const { s, live } = await oldFormatShare()
+  const io = countingIo(s)
+  const item = (a) => ({ type: "attachment", sessionID: R, data: { id: `att_${a.hash}`, hash: a.hash, mime: "image/png", data: a.raw.toString("base64") } })
+  const stored = await storeAttachments(s, live, new Map(OLD_ATTS.map((a) => [a.hash, item(a)])), io, 0)
+  const rowsRead = s.rowReads
+  const gone = []
+  const swept = await gcAttachments(s, live, io, { now: 7_200_000, grace: 3_600_000, gone })
+  const ix = await readAttix(s)
+  ok("C7 the sweep of a share from before the format reads its bodies and keeps what they show", stored === 3 && swept === 1 && same(gone, [hashOf(3)]) && same(Object.keys(ix.at).sort(), [hashOf(1), hashOf(2)].sort()) && s.map.get("a:1").buf.length === 600 && live.mrefsBuilt === undefined, `gone ${gone.length}, ${s.rowReads - rowsRead} row reads`)
+  ok("C7 it read the two frozen rows for it, and nothing else", s.rowReads - rowsRead === 2)
+}
+
+{
+  // a message that changed since its row was written sits in the window
+  // and in the old row: what it shows now is the window's body, and that
+  // is the body whose pictures the sweep must keep
+  const { s, live } = await oldFormatShare()
+  const io = countingIo(s)
+  const m3 = msg(R, 3)
+  const newer = { ...m3, data: { ...m3.data, files: [{ mime: "image/png", uri: `media:${hashOf(3)}` }] } }
+  const newerJson = JSON.stringify(newer)
+  live.win[m3.data.id] = { r: 3, i: newer }
+  live.winMeta[m3.data.id] = [R, await hashJson(newerJson)]
+  live.winTuples[R].push(tupleOf(newer, newerJson.length))
+  await s.put("live", live)
+  const item = (a) => ({ type: "attachment", sessionID: R, data: { id: `att_${a.hash}`, hash: a.hash, mime: "image/png", data: a.raw.toString("base64") } })
+  await storeAttachments(s, live, new Map(OLD_ATTS.map((a) => [a.hash, item(a)])), io, 0)
+  const c = await convert(s, live)
+  ok("C8 after the conversion a changed message references what its window body shows, not what its frozen copy did", same(c.live.mrefs.msg_ses_root_3, [hashOf(3)]) && same(Object.values(c.live.mrefs).flat().sort(), [hashOf(2), hashOf(3)].sort()), JSON.stringify(c.live.mrefs))
+  const gone = []
+  const swept = await gcAttachments(s, c.live, io, { now: 7_200_000, grace: 3_600_000, gone })
+  ok("C8 the sweep then takes the picture the old body showed and keeps the one the message shows now", gone.length === 1 && gone[0] !== hashOf(3) && gone[0] === hashOf(1) && (await readAttachment(s, hashOf(3))) !== null && (await readAttachment(s, hashOf(2))) !== null && swept === 1, `gone ${gone.length}`)
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

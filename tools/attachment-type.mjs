@@ -5,10 +5,19 @@
 
 /** the plugin's base64 payload as bytes */
 export function decodeBase64(b64) {
+  if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(b64, "base64"))
   const bin = atob(b64)
   const bytes = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
   return bytes
+}
+
+/** stored bytes back as the base64 a snapshot island embeds */
+export function encodeBase64(bytes) {
+  if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("base64")
+  let bin = ""
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(bin)
 }
 
 /** The type a payload is SERVED as, decided by the bytes themselves and
@@ -33,9 +42,10 @@ export function attachmentType(bytes) {
   return null
 }
 
-/** The response of one stored payload: 304 for a matching etag, else the
- *  bytes with the headers both backends send. `gated` marks a share
- *  behind a login (its pictures must not sit in a shared cache). */
+/** The response of one stored payload (`bytes` as stored, decoded by
+ *  the backend that holds it): 304 for a matching etag, else the bytes
+ *  with the headers both backends send. `gated` marks a share behind a
+ *  login (its pictures must not sit in a shared cache). */
 export function attachmentResponse(hash, entry, ifNoneMatch, gated) {
   const etag = `"${hash}"`
   const headers = {
@@ -48,7 +58,7 @@ export function attachmentResponse(hash, entry, ifNoneMatch, gated) {
     "cache-control": gated ? "private, max-age=3600" : "public, max-age=300",
   }
   if (ifNoneMatch === etag) return new Response(null, { status: 304, headers })
-  const bytes = decodeBase64(entry.d)
+  const bytes = entry.bytes
   const type = attachmentType(bytes)
   if (!type) {
     headers["content-type"] = "application/octet-stream"

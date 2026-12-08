@@ -575,6 +575,12 @@ try {
     ok("P25 a replayed payload stores nothing", replay.json?.noop === true && replay.json.rev === r1.json.rev, JSON.stringify(replay.json).slice(0, 160))
     const bad = await post([{ type: "attachment", sessionID: SID25, data: { id: "x", hash: "zz", mime: "a/b", data: "!!!" } }])
     ok("P25 a malformed payload is refused", bad.status === 400, String(bad.status))
+    // a payload is content-addressed: bytes that do not hash to the name
+    // they travel under can never be served right, so the frame is final
+    const forgedHash = sha(pngOf("forged")).slice(0, 62) + "00"
+    const refused = await post([{ type: "attachment", sessionID: SID25, data: { id: `att_${forgedHash}`, hash: forgedHash, mime: "image/png", data: pngOf("forged") } }, { type: "message", sessionID: SID25, data: { id: "msg_att_never", type: "user", time: { created: 99 }, text: "rides with a forged payload" } }])
+    ok("P26 a payload that does not hash to its name refuses its frame as final, message and all", refused.status === 400 && refused.json?.fatal === true && refused.json?.reason === "bad_frame" && (await post([])).json?.rev === r1.json.rev, `${refused.status} ${JSON.stringify(refused.json).slice(0, 160)}`)
+    ok("P26 nothing of it is stored", (await fetch(`${W}/api/share/${AID}/attachment/${forgedHash}`)).status === 404 && !(await (await fetch(`${W}/api/share/${AID}/data?paged=1&budget=bulk`)).json()).data.some((i) => i.data?.id === "msg_att_never"))
     // a payload is served by what its bytes are, never by the mime it claims
     const sneaky = attOf(pngOf("labelled"), "text/html", "page.html")
     const script = attOf(Buffer.from("<html><script>alert(1)</script>").toString("base64"), "image/png", "trap.png")
