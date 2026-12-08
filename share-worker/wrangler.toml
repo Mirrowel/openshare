@@ -1,6 +1,9 @@
 name = "openshare-worker"
 main = "worker.js"
-compatibility_date = "2026-01-15"
+compatibility_date = "2026-12-01"
+# node:zlib (zstd) compresses the message blocks; the date alone enables
+# Node compatibility, the flag keeps zlib working if the date is lowered
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 preview_urls = false
 
