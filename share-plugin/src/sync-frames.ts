@@ -9,6 +9,7 @@
  */
 
 import { fitWithJson } from "./fit-item.js"
+import { ATTACHMENT_TYPE, ATT_FRAME_BYTES, ATT_FRAME_ITEMS, extractAttachments, stripAttachments } from "./attachments.js"
 
 /** One chunk's item budget. */
 export const SYNC_FRAME_ITEMS = 500
@@ -35,7 +36,9 @@ export function chunkedFrames(items: unknown[], maxItems: number, maxBytes: numb
   let curJson: string[] = []
   let curBytes = 0
   for (const raw of items) {
-    const { item: it, json: j } = fitWithJson(raw)
+    // an attachment is one payload up to its own cap (attachments.ts) and
+    // rides in its own frames: the item cap is not what bounds it
+    const { item: it, json: j } = (raw as { type?: unknown } | null)?.type === ATTACHMENT_TYPE ? fitWithJson(raw, Infinity) : fitWithJson(raw)
     // + 1: the separator before every item after the first
     if (cur.length && (cur.length >= maxItems || curBytes + j.length + 1 > maxBytes)) {
       chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" })
@@ -49,4 +52,42 @@ export function chunkedFrames(items: unknown[], maxItems: number, maxBytes: numb
   }
   if (cur.length) chunks.push({ items: cur, json: "[" + curJson.join(",") + "]" })
   return chunks
+}
+
+/** an attachment the server already holds (its handshake listed it, or
+ *  an earlier chunk of this run landed it) is left out of its frames */
+export const withoutKnown = (known: Set<string> | undefined, list: Array<{ items: unknown[]; json: string }>) => {
+  if (!known?.size) return list
+  return list.flatMap((c) => {
+    const isAtt = (it: unknown) => (it as { type?: string } | null)?.type === ATTACHMENT_TYPE
+    if (!c.items.some(isAtt)) return [c]
+    const kept = c.items.filter((it) => !(isAtt(it) && known.has((it as { data?: { hash?: string } }).data?.hash ?? "")))
+    return kept.length ? [{ items: kept, json: JSON.stringify(kept) }] : []
+  })
+}
+
+/** The frames a server capability takes for a set of items: one that
+ *  resolves references gets each oversized message's payloads as
+ *  attachment items ahead of it, in frames of their own budget (one
+ *  packed row per frame on the server, however many pictures); any other
+ *  gets the message with those payloads left out. Items under the item
+ *  cap travel as they are. What one server already holds is taken out
+ *  per server afterwards (withoutKnown). */
+export function attachmentChunks(items: unknown[], atts: boolean): Array<{ items: unknown[]; json: string }> {
+  if (!items.length) return []
+  if (atts) {
+    const moved: unknown[] = []
+    let any = false
+    for (const raw of items) {
+      const { item, attachments } = extractAttachments(raw as Parameters<typeof extractAttachments>[0])
+      if (attachments.length) any = true
+      moved.push(...attachments, item)
+    }
+    if (any) return chunkedFrames(moved, ATT_FRAME_ITEMS, ATT_FRAME_BYTES)
+  }
+  return chunkedFrames(
+    items.map((it) => stripAttachments(it as Parameters<typeof stripAttachments>[0])),
+    SYNC_FRAME_ITEMS,
+    SYNC_FRAME_BYTES,
+  )
 }

@@ -20,11 +20,24 @@
 //                request whose prompt differs only trivially from the
 //                session's saved one reuses that id); id = hash(text)
 //   tools        data = {id, tools: [{name, description, input}], created,
-//                model?, source: "request" | "registry"} — the tool set a
-//                request carried; id = hash(tools)
+//                model?, agent?, source: "request" | "registry", raw?,
+//                format?} — the tool set a request carried; id = hash.
+//                Read off the request the host posted, it also keeps the
+//                list as the provider spelled it (`raw`, by `format`);
+//                the registry stands in when that request was not observed
+//   attachment  data = {id, hash, mime, name?, bytes, data} — one payload
+//                (a screenshot, a file) moved out of a message too large
+//                for the item cap: base64 `data`, content-addressed by
+//                `hash` (sha256 of the bytes). Never part of the page, the
+//                skeleton or a delta; the viewer fetches it by hash
 // Request stamps: each assistant message carries metadata.openshare.req =
 //   {prompt?: <system_prompt id>, tools?: <tools id>, params?: {...}} — the
 //   request it answered (v1 hosts: variant rides on message.model.variant).
+// Attachments: a message over the item cap keeps `media:<hash>` references
+//   in place of its payloads (a prompt's `files[]`, a tool's
+//   `state.attachments[]` or file content blocks); one under it carries
+//   them inline. A payload the share does not keep (a PDF, something too
+//   large) is an `omitted` note instead.
 // Tombstones: {type, del: true, data: {id}} — a message tombstone removes
 // the whole message (parts are embedded; no cascade needed).
 
@@ -46,18 +59,27 @@ export function messageTombstone(sessionID: string, messageID: string) {
 // --- v2 content shapes (loose on purpose: the viewer's vendored v2
 // session-ui validates what it renders; we only guarantee field names) ---
 
+/** a picture (or a file) a tool returned beside its text: a v1 host's
+ *  read result keeps them in `state.attachments`; the v2 host spells a
+ *  file the tool read as a file content block */
+export type V2ToolAttachment = { type: "file"; mime: string; url: string; name?: string }
+export type V2ToolContent = Array<{ type: "text"; text: string } | { type: "file"; uri: string; mime: string; name?: string | null }>
+
 export type V2ToolState =
   | { status: "streaming"; input: string }
   | { status: "running"; input: Record<string, unknown>; metadata: Record<string, unknown> }
-  | { status: "completed"; input: Record<string, unknown>; content: Array<{ type: "text"; text: string }>; metadata?: Record<string, unknown> }
-  | { status: "error"; input: Record<string, unknown>; error: { type: string; message: string }; content?: Array<{ type: "text"; text: string }>; metadata?: Record<string, unknown> }
+  | { status: "completed"; input: Record<string, unknown>; content: V2ToolContent; metadata?: Record<string, unknown>; attachments?: V2ToolAttachment[] }
+  | { status: "error"; input: Record<string, unknown>; error: { type: string; message: string }; content?: V2ToolContent; metadata?: Record<string, unknown> }
 
 export type V2Content =
   | { type: "text"; text: string; state?: string }
   | { type: "reasoning"; text: string; state?: string; time?: { created?: number; completed?: number } }
   | { type: "tool"; id: string; name: string; executed?: boolean; state: V2ToolState; time: { created?: number; ran?: number; completed?: number } }
 
-export type V2FileAttachment = { data: string; mime: string; source: { type: "inline" } | { type: "uri"; uri: string }; name?: string }
+/** a file a prompt carried. Inline (`data`) until its message outgrows
+ *  the item cap: then the payload travels as an attachment item and the
+ *  file keeps a `media:<sha256>` reference, or an `omitted` note */
+export type V2FileAttachment = { data?: string; mime: string; source: { type: "inline" } | { type: "uri"; uri: string }; name?: string; uri?: string; bytes?: number; omitted?: string }
 
 export interface V2UserMessage {
   id: string
@@ -137,9 +159,25 @@ function normalizeToolMetadata(meta: Record<string, unknown> | undefined): Recor
   return out
 }
 
-function toolContent(output: unknown): Array<{ type: "text"; text: string }> {
+function toolContent(output: unknown): V2ToolContent {
   const text = typeof output === "string" ? output : ""
   return [{ type: "text", text: text || " " }] // v2 content is NonEmpty
+}
+
+/** a v1 read result's files, as the kit's tool renderer takes them (an
+ *  image it shows beside the text; anything that is no data URL passes
+ *  through as it is) */
+function toolAttachments(raw: unknown): V2ToolAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw.flatMap((a) => {
+    if (!a || typeof a !== "object") return []
+    const url = (a as { url?: unknown }).url
+    const mime = (a as { mime?: unknown }).mime
+    if (typeof url !== "string" || !url || typeof mime !== "string") return []
+    const name = (a as { filename?: unknown; name?: unknown }).filename ?? (a as { name?: unknown }).name
+    return [{ type: "file" as const, mime, url, ...(typeof name === "string" ? { name } : {}) }]
+  })
+  return out.length ? out : undefined
 }
 
 function normalizeToolState(state: Record<string, unknown>): V2ToolState {
@@ -151,7 +189,14 @@ function normalizeToolState(state: Record<string, unknown>): V2ToolState {
     return { status: "running", input: normalizeToolInput((state.input ?? {}) as Record<string, unknown>, state.title as string | undefined), metadata: normalizeToolMetadata(state.metadata as Record<string, unknown> | undefined) }
   }
   if (status === "completed") {
-    return { status: "completed", input: normalizeToolInput((state.input ?? {}) as Record<string, unknown>, state.title as string | undefined), content: toolContent(state.output), metadata: normalizeToolMetadata(state.metadata as Record<string, unknown> | undefined) }
+    const attachments = toolAttachments(state.attachments)
+    return {
+      status: "completed",
+      input: normalizeToolInput((state.input ?? {}) as Record<string, unknown>, state.title as string | undefined),
+      content: toolContent(state.output),
+      ...(attachments ? { attachments } : {}),
+      metadata: normalizeToolMetadata(state.metadata as Record<string, unknown> | undefined),
+    }
   }
   return {
     status: "error",

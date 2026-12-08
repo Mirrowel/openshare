@@ -52,9 +52,12 @@ import { syncStateOf, type SyncGov, type SyncServerState } from "./sync-state.js
 import { pairPromptID, promptChanged, type PairMsg } from "./task-pairing.js"
 import { CONTRACT_VERSION, cursorFor, isV2NativeMessage, itemTombstone, messageTombstone, normalizeV1Diff, normalizeV1Message } from "./contract.js"
 import { isV2Page, walkMessagePages } from "./backfill-pages.js"
-import { SYNC_FRAME_BYTES, SYNC_FRAME_ITEMS, SYNC_HTTP_BYTES, chunkedFrames } from "./sync-frames.js"
+import { attachmentChunks, withoutKnown, SYNC_FRAME_BYTES, SYNC_FRAME_ITEMS, SYNC_HTTP_BYTES, chunkedFrames } from "./sync-frames.js"
 import { queueBindingWrite } from "./binding-queue.js"
 import { activeRules, holdSecretTail, redactItem, type RedactionHit } from "./redact.js"
+import { installWireCapture, onWireRequest, WIRE_HEADER } from "./wire-capture.js"
+import { normalizeWireTools, scanWireRequest, type WireRequest } from "./wire-request.js"
+import { ATTACHMENT_TYPE } from "./attachments.js"
 
 // --- minimal structural types (hand-written: the standalone bundle must
 // not depend on the plugin SDK at runtime; shapes verified against
@@ -110,7 +113,11 @@ type Binding = { id: string; secret: string; rev: number; url: string }
 /** One chunk-frame a remote holds until the server acks it. `seal` marks
  * the last chunk of a session backfill: the server empties its write
  * window after applying it. */
-type PendingFrame = { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; seal?: true }
+/** `raw` marks a frame built while its remote's capability was still
+ *  unknown (its handshake had not answered): it holds the flush's ORIGINAL
+ *  items and becomes the frames that server takes once the handshake did
+ *  (see materialize). */
+type PendingFrame = { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; seal?: true; raw?: true }
 
 /** Unanswered sends of ONE frame in a row before it is set aside. */
 const FRAME_STRIKES = 3
@@ -212,6 +219,12 @@ type RemoteState = {
   gov?: SyncGov
   /** epoch ms the quota park ends at, while parked */
   quotaUntil?: number
+  /** the server resolves `media:` references (its handshake said so): a
+   *  message too large for the item cap sends its payloads as items */
+  atts?: boolean
+  /** attachment hashes the server holds (its handshake lists them, every
+   *  acked chunk adds its own): never sent again */
+  attsKnown?: Set<string>
 }
 
 type SessionState = {
@@ -353,6 +366,8 @@ export type ClientApi = {
   }
   /** v1 only: the tool registry for one model ({id, description, parameters}[]) */
   tool?: { list?(input: { query: { provider: string; model: string } }): Promise<unknown> }
+  /** the host's agent list ({name, prompt?, hidden?}[]) */
+  app?: { agents?(input?: Record<string, unknown>): Promise<unknown> }
 }
 
 export type EngineDeps = {
@@ -385,12 +400,14 @@ export type Engine = {
     event: (evt: { event?: { type?: string; properties?: Record<string, unknown> } }) => Promise<void>
     dispose: () => Promise<void>
     /** v1 host hooks: the resolved system prompt and the final parameters
-     *  of a session's model request (the primary flow only) */
-    "experimental.chat.system.transform"?: (input: { sessionID?: string }, output: { system: string[] }) => Promise<void>
+     *  of a session's model request (the primary flow only); the headers
+     *  hook marks the request so the wire observer can tell it apart */
+    "experimental.chat.system.transform"?: (input: { sessionID?: string; model?: unknown }, output: { system: string[] }) => Promise<void>
     "chat.params"?: (
-      input: { sessionID?: string; agent?: string; model?: { providerID?: string; id?: string } },
+      input: { sessionID?: string; agent?: string; model?: { providerID?: string; id?: string }; message?: unknown },
       output: { temperature?: number; topP?: number; topK?: number; maxOutputTokens?: number; options?: Record<string, unknown> },
     ) => Promise<void>
+    "chat.headers"?: (input: { sessionID?: string; model?: unknown; message?: unknown }, output: { headers: Record<string, string> }) => Promise<void>
   }
   /** v2 host: the session "context" hook's draft of a model request */
   noteRequest: (sessionID: string, input: RequestInput) => void
@@ -877,6 +894,9 @@ export function createEngine(deps: EngineDeps): Engine {
         if (b && typeof b === "object" && (b as { frameAuth?: unknown }).frameAuth) {
           frameAuthUrls.add(url)
         }
+        // the server resolves `media:` references: learned here so the
+        // first frames for it are shaped right, before its handshake
+        if (b && typeof b === "object" && (b as { caps?: { atts?: unknown } }).caps?.atts === true) attsUrls.add(url)
       })
       .catch(() => {
         // unreachable worker: defaults stay; the init ack will correct us
@@ -884,6 +904,9 @@ export function createEngine(deps: EngineDeps): Engine {
       })
   }
   const frameAuthUrls = new Set<string>()
+  /** servers whose /health said they resolve references (a handshake's
+   *  `caps` settles it per remote; this covers the frames queued before) */
+  const attsUrls = new Set<string>()
   const wsUrl = (url: string) => url.replace(/^http/, "ws")
 
   // ---- spool root ---------------------------------------------------------
@@ -979,6 +1002,12 @@ export function createEngine(deps: EngineDeps): Engine {
   const activate = (sid: string, opts: SessionOpts | undefined, info: SessionInfo | undefined, opts2?: { gated?: boolean }) => {
     refreshConfig()
     let st = sessions.get(sid)
+    // a state still waiting for its queued removal is never reused: the
+    // new share gets a state of its own, and the removal keeps to the old
+    if (st?.closed) {
+      sessions.delete(sid)
+      st = undefined
+    }
     if (!st) {
       st = newSt(sid)
       sessions.set(sid, st)
@@ -1070,7 +1099,9 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
-  async function writeMetadata(st: SessionState, value: Record<string, unknown> | null, keep?: (info: SessionInfo) => boolean) {
+  /** `value` replaces the plugin's record on the session; a function is
+   *  given the session as the host holds it NOW, inside the queue. */
+  async function writeMetadata(st: SessionState, value: Record<string, unknown> | null | ((info: SessionInfo) => Record<string, unknown> | null), keep?: (info: SessionInfo) => boolean) {
     if (!st.client) return
     // the read-modify-write runs inside the shared per-session queue: the
     // TUI patches the same metadata (opt-outs, collisions) and interleaved
@@ -1086,9 +1117,10 @@ export function createEngine(deps: EngineDeps): Engine {
         // `keep` reads the authoritative state inside the queue: a write
         // that no longer applies is dropped, not forced
         if (value !== null && keep && !keep(info)) return
+        const next = typeof value === "function" ? value(info) : value
         const metadata = { ...(info?.metadata ?? {}) }
-        if (value === null) delete metadata[METADATA_KEY]
-        else metadata[METADATA_KEY] = value
+        if (next === null) delete metadata[METADATA_KEY]
+        else metadata[METADATA_KEY] = next
         unwrap(
           await st.client!.session.update({
             path: { id: st.sid },
@@ -1158,6 +1190,27 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
+  /** The binding as it is written: an opt-out the host records for a
+   *  server wins over the engine's entry for it. The TUI marks the
+   *  metadata itself, and its event can arrive after a binding write the
+   *  engine already queued (every ack schedules one): writing the
+   *  engine's stale entry there would drop the marker and keep syncing to
+   *  a server the user left. */
+  const withHostOptOuts = (value: Record<string, unknown>, info: SessionInfo) => {
+    const host = (info.metadata?.[METADATA_KEY] as { servers?: Record<string, Record<string, unknown>> } | undefined)?.servers
+    if (!host) return value
+    const servers = { ...(value.servers as Record<string, unknown>) }
+    let changed = false
+    for (const [url, entry] of Object.entries(host)) {
+      if (entry?.optedOut !== true || (servers[url] as { optedOut?: unknown } | undefined)?.optedOut === true) continue
+      // the host's entry whole (id and secret stay: the TUI deletes the
+      // page with them later), the engine's rev on top
+      servers[url] = { ...entry, rev: (servers[url] as { rev?: unknown } | undefined)?.rev ?? entry.rev }
+      changed = true
+    }
+    return changed ? { ...value, servers } : value
+  }
+
   async function writeBinding(st: SessionState) {
     // a removed state must never re-assert its binding (a write already
     // queued when the unshare landed would leave a live flag behind)
@@ -1186,7 +1239,7 @@ export function createEngine(deps: EngineDeps): Engine {
     if (st.ttlClamped) value.ttlClamped = st.ttlClamped
     st.binding = value
     st.wroteBinding = true
-    await writeMetadata(st, value, (info) => {
+    await writeMetadata(st, (info) => withHostOptOuts(value, info), (info) => {
       // an unshare clears the flag through this same metadata. On an
       // already-bound session a cleared flag means that event is still on
       // its way (v2 refreshes are debounced) - writing over it would
@@ -1708,11 +1761,19 @@ export function createEngine(deps: EngineDeps): Engine {
     deleteAbandoned(r)
     r.shareId = null
     r.secret = null
+    // the share that did not hold leaves no recovery file either: the
+    // next connect reads that file, and would attach to the dead share
+    // again instead of creating the fresh one
+    try {
+      rmSync(metaPath(st, r.url), { force: true })
+    } catch {}
     r.ackedRev = 0
     clearRejected(st, r)
     r.pendingId = null
     r.initWasAttach = false
     r.resync = false
+    // the fresh share holds no attachment yet
+    r.attsKnown = r.atts ? new Set<string>() : undefined
     r.connecting = false
     r.wsReady = false
     r.intentionalClose = true
@@ -2257,6 +2318,10 @@ export function createEngine(deps: EngineDeps): Engine {
   // every frame can move the published facts (an ack's viewers, a nack's
   // pause or freeze, a refused handshake): one funnel, content-compared
   const handleFrame = async (st: SessionState, r: RemoteState, frame: Record<string, unknown>) => {
+    // a state on its way out (unshared, deleted, disposed) acts on nothing
+    // any more: an init-ok that landed after the removal re-saved a dead
+    // share's recovery file and replayed frames into that share
+    if (st.closed) return
     try {
       await handleFrameInner(st, r, frame)
     } finally {
@@ -2355,7 +2420,7 @@ export function createEngine(deps: EngineDeps): Engine {
           recreateOnNewSocket(st, r)
           return
         }
-        logError(`${r.url}: init refused:`, frame.error, "- creating fresh share")
+        logError(`${r.url}: init refused:`, frame.error, `(share ${r.shareId ?? "?"}, session ${st.sid})`, "- creating fresh share")
         st.lastError = `init refused: ${frame.error ?? "unknown"}`
         scheduleBindingWrite(st)
         recreateOnNewSocket(st, r)
@@ -2422,6 +2487,10 @@ export function createEngine(deps: EngineDeps): Engine {
         if (typeof frame.joins === "number") r.joins = Number(frame.joins)
         setViewers(st, r, Number(frame.viewers))
       }
+      // a server that resolves references says so and lists what it holds
+      r.atts = (frame.caps as { atts?: unknown } | undefined)?.atts === true
+      if (r.atts) attsUrls.add(r.url)
+      r.attsKnown = r.atts ? new Set((Array.isArray(frame.atts) ? frame.atts : []).map((entry) => String((entry as unknown[])[0]))) : undefined
       // the ack carries the RESOLVED ttl: surface a server/token clamp to
       // the binding once, and a successful handshake clears any stale
       // refusal reason the TUI may be showing
@@ -2483,6 +2552,9 @@ export function createEngine(deps: EngineDeps): Engine {
         // this socket is new: frames replayed on it get a whole answer
         // window, not what was left of the closed one's
         clearAckTimer(r)
+        // the handshake just said what this server takes: frames held
+        // for that answer take their shape now
+        if (r.pending.some((f) => f.raw)) materialize(st, r)
         // paused: pending stays queued (unpause drains) — the reconnect
         // must not empty it behind the flush loop's back. A server-side
         // pause (nack) the local setting does not know about is the same
@@ -2528,6 +2600,9 @@ export function createEngine(deps: EngineDeps): Engine {
       if (frame.viewers !== undefined) setViewers(st, r, Number(frame.viewers), typeof frame.joins === "number" ? Number(frame.joins) : undefined)
       applyPace(st, r, frame.pace)
       noteGov(r, frame.gov)
+      // payloads the server swept (nothing shows them any more): it no
+      // longer holds them, so a later message may send them again
+      if (r.attsKnown && Array.isArray(frame.attsGone)) for (const hash of frame.attsGone as string[]) r.attsKnown.delete(hash)
       schedulePublish(st)
       // a write landed: the share is writable again
       r.pausedRemote = false
@@ -2542,6 +2617,11 @@ export function createEngine(deps: EngineDeps): Engine {
       // An ack WITHOUT seq = old server: legacy clear-all (correct there —
       // old servers acked the whole pending batch together).
       if (typeof frame.seq === "number") {
+        // the server now holds every attachment this chunk carried
+        if (r.attsKnown) {
+          const landed = r.pending.find((p) => p.seq === frame.seq)
+          if (landed) for (const it of landed.items as Array<{ type?: string; data?: { hash?: unknown } }>) if (it?.type === ATTACHMENT_TYPE && typeof it.data?.hash === "string") r.attsKnown.add(it.data.hash)
+        }
         r.pending = r.pending.filter((p) => p.seq !== frame.seq)
       } else {
         r.pending = []
@@ -2663,6 +2743,7 @@ export function createEngine(deps: EngineDeps): Engine {
     r.ackedRev = 0
     r.pending = []
     r.announced = false
+    r.attsKnown = r.atts ? new Set<string>() : undefined
     queueConnect(st, r)
   }
 
@@ -2696,7 +2777,40 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     st.lastSentStatus = st.status
     if (debugEvents) log(`frame: ${items.length} items, status ${st.status}`)
+    // The frame keeps its ORIGINAL items. A message too large for the item
+    // cap sends its payloads as attachment items ahead of it, but only to
+    // the servers that resolve them; every other server gets it without
+    // the payloads that overflowed it (text and tool calls intact, the
+    // picture missing, never half a picture). Which server gets which is
+    // decided per remote in the flush, once that remote said what it takes.
     return { items, status: st.status }
+  }
+
+  /** What a server takes, as far as the engine knows: its handshake's
+   *  word first, else what its /health said; undefined until either
+   *  answered, and frames for it are held until then. */
+  const attsOf = (r: RemoteState): boolean | undefined => r.atts ?? (attsUrls.has(r.url) ? true : undefined)
+
+  /** A frame held while its remote's capability was unknown becomes the
+   *  frames that server takes (an unknown server takes plain frames: see
+   *  attachmentChunks). */
+  const materialize = (st: SessionState, r: RemoteState) => {
+    const out: PendingFrame[] = []
+    for (const f of r.pending) {
+      if (!f.raw) {
+        out.push(f)
+        continue
+      }
+      const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true))
+      if (!own.length) out.push({ items: [] as unknown[], status: f.status, seq: ++nextSeq })
+      for (const [ci, c] of own.entries()) {
+        const seq = ++nextSeq
+        const seal = f.seal && ci === own.length - 1 ? (true as const) : undefined
+        out.push({ items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) })
+      }
+    }
+    r.pending = out
+    spoolSave(st, r)
   }
 
   // returns a promise when the frame goes out via HTTP (the dispose path
@@ -2732,6 +2846,8 @@ export function createEngine(deps: EngineDeps): Engine {
    * it) sends nothing until the park clears: the clear is what sends. */
   const sendUnsent = (st: SessionState, r: RemoteState) => {
     if (!r.wsReady || st.paused || r.pausedRemote || r.fairRemote || r.frozenRemote || r.quotaRemote) return
+    // the handshake answered since frames were held for it: shape them now
+    if (r.pending.some((f) => f.raw)) materialize(st, r)
     r.lastFlushAt = Date.now()
     r.forceNext = false
     for (const f of r.pending) {
@@ -2763,17 +2879,39 @@ export function createEngine(deps: EngineDeps): Engine {
     // PENDING IS CHUNK-SHAPED (seq-tagged): one logical frame becomes N
     // chunk-frames, so a partial ack can never erase unsent chunks (a
     // chunk-1 ack followed by socket death used to drop chunks 2..N).
-    const chunks: Array<{ items: unknown[]; json: string }> = f.items.length ? chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES) : []
-    // the last chunk of the flush that drains a session backfill tells
-    // the server to seal (its window then holds the whole backfill); a
-    // flush without items leaves the mark for the next one
-    const sealAt = st.sealNext && chunks.length ? chunks.length - 1 : -1
-    if (sealAt >= 0) st.sealNext = false
+    // one set of frames per capability (see chunksFor), built once and
+    // shared by every remote that takes it; a remote whose handshake has
+    // not answered yet holds the originals until it does
+    const variants = new Map<boolean, Array<{ items: unknown[]; json: string }>>()
+    const forRemote = (atts: boolean, r: RemoteState) => {
+      let own = variants.get(atts)
+      if (!own) variants.set(atts, (own = attachmentChunks(f.items, atts)))
+      // what THIS server already holds comes out per server: two servers
+      // with the same capability rarely hold the same payloads
+      return r.attsKnown?.size ? withoutKnown(r.attsKnown, own) : own
+    }
     let httpWork: Promise<unknown> | undefined
+    let sealed = false
     for (const r of st.remotes.values()) {
       if (r.frozenRemote || r.quotaRemote) continue // refused server-side; stop spooling
-      if (chunks.length) {
-        for (const [ci, c] of chunks.entries()) {
+      const atts = attsOf(r)
+      const own = f.items.length && atts === undefined ? undefined : forRemote(atts === true, r)
+      if (own === undefined) {
+        // the handshake has not said what this server takes: hold the
+        // flush's originals whole and shape them when it answers
+        const seq = ++nextSeq
+        const seal = st.sealNext ? (true as const) : undefined
+        if (seal) sealed = true
+        const held: PendingFrame = { items: f.items, status: f.status, seq, seal, raw: true }
+        r.pending.push(held)
+        spoolAppend(st, r, held)
+      } else if (own.length) {
+        // the last chunk of the flush that drains a session backfill
+        // tells the server to seal (its window then holds the whole
+        // backfill); a flush without items leaves the mark for the next one
+        const sealAt = st.sealNext ? own.length - 1 : -1
+        if (sealAt >= 0) sealed = true
+        for (const [ci, c] of own.entries()) {
           const seq = ++nextSeq
           const seal = ci === sealAt ? (true as const) : undefined
           const cf: PendingFrame = { items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) }
@@ -2824,6 +2962,7 @@ export function createEngine(deps: EngineDeps): Engine {
       const viaHttp = flushViaHttp(st, r)
       if (viaHttp) httpWork = (httpWork ?? Promise.resolve()).then(() => viaHttp)
     }
+    if (sealed) st.sealNext = false
     if (st.remotes.size) st.lastFlushAt = Date.now()
     schedulePublish(st)
     // the HTTP work runs detached from the flush chain (one dead server
@@ -2845,12 +2984,18 @@ export function createEngine(deps: EngineDeps): Engine {
       case "part": return "part/" + (o.data?.messageID ?? "") + "/" + (o.data?.id ?? "")
       case "model": return "model/" + (o.sessionID ?? o.data?.sessionID ?? "")
       case "prefs": return "prefs"
+      // keyed, so the HTTP fallback (keyed items first) sends an
+      // attachment ahead of the message that references it
+      case "attachment": return "att/" + ((o.data as { hash?: string } | undefined)?.hash ?? "")
       default: return null
     }
   }
 
   const flushViaHttp = async (st: SessionState, r: RemoteState) => {
     if (!r.shareId || !r.pending.length) return
+    // a frame held for this server's handshake takes its shape now (over
+    // HTTP the server's /health said what it takes)
+    if (r.pending.some((f) => f.raw)) materialize(st, r)
     // ALL pending frames, merged (keyed upserts, later wins). Sending only
     // the last frame dropped every earlier batch's items whenever the HTTP
     // fallback carried more than one, losing content on reconnect paths.
@@ -2907,9 +3052,10 @@ export function createEngine(deps: EngineDeps): Engine {
             for (const f of [...r.pending]) {
               if (!sentSeqs.has(f.seq as number)) continue
               const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status, ...(f.seal ? { seal: true } : {}) }), signal: AbortSignal.timeout(15000) }).catch(() => null)
-              const answer = (one?.ok ? await one.json().catch(() => ({})) : {}) as { rev?: number; pace?: unknown }
+              const answer = (one?.ok ? await one.json().catch(() => ({})) : {}) as { rev?: number; pace?: unknown; attsGone?: string[] }
               if (one?.ok) {
                 r.ackedRev = answer.rev ?? r.ackedRev
+                if (r.attsKnown && Array.isArray(answer.attsGone)) for (const hash of answer.attsGone) r.attsKnown.delete(hash)
                 applyPace(st, r, answer.pace)
                 r.pending = r.pending.filter((p) => p !== f)
               } else if (one && (one.status === 400 || one.status === 413)) setAside(st, r, f, `server refused the frame: ${body.reason ?? one.status}`)
@@ -2920,8 +3066,10 @@ export function createEngine(deps: EngineDeps): Engine {
         }
         return
       }
-      const body = (await res.json().catch(() => ({}))) as { rev?: number; pace?: unknown; gov?: unknown }
+      const body = (await res.json().catch(() => ({}))) as { rev?: number; pace?: unknown; gov?: unknown; attsGone?: string[] }
       r.ackedRev = body.rev ?? r.ackedRev
+      // payloads the server swept: it no longer holds them
+      if (r.attsKnown && Array.isArray(body.attsGone)) for (const hash of body.attsGone) r.attsKnown.delete(hash)
       // the HTTP path authenticates with the share secret, never as the
       // admin: its acks carry no operator numbers
       applyPace(st, r, body.pace)
@@ -2932,6 +3080,8 @@ export function createEngine(deps: EngineDeps): Engine {
     // is deliberately detached from the flush chain) — a blanket clear
     // would erase them before anything transmitted them
     r.pending = r.pending.filter((p) => !sentSeqs.has(p.seq as number))
+    // the server now holds every payload this run carried
+    if (r.attsKnown) for (const it of items as Array<{ type?: string; data?: { hash?: string } }>) if (it?.type === ATTACHMENT_TYPE && typeof it.data?.hash === "string") r.attsKnown.add(it.data.hash)
     scheduleSpoolSave(st, r)
   }
 
@@ -3871,26 +4021,53 @@ export function createEngine(deps: EngineDeps): Engine {
 
   // ---- request capture: system prompt, tools, parameters ----------------
   // The hosts hand a plugin the RESOLVED request only at request time and
-  // persist none of it (v1: the two chat hooks; v2: the session "context"
-  // hook, primary flow only). A share therefore carries the requests made
-  // while the plugin was loaded: older assistant messages stay unstamped
-  // and the viewer says so.
+  // persist none of it (v1: the chat hooks plus the request the host
+  // posts; v2: the session "context" hook, primary flow only). A share
+  // therefore carries the requests made while the plugin was loaded:
+  // older assistant messages stay unstamped and the viewer says so.
   // The records live outside SessionState on purpose: manual mode keeps no
   // state for a dormant session, yet its requests still happen, and a share
   // created mid-turn must still stamp that turn's messages.
+  // What a message was stamped with is kept on disk per session: the host
+  // re-sends old messages without plugin metadata (every plugin start
+  // backfills, a re-share re-backfills), and a stamp that lived only in
+  // memory was overwritten by each of those re-sends.
 
-  type RequestRecord = { at: number; prompt?: string; tools?: string; toolsPending?: string; params?: Record<string, unknown> }
+  type RequestRecord = {
+    at: number
+    prompt?: string
+    tools?: string
+    /** "provider/model" while a v1 record waits to learn its request's tools */
+    toolsPending?: string
+    params?: Record<string, unknown>
+    agent?: string
+    model?: { providerID: string; id: string }
+    /** the v1 marker the wire observer answers with this record's request */
+    nonce?: string
+  }
   /** saved system_prompt / tools items of one session: every key ever saved
    *  (the cap's tombstones need them) and its data */
   type Versioned = { keys: string[]; data: Map<string, Record<string, unknown>> }
-  type ToolCache = { at: number; entries?: RequestInput["tools"]; inflight?: Promise<void> }
+  type ToolCache = { at: number; entries?: Array<{ name: string; description: string; input: unknown }>; inflight?: Promise<void> }
+  type V1Hit = { sid: string; rec: RequestRecord; model?: unknown; timer?: ReturnType<typeof setTimeout> }
   /** records per session, ascending `at`: the steps of the running turn */
   const reqLog = new Map<string, RequestRecord[]>()
   const versioned = new Map<string, Map<string, Versioned>>()
-  /** v1 parks each request's prompt here until its parameters hook joins
-   *  it; a queue per session, so interleaved preps join in order */
-  const v1PendingSystem = new Map<string, Array<{ at: number; system: string[] }>>()
+  /** per session, messageID -> the stamp kept for it across plugin runs */
+  const durable = new Map<string, Map<string, Record<string, unknown>>>()
+  const durableLoaded = new Set<string>()
+  const durableTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** v1 parks each request's prompt here until the request is known
+   *  (from the wire, or else joined with its parameters hook) */
+  const v1PendingSystem = new Map<string, Array<{ at: number; system: string[]; model?: unknown }>>()
   const v1ToolCache = new Map<string, ToolCache>()
+  /** v1 records waiting for the request the host is about to post */
+  const v1ByNonce = new Map<string, V1Hit>()
+  /** the v1 record the last parameters hook of a session made */
+  const v1LastParams = new Map<string, { model?: unknown; message?: unknown; nonce: string }>()
+  /** the host's own agents that make requests but own no conversation:
+   *  name -> the prompt their request starts with ("" when unknown) */
+  const utilityPrompts = new Map<string, string>()
 
   const REQ_RECORDS = 8
   /** a record stamps assistant messages created at most this long after it */
@@ -3898,12 +4075,14 @@ export function createEngine(deps: EngineDeps): Engine {
   /** ingestion lags the bus: a message created this soon BEFORE its
    *  request's record still answers that record */
   const REQ_PAIR_SLACK_MS = 2_000
-  /** a shorter prompt is the host's small-model request (a summary, a
-   *  title), not the agent's prompt */
-  const PROMPT_MIN_CHARS = 600
+  /** the host creates a message before it prepares the request for it:
+   *  that request's record lands moments later, and (slow plugin hooks in
+   *  between) at most this much later */
+  const REQ_AFTER_MS = 10_000
   const PROMPT_CAP = 12
-  /** never below REQ_RECORDS: a live record must not name a tombstoned set */
-  const TOOLS_CAP = 8
+  /** never below REQ_RECORDS plus a little: a live record's own version
+   *  is the newest of its kind, and must not be the one the cap evicts */
+  const TOOLS_CAP = 10
   /** v1 registry lists are refetched after this long (a refetch that fails
    *  still serves the previous list) */
   const TOOL_CACHE_MS = 10 * 60_000
@@ -3913,18 +4092,39 @@ export function createEngine(deps: EngineDeps): Engine {
   /** a parked v1 prompt no parameters hook claimed: its request was
    *  abandoned, and the next request must not be joined with it */
   const V1_PENDING_MAX_MS = 30_000
+  /** how long a v1 record waits for the host to post its request before it
+   *  is finished from the hooks alone (a provider with its own fetch) */
+  const WIRE_GRACE_MS = 3_000
+  /** the on-disk stamp file follows changes this long after the last one */
+  const DURABLE_FLUSH_MS = 500
+  /** stamps kept per session on disk (each a few dozen bytes): past it the
+   *  oldest go, so the file a long session rewrites stays small */
+  const DURABLE_STAMPS_MAX = 3000
+  /** v1 agents whose requests are the host's own bookkeeping */
+  const UTILITY_AGENTS = new Set(["title", "compaction", "summary", "project-copy-name"])
 
   const hashId = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 12)
 
   /** bounded per-session maps, least-recently-USED evicted: a long-lived
    *  session must not be pushed out by its many short-lived children */
-  const touchLru = <T>(map: Map<string, T>, sid: string) => {
+  const touchLru = <T>(map: Map<string, T>, sid: string, evicted?: (sid: string) => void) => {
     const value = map.get(sid)
     if (value !== undefined) {
       map.delete(sid)
       map.set(sid, value)
     }
-    while (map.size > CAPTURED_SESSIONS) map.delete(map.keys().next().value as string)
+    while (map.size > CAPTURED_SESSIONS) {
+      const oldest = map.keys().next().value as string
+      map.delete(oldest)
+      evicted?.(oldest)
+    }
+  }
+  /** a session the version cache let go of is forgotten as a whole: its
+   *  stamps too, so the next use reads the file back instead of writing
+   *  it from a half-empty cache */
+  const forgetDurable = (sid: string) => {
+    durable.delete(sid)
+    durableLoaded.delete(sid)
   }
 
   /** queue an item for a session's share when the engine has state for it */
@@ -3933,10 +4133,117 @@ export function createEngine(deps: EngineDeps): Engine {
     if (st && !st.closed) enqueue(st, entry)
   }
 
+  // ---- the on-disk stamp file --------------------------------------------
+  // <spoolDir>/requests-<sessionID>.json: { v, stamps, versions }. Stamps
+  // name saved versions, so both travel together: a share created later
+  // (a server joining, a re-share after a restart) gets every version a
+  // stamp still needs.
+
+  const durablePath = (sid: string) => join(spoolRoot, `requests-${sid}.json`)
+
+  const dropDurable = (sid: string) => {
+    durable.delete(sid)
+    durableLoaded.delete(sid)
+    const timer = durableTimers.get(sid)
+    if (timer) clearTimeout(timer)
+    durableTimers.delete(sid)
+    try {
+      rmSync(durablePath(sid), { force: true })
+    } catch {}
+  }
+
+  /** read a session's stamp file once per run; nothing on disk is normal */
+  const loadDurable = (sid: string) => {
+    if (durableLoaded.has(sid)) return
+    durableLoaded.add(sid)
+    let parsed: { stamps?: Record<string, Record<string, unknown>>; versions?: Record<string, { keys?: string[]; data?: Record<string, Record<string, unknown>> }> } | undefined
+    try {
+      parsed = JSON.parse(readFileSync(durablePath(sid), "utf8"))
+    } catch {
+      return
+    }
+    if (!parsed || typeof parsed !== "object") return
+    const stamps = new Map<string, Record<string, unknown>>()
+    for (const [id, stamp] of Object.entries(parsed.stamps ?? {})) if (stamp && typeof stamp === "object") stamps.set(id, stamp)
+    durable.set(sid, stamps)
+    for (const type of ["system_prompt", "tools"] as const) {
+      const saved = parsed.versions?.[type]
+      if (!Array.isArray(saved?.keys) || !saved.keys.length) continue
+      const state: Versioned = { keys: [], data: new Map() }
+      for (const key of saved.keys) {
+        const data = saved.data?.[key]
+        if (data) {
+          state.keys.push(key)
+          state.data.set(key, data)
+        }
+      }
+      if (!state.keys.length) continue
+      let byType = versioned.get(sid)
+      if (!byType) versioned.set(sid, (byType = new Map()))
+      byType.set(type, state)
+    }
+  }
+
+  const writeDurable = (sid: string) => {
+    const pending = durableTimers.get(sid)
+    if (pending) clearTimeout(pending)
+    durableTimers.delete(sid)
+    // a session whose state the cache let go of is read back first: the
+    // file must be rewritten from what it holds, never from nothing
+    loadDurable(sid)
+    const versions: Record<string, { keys: string[]; data: Record<string, Record<string, unknown>> }> = {}
+    for (const [type, state] of versioned.get(sid) ?? []) versions[type] = { keys: state.keys, data: Object.fromEntries(state.data) }
+    const path = durablePath(sid)
+    try {
+      mkdirSync(spoolRoot, { recursive: true })
+      writeFileSync(`${path}.tmp`, JSON.stringify({ v: 1, stamps: Object.fromEntries(durable.get(sid) ?? []), versions }))
+      renameSync(`${path}.tmp`, path)
+    } catch (e) {
+      logError("request store write failed", (e as Error)?.message || e)
+    }
+  }
+
+  /** the stamp file follows a change once the burst of it is over */
+  const markDurable = (sid: string) => {
+    loadDurable(sid)
+    if (durableTimers.has(sid)) return
+    const timer = setTimeout(() => writeDurable(sid), DURABLE_FLUSH_MS)
+    durableTimers.set(sid, timer)
+    if (typeof timer === "object" && typeof timer.unref === "function") timer.unref()
+  }
+
+  /** drop stamps whose message the host no longer has (a backfill just
+   *  indexed every message there is) */
+  const pruneStamps = (sid: string) => {
+    loadDurable(sid)
+    const stamps = durable.get(sid)
+    if (!stamps?.size) return
+    let changed = false
+    for (const id of stamps.keys()) {
+      if (msgIndex.has(`${sid}:${id}`)) continue
+      stamps.delete(id)
+      changed = true
+    }
+    if (changed) markDurable(sid)
+  }
+
+  /** versions a live record or a kept stamp names: the caps never
+   *  tombstone one of those */
+  const namedVersions = (sid: string) => {
+    const named = new Set<string>()
+    for (const rec of reqLog.get(sid) ?? []) for (const key of [rec.prompt, rec.tools]) if (key) named.add(key)
+    for (const stamp of durable.get(sid)?.values() ?? []) for (const key of [stamp.prompt, stamp.tools]) if (typeof key === "string") named.add(key)
+    return named
+  }
+
   /** Save one version of a session's system_prompt / tools item (keyed by
    *  content hash, so an unchanged version is neither re-stored nor
-   *  re-sent) and tombstone the oldest versions past the cap. */
+   *  re-sent). The cap holds for every version, named by a stamp or not:
+   *  the oldest ones past it are tombstoned, and a stamp that named one
+   *  loses that reference (its turn then says the prompt is no longer
+   *  kept) - a long session must not grow the store without end. */
   const saveVersioned = (sid: string, type: "system_prompt" | "tools", cap: number, data: Record<string, unknown> & { id: string }): string => {
+    loadDurable(sid)
     let byType = versioned.get(sid)
     if (!byType) versioned.set(sid, (byType = new Map()))
     let state = byType.get(type)
@@ -3945,16 +4252,25 @@ export function createEngine(deps: EngineDeps): Engine {
     if (state.data.has(key)) return key
     state.keys.push(key)
     state.data.set(key, data)
+    const field = type === "system_prompt" ? "prompt" : "tools"
+    let unstamped = false
     for (const id of state.keys.splice(0, Math.max(0, state.keys.length - cap))) {
       state.data.delete(id)
       deliver(sid, { key: `${type}/${sid}/${id}`, item: itemTombstone(type, sid, id) })
+      for (const stamp of durable.get(sid)?.values() ?? []) {
+        if (stamp[field] !== id) continue
+        delete stamp[field]
+        unstamped = true
+      }
     }
     deliver(sid, itemFor(type, data, sid))
+    markDurable(sid)
+    if (unstamped) restampSession(sid)
     return key
   }
 
   const savePrompt = (sid: string, text: string, meta: Record<string, unknown>): string | undefined => {
-    if (text.length < PROMPT_MIN_CHARS) return undefined
+    if (!text) return undefined
     const state = versioned.get(sid)?.get("system_prompt")
     const curKey = state?.keys.at(-1)
     const cur = curKey === undefined ? undefined : state?.data.get(curKey)
@@ -3962,23 +4278,42 @@ export function createEngine(deps: EngineDeps): Engine {
     return saveVersioned(sid, "system_prompt", PROMPT_CAP, { id: hashId(text), text, created: Date.now(), ...meta })
   }
 
-  const saveTools = (sid: string, tools: NonNullable<RequestInput["tools"]>, source: string, meta: Record<string, unknown>): string =>
-    saveVersioned(sid, "tools", TOOLS_CAP, { id: hashId(JSON.stringify(tools)), tools, count: tools.length, created: Date.now(), source, ...meta })
+  /** `raw` is the list exactly as the request posted it; `tools` the
+   *  common shape the viewer lists */
+  const saveTools = (
+    sid: string,
+    tools: Array<{ name: string; description: string; input: unknown }>,
+    source: string,
+    meta: Record<string, unknown>,
+    raw?: { raw: unknown[]; format: string },
+  ): string =>
+    saveVersioned(sid, "tools", TOOLS_CAP, {
+      id: hashId(JSON.stringify(raw?.raw ?? tools)),
+      tools,
+      count: tools.length,
+      created: Date.now(),
+      source,
+      ...(raw ? { raw: raw.raw, format: raw.format } : {}),
+      ...meta,
+    })
 
-  const noteRequest = (sid: string, input: RequestInput): void => {
-    // a known-short prompt is the host's small-model request: not captured
-    if (input.system !== undefined && input.system.length < PROMPT_MIN_CHARS) return
+  /** Record one model request. Returns the record, so a v1 hook can finish
+   *  it once the host posts the request. */
+  const noteRequest = (sid: string, input: RequestInput): RequestRecord => {
     touchLru(reqLog, sid)
-    touchLru(versioned, sid)
+    touchLru(versioned, sid, forgetDurable)
+    loadDurable(sid)
     const at = input.at ?? Date.now()
     const meta = { ...(input.model ? { model: input.model } : {}), ...(input.agent ? { agent: input.agent } : {}) }
-    const prompt = input.system === undefined ? undefined : savePrompt(sid, input.system, meta)
+    const prompt = input.system ? savePrompt(sid, input.system, meta) : undefined
     const tools = input.tools?.length ? saveTools(sid, input.tools, input.toolsSource ?? "request", meta) : undefined
     const rec: RequestRecord = {
       at,
       ...(prompt ? { prompt } : {}),
       ...(tools ? { tools } : {}),
       ...(input.params ? { params: input.params } : {}),
+      ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.model ? { model: input.model } : {}),
     }
     if (input.tools === undefined && input.model && input.toolsSource === undefined) rec.toolsPending = `${input.model.providerID}/${input.model.id}`
     const log = reqLog.get(sid)
@@ -3991,10 +4326,78 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     const records = reqLog.get(sid) as RequestRecord[]
     while (records.length > REQ_RECORDS || at - records[0].at > REQ_TTL_MS) records.shift()
+    return rec
   }
 
-  /** v1 has no hook that sees a request's tool list: the registry list for
-   *  the model stands in, as-is. The first use per model fetches it and the
+  /** The host's agent list names its utility agents and carries their
+   *  prompts: a parked prompt that starts with one of them belongs to a
+   *  utility request. Read once per run; a host without the list leaves
+   *  the well-known names and no prompts. */
+  const loadUtilityAgents = () => {
+    const client = deps.client
+    if (typeof client?.app?.agents !== "function") return
+    void (async () => {
+      try {
+        const raw = unwrap(await client.app!.agents!({}))
+        for (const a of Array.isArray(raw) ? raw : []) {
+          const name = (a as { name?: unknown })?.name
+          if (typeof name !== "string" || !UTILITY_AGENTS.has(name)) continue
+          utilityPrompts.set(name, typeof (a as { prompt?: unknown }).prompt === "string" ? (a as { prompt: string }).prompt : "")
+        }
+      } catch {
+        // no agent list: the names alone decide
+      }
+    })()
+  }
+  const isUtilityAgent = (agent: string | undefined) => (agent !== undefined ? UTILITY_AGENTS.has(agent) : false)
+  const isUtilityPrompt = (text: string) => {
+    for (const prompt of utilityPrompts.values()) if (prompt && text.startsWith(prompt.slice(0, 400))) return true
+    return false
+  }
+
+  /** The prompt a v1 request parked, when its posted body was not seen:
+   *  the one parked for the same model object when that is unambiguous,
+   *  else the newest that is no utility agent's own, else the newest. */
+  const takeParked = (sid: string, model: unknown): string | undefined => {
+    const queue = v1PendingSystem.get(sid)
+    if (!queue?.length) return undefined
+    const same = queue.map((p, i) => (model !== undefined && p.model === model ? i : -1)).filter((i) => i >= 0)
+    let pick = same.length === 1 ? same[0] : -1
+    for (let i = queue.length - 1; pick < 0 && i >= 0; i--) if (!isUtilityPrompt(queue[i].system.join("\n"))) pick = i
+    if (pick < 0) pick = queue.length - 1
+    const [taken] = queue.splice(pick, 1)
+    return taken && Date.now() - taken.at <= V1_PENDING_MAX_MS ? taken.system.join("\n") : undefined
+  }
+
+  /** a utility request (the title, a compaction) never gets a record: the
+   *  prompt it parked is dropped so no real request is joined with it */
+  const dropUtilityPrompt = (sid: string, agent: string, model: unknown) => {
+    const queue = v1PendingSystem.get(sid)
+    if (!queue?.length) return
+    const signature = utilityPrompts.get(agent)
+    let pick = -1
+    if (signature) {
+      const head = signature.slice(0, 400)
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].system.join("\n").startsWith(head)) {
+          pick = i
+          break
+        }
+      }
+    }
+    if (pick < 0) {
+      const same = queue.map((p, i) => (model !== undefined && p.model === model ? i : -1)).filter((i) => i >= 0)
+      if (same.length === 1) pick = same[0]
+    }
+    // no confident match leaves the queue alone: a parked prompt ages out
+    // on its own, and a guess could take the real request's prompt
+    if (pick < 0) return
+    queue.splice(pick, 1)
+  }
+
+  /** v1: a request whose posted body was not seen (a provider with its own
+   *  fetch) learns its tools from the registry instead: the host's list
+   *  for the model, as-is. The first use per model fetches it and the
    *  records waiting on THAT model's list are completed when it lands. */
   const v1Tools = (sid: string) => {
     const complete = (cacheKey: string, cache: ToolCache) => {
@@ -4031,7 +4434,9 @@ export function createEngine(deps: EngineDeps): Engine {
         cache.inflight = (async () => {
           try {
             const raw = unwrap(await tool.list!({ query: { provider: model.providerID, model: model.id } }))
+            // `invalid` is the host's placeholder for a tool it could not define
             const list = (Array.isArray(raw) ? raw : [])
+              .filter((t) => t?.id !== "invalid")
               .map((t) => ({ name: String(t?.id ?? ""), description: String(t?.description ?? ""), input: t?.parameters ?? {} }))
               .filter((t) => t.name)
               .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -4052,39 +4457,137 @@ export function createEngine(deps: EngineDeps): Engine {
     }
   }
 
-  /** Every assistant message answers the newest request recorded at or
-   *  before its creation; only when there is none (ingestion lag) does the
-   *  OLDEST request inside the pair slack answer it. It gets
-   *  metadata.openshare.req naming the saved prompt / tools items and the
-   *  parameters. Re-applied on every pass: v2 hosts hand the engine fresh
-   *  message objects on each refresh, and a v1 record's tools can land
-   *  after its first stamp. */
+  /** the parked prompt a wire-observed request left behind is spent with it */
+  const dropParkedText = (sid: string, text: string) => {
+    const queue = v1PendingSystem.get(sid)
+    if (!queue?.length) return
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].system.join("\n") === text) {
+        queue.splice(i, 1)
+        return
+      }
+    }
+  }
+
+  /** v1: finish a record once its request is known. `wire` is what the
+   *  host posted (the prompt, the tools and the parameters exactly as
+   *  sent); without it the request was never observed and the hooks stand
+   *  in: the parked prompt, the hook parameters, the registry's tools. */
+  const v1Complete = (hit: V1Hit, wire: WireRequest | undefined) => {
+    if (hit.timer) clearTimeout(hit.timer)
+    const { sid, rec } = hit
+    const meta = { ...(rec.model ? { model: rec.model } : {}), ...(rec.agent ? { agent: rec.agent } : {}) }
+    const system = wire?.system !== undefined ? wire.system : takeParked(sid, hit.model)
+    if (wire?.system !== undefined) dropParkedText(sid, wire.system)
+    if (system) rec.prompt = savePrompt(sid, system, meta)
+    if (wire) {
+      delete rec.toolsPending
+      const tools = normalizeWireTools(wire.tools)
+      if (tools.length) rec.tools = saveTools(sid, tools, "request", meta, { raw: wire.tools ?? [], format: wire.toolFormat })
+      rec.params = wire.params
+    } else if (rec.toolsPending) {
+      v1Tools(sid)
+    }
+    delete rec.nonce
+    restampSession(sid)
+  }
+
+  // The wire observer: one fetch wrapper per process, every engine its own
+  // receiver. A record whose post the engine never reads (a provider with
+  // its own fetch, a body the scanner cannot follow) is finished from the
+  // hooks alone: at once when the body was unreadable, else when its grace
+  // runs out.
+  installWireCapture()
+  const detachWire = onWireRequest((marker, body) => {
+    const hit = v1ByNonce.get(marker)
+    if (!hit) return
+    v1ByNonce.delete(marker)
+    v1Complete(hit, scanWireRequest(body))
+  })
+  loadUtilityAgents()
+
+  /** Which request each assistant message answers. The host creates a
+   *  message BEFORE it prepares the request for it (v1: the record lands
+   *  moments after the message), so "the newest request before it" named
+   *  the previous turn's request whenever two turns ran inside the record
+   *  window. A message answers the nearest request of its own agent inside
+   *  the pair windows, and one request answers one message: pairs are
+   *  taken nearest first, so a message whose nearest request a nearer
+   *  message claims still gets its next one. Returns messageID -> record. */
+  const pairRequests = (log: RequestRecord[], list: IndexedMessage[]) => {
+    const replies = list.filter((m) => m.role === "assistant")
+    const pairs: Array<{ dist: number; m: number; r: number }> = []
+    replies.forEach((m, mi) => {
+      for (let j = 0; j < log.length; j++) {
+        const r = log[j]
+        if (!(r.agent === undefined || m.agent === undefined || r.agent === m.agent)) continue
+        const dt = r.at - m.created
+        if (dt < -REQ_PAIR_SLACK_MS || dt > REQ_AFTER_MS) continue
+        pairs.push({ dist: Math.abs(dt), m: mi, r: j })
+      }
+    })
+    pairs.sort((a, b) => a.dist - b.dist)
+    const pick = new Map<string, RequestRecord>()
+    const claimed = new Set<number>()
+    for (const { dist, m, r } of pairs) {
+      const id = String(replies[m].data.id)
+      if (claimed.has(r) || pick.has(id)) continue
+      claimed.add(r)
+      pick.set(id, log[r])
+    }
+    return pick
+  }
+
+  /** Every assistant message gets metadata.openshare.req naming the saved
+   * prompt / tools items and the parameters of the request it answered
+   * (pairRequests); a message no live request answers keeps the stamp an
+   *  earlier run gave it. Re-applied on every pass: v2 hosts hand the
+   *  engine fresh message objects on each refresh, a v1 record's request
+   *  can be observed after its first stamp, and a host re-send carries no
+   *  stamp. */
   const stampRequests = (bySession: Map<string, IndexedMessage[]>) => {
     for (const [sid, list] of bySession) {
-      const log = reqLog.get(sid)
-      if (!log?.length) continue
+      loadDurable(sid)
+      const log = reqLog.get(sid) ?? []
+      const stamps = durable.get(sid) ?? new Map<string, Record<string, unknown>>()
+      durable.set(sid, stamps)
+      const picked = log.length ? pairRequests(log, list) : undefined
+      let changed = false
       for (const m of list) {
         if (m.role !== "assistant") continue
-        let rec: RequestRecord | undefined
-        for (let j = log.length - 1; j >= 0; j--) {
-          if (log[j].at <= m.created) {
-            rec = log[j]
-            break
+        const id = String(m.data.id)
+        const rec = picked?.get(id)
+        let want: Record<string, unknown> = { ...(stamps.get(id) ?? {}) }
+        if (rec) {
+          const live: Record<string, unknown> = {}
+          if (rec.prompt) live.prompt = rec.prompt
+          if (rec.tools) live.tools = rec.tools
+          if (rec.params && Object.keys(rec.params).length) live.params = rec.params
+          if (Object.keys(live).length) {
+            want = live
+            if (JSON.stringify(stamps.get(id)) !== JSON.stringify(live)) {
+              stamps.set(id, live)
+              changed = true
+            }
           }
         }
-        rec ??= log.find((r) => r.at - m.created <= REQ_PAIR_SLACK_MS)
-        if (!rec || m.created - rec.at > REQ_TTL_MS) continue
-        const want: Record<string, unknown> = {}
-        if (rec.prompt) want.prompt = rec.prompt
-        if (rec.tools) want.tools = rec.tools
-        if (rec.params) want.params = rec.params
         if (!Object.keys(want).length) continue
         const d = m.data as Record<string, any>
         const have = (d.metadata?.openshare as { req?: Record<string, unknown> } | undefined)?.req
-        if (have && JSON.stringify(have) === JSON.stringify(want)) continue
-        d.metadata = { ...(d.metadata ?? {}), openshare: { ...((d.metadata?.openshare as Record<string, unknown> | undefined) ?? {}), req: want } }
-        reEnqueueMessage(m)
+        if (!have || JSON.stringify(have) !== JSON.stringify(want)) {
+          d.metadata = { ...(d.metadata ?? {}), openshare: { ...((d.metadata?.openshare as Record<string, unknown> | undefined) ?? {}), req: want } }
+          reEnqueueMessage(m)
+        }
       }
+      // the oldest stamps go past the cap (a very long session): those
+      // turns keep the stamp on their message, only not across a host
+      // re-send after a restart
+      for (const id of stamps.keys()) {
+        if (stamps.size <= DURABLE_STAMPS_MAX) break
+        stamps.delete(id)
+        changed = true
+      }
+      if (changed) markDurable(sid)
     }
   }
 
@@ -4100,10 +4603,10 @@ export function createEngine(deps: EngineDeps): Engine {
   /** a share created (or re-created) after requests were captured: the
    *  running request happened while the session had no state, and a
    *  re-share re-backfills replies that keep their stamps, so every saved
-   *  version a live record still names goes out */
+   *  version a live record or a kept stamp still names goes out */
   const deliverSavedRequests = (sid: string) => {
-    const named = new Set<string>()
-    for (const rec of reqLog.get(sid) ?? []) for (const key of [rec.prompt, rec.tools]) if (key) named.add(key)
+    loadDurable(sid)
+    const named = namedVersions(sid)
     for (const [type, state] of versioned.get(sid) ?? []) {
       for (const key of state.keys) {
         if (!named.has(key)) continue
@@ -4310,14 +4813,24 @@ export function createEngine(deps: EngineDeps): Engine {
       const pfx = `${sid}:`
       for (const k of msgIndex.keys()) if (k.startsWith(pfx)) msgIndex.delete(k)
       for (const k of tombstoned) if (k.startsWith(pfx)) tombstoned.delete(k)
+      v1LastParams.delete(sid)
       if (deleted) {
+        // a request still in flight is this session's no longer
+        for (const [nonce, hit] of v1ByNonce) {
+          if (hit.sid !== sid) continue
+          if (hit.timer) clearTimeout(hit.timer)
+          v1ByNonce.delete(nonce)
+        }
         reqLog.delete(sid)
         versioned.delete(sid)
         v1PendingSystem.delete(sid)
+        dropDurable(sid)
       }
     }
     for (const [child, parent] of childToParent) if (parent === stSid || child === stSid) childToParent.delete(child)
-    sessions.delete(st.sid)
+    // only ITS OWN seat: a share started again while this removal waited
+    // in the queue has put a new state there
+    if (sessions.get(st.sid) === st) sessions.delete(st.sid)
     try {
       chain = chain.then(async () => {
         if (!st.client) return
@@ -4352,7 +4865,7 @@ export function createEngine(deps: EngineDeps): Engine {
 
   const query = () => (deps.directory ? { directory: deps.directory } : {})
 
-  async function fetchMessages(client: ClientApi, sid: string, onPage?: (page: Message[]) => void): Promise<Message[]> {
+  async function fetchMessages(client: ClientApi, sid: string, onPage?: (page: Message[]) => void, onComplete?: () => void): Promise<Message[]> {
     if (typeof client.session.messages !== "function") return []
     // the host's paging protocol is decided by the shape of a probe answer:
     // v1 = bare array page + caller-built `before` cursor, v2 = {data,
@@ -4378,7 +4891,7 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     const probed = await fetchPage({ first: true })
     v2 = isV2Page(probed)
-    const { messages, truncated } = await walkMessagePages({
+    const { messages, truncated, complete } = await walkMessagePages({
       pageSize: PAGE_SIZE,
       maxPages: MAX_PAGES,
       isV2: v2,
@@ -4392,6 +4905,8 @@ export function createEngine(deps: EngineDeps): Engine {
     // sharing a partial history (oldest pages dropped)
     if (truncated) {
       logError(`backfill truncated at ${messages.length} messages (page cap) for ${sid.slice(0, 18)} — oldest history not shared`)
+    } else if (complete) {
+      onComplete?.()
     }
     return messages as Message[]
   }
@@ -4425,7 +4940,16 @@ export function createEngine(deps: EngineDeps): Engine {
         }
       }
     }
-    const messages = await fetchMessages(client, sid, (page) => consume(page))
+    // a stamp kept for a message the host no longer has goes with it, but
+    // only once the walk really saw every message there is (a walk that
+    // stopped early, hit the page cap, or a host without the messages
+    // API, proves nothing)
+    const messages = await fetchMessages(
+      client,
+      sid,
+      (page) => consume(page),
+      () => pruneStamps(sid),
+    )
     if (!modelSeen && sessionInfoValue?.model) {
       // hosts whose user messages carry no model (v2): label from the
       // session's own model
@@ -4577,8 +5101,13 @@ export function createEngine(deps: EngineDeps): Engine {
         return
       }
       if (st?.activated && !st.closed && t === "session.updated") {
-        // flag removed -> unshare (same path as session.deleted)
+        // flag removed -> unshare (same path as session.deleted). The state
+        // is dead from HERE, not when the queued removal runs: a flag that
+        // comes back in between must start a new share, not be answered
+        // "already sharing" and then removed from under the user
         log(`share disabled for ${sid} - removing`)
+        st.closed = true
+        st.activated = false
         chain = chain.then(() => remove(st)).catch((e) => logError("remove error", (e as Error)?.message || e))
         return
       }
@@ -4888,13 +5417,15 @@ export function createEngine(deps: EngineDeps): Engine {
         }
       },
 
-      // v1 request capture: the host runs both hooks inside one request
-      // preparation (system first, parameters after); the prompt is parked
-      // by the first and joined with the parameters by the second
+      // v1 request capture. The host prepares a request as: system hook,
+      // parameters hook, headers hook, then it posts the request. The
+      // parameters hook opens the record and the headers hook marks the
+      // request with the record's nonce; the wire observer (global fetch)
+      // answers with what was actually posted.
       "experimental.chat.system.transform": async (input, output) => {
         const sid = input?.sessionID
         if (!sid || !Array.isArray(output?.system)) return
-        const parked = { at: Date.now(), system: output.system.slice() }
+        const parked = { at: Date.now(), system: output.system.slice(), model: input.model }
         const queue = v1PendingSystem.get(sid)
         if (queue) queue.push(parked)
         else v1PendingSystem.set(sid, [parked])
@@ -4906,17 +5437,24 @@ export function createEngine(deps: EngineDeps): Engine {
       "chat.params": async (input, output) => {
         const sid = input?.sessionID
         if (!sid) return
+        const model = input.model
+        const ref = model?.providerID && model?.id ? { providerID: String(model.providerID), id: String(model.id) } : undefined
+        const agent = typeof input.agent === "string" ? input.agent : undefined
+        if (isUtilityAgent(agent)) {
+          // the host's title or compaction request: no record, and the
+          // prompt it parked must not be joined with a real request. The
+          // real request's pending marker stays: a title forked between
+          // that request's two hooks must not disarm it
+          dropUtilityPrompt(sid, agent as string, model)
+          return
+        }
         const queue = v1PendingSystem.get(sid)
         touchLru(v1PendingSystem, sid)
         // a prompt parked by a request that never reached its parameters
         // hook must not be joined with this one
-        while (queue?.length && Date.now() - queue[0].at > V1_PENDING_MAX_MS) queue.shift()
-        const pending = queue?.shift()
-        const model = input.model
-        const ref = model?.providerID && model?.id ? { providerID: String(model.providerID), id: String(model.id) } : undefined
-        noteRequest(sid, {
-          at: pending?.at,
-          system: pending?.system.join("\n"),
+        const now = Date.now()
+        while (queue?.length && now - queue[0].at > V1_PENDING_MAX_MS) queue.shift()
+        const rec = noteRequest(sid, {
           params: {
             temperature: output?.temperature,
             topP: output?.topP,
@@ -4925,12 +5463,34 @@ export function createEngine(deps: EngineDeps): Engine {
             options: { ...(output?.options ?? {}) },
           },
           model: ref,
-          agent: input.agent,
+          agent,
         })
-        if (ref) v1Tools(sid)
+        const nonce = randomBytes(8).toString("hex")
+        rec.nonce = nonce
+        v1LastParams.set(sid, { model, message: input.message, nonce })
+        const hit: V1Hit = { sid, rec, model }
+        v1ByNonce.set(nonce, hit)
+        // a request the observer never sees is finished from the hooks alone
+        hit.timer = setTimeout(() => {
+          if (v1ByNonce.delete(nonce)) v1Complete(hit, undefined)
+        }, WIRE_GRACE_MS)
+        if (typeof hit.timer === "object" && typeof hit.timer.unref === "function") hit.timer.unref()
+      },
+
+      "chat.headers": async (input, output) => {
+        const sid = input?.sessionID
+        const last = sid ? v1LastParams.get(sid) : undefined
+        if (!last || !output?.headers || typeof output.headers !== "object") return
+        // the same request's parameters hook: it got this very model and message
+        if (last.model !== input?.model || last.message !== input?.message) return
+        output.headers[WIRE_HEADER] = last.nonce
       },
 
       dispose: async () => {
+        // stamps still waiting on their debounce are written now: the
+        // process may exit inside that window
+        for (const sid of [...durableTimers.keys()]) writeDurable(sid)
+        detachWire()
         for (const st of sessions.values()) {
           if (st.completedTimer) {
             // a pending idle never got its delay: resolve now so the

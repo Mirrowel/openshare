@@ -65,20 +65,31 @@ export async function walkMessagePages(input: {
   isV2: boolean
   cursorFor: CursorEncoder
   onPage?: (page: Record<string, unknown>[]) => void
-}): Promise<{ messages: Record<string, unknown>[]; truncated: boolean; pages: number }> {
+}): Promise<{ messages: Record<string, unknown>[]; truncated: boolean; complete: boolean; pages: number }> {
   const { fetchPage, pageSize, maxPages, isV2, cursorFor, onPage } = input
   const out: Record<string, unknown>[] = []
   const seen = new Set<string>()
   let before: string | undefined
   let cursor: string | undefined
   let pages = 0
+  // the walk ended because the host has no more pages (an empty or a
+  // short page, a spent cursor), and not because something stopped it
+  let complete = false
   for (; pages < maxPages; pages++) {
     const res = await fetchPage({ before, cursor, first: pages === 0 })
     const page = readPage(res, isV2)
-    if (!page || page.messages.length === 0) break
+    // an unreadable page says nothing about what else the host holds
+    if (!page) break
+    if (page.messages.length === 0) {
+      complete = true
+      break
+    }
     out.push(...page.messages)
     onPage?.(page.messages)
-    if (page.messages.length < pageSize) break
+    if (page.messages.length < pageSize) {
+      complete = true
+      break
+    }
     let fresh = 0
     for (const raw of page.messages) {
       const id = messageID(raw)
@@ -89,7 +100,11 @@ export async function walkMessagePages(input: {
     }
     if (fresh === 0) break
     if (isV2) {
-      if (!page.next || page.next === cursor) break
+      if (!page.next) {
+        complete = true
+        break
+      }
+      if (page.next === cursor) break
       cursor = page.next
       continue
     }
@@ -102,5 +117,5 @@ export async function walkMessagePages(input: {
     if (next === before) break
     before = next
   }
-  return { messages: out, truncated: pages >= maxPages, pages }
+  return { messages: out, truncated: pages >= maxPages, complete, pages }
 }
