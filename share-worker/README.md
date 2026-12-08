@@ -445,6 +445,13 @@ logic; `worker.js` the frame chain around it):
   runs the leftover in further transactions of the same size and answers
   the frame after the last; the next write finishes anything a death
   between steps left.
+- **Payload rows.** Attachments (see Worker API) live in packed rows
+  `a:<n>` outside the `i:` namespace, located by `attAt {hash: [row,
+  writtenAt]}` on the content row; one write per attachment frame however
+  many payloads it carries. They are not part of any page, and a sweep
+  (every message body scanned, so a miscount can never delete a picture a
+  message still shows) rewrites or drops the rows of the payloads it
+  removes.
 - **Reads inside one transaction.** A page, a catch-up delta and a
   viewer's first frame are each built inside one transaction, so no sync
   lands while they are built and each parses the content row once. A
@@ -528,6 +535,42 @@ same wire protocol.
   facts); a text suffix rides as-is (assistant text is never rewritten at
   serve time, and a rewritten prefix would break its offset). Paused or
   frozen shares drop hints; a frame past 300 KB is dropped.
+- Attachments: a message too large for the item cap (1.5 MB of JSON: a
+  prompt with a few screenshots, a tool that read images) arrives with
+  its payloads moved out. Each payload is its own item
+  (`{type:"attachment", data:{id, hash, mime, name?, bytes, data}}`,
+  `data` base64, `hash` the sha256 of the bytes) sent ahead of the
+  message, which keeps `media:<hash>` references in place of the bytes.
+  `/health` and every init-ok carry `caps: {atts: true}`; the plugin
+  sends this shape only to servers that say so (any other server gets the
+  message with those payloads left out). Attachment items are never
+  clipped by the item cap, never appear in a page, the skeleton or a
+  delta, and never move the rev: they land in one packed write per frame
+  (`a:<n>` rows, at most ~6.5 MB each). A hash the share already holds
+  is not stored twice; the init-ok of an attach lists what the share
+  holds (`atts: [[hash, 1], ...]`) so a replay sends none of it again.
+  Payloads are kept for images and text; anything else (a PDF) is an
+  `omitted` note on the reference and never sent. A payload no message
+  references any more is deleted by a scan of every message body (never
+  by a running count), once it is older than
+  `ATTACHMENT_GC_GRACE_MS` (default 1 h; its message may still be
+  travelling), at most once per `ATTACHMENT_GC_EVERY_MS` (default 5 min)
+  on writes that changed a message, and at least daily otherwise; the ack
+  of a sweeping write names the dropped hashes (`attsGone`) so the plugin
+  may send them again.
+  Offline snapshots (the viewer's download, the `osh` CLI, and the
+  server route when enabled) embed the payloads their messages
+  reference, up to 24 MB of base64; past that a reference reads as not
+  available offline.
+- `GET /api/share/:id/attachment/<hash>` - one stored payload for the
+  viewer, behind the same read gate as `/data` (bearer or the share's
+  cookie). The type is decided by the bytes, never by the mime the
+  client declared: PNG/JPEG/GIF/WebP/SVG serve as images, text that
+  reads as text serves as `text/plain`, everything else is a download
+  (`application/octet-stream` + `Content-Disposition: attachment`).
+  `nosniff`, a sandbox CSP, a strong ETag (304 on `If-None-Match`); a
+  public share caches for 5 minutes, a gated one only in the browser
+  (1 h).
 - Tombstones: a sync item may carry `del: true` (`{type:"message",
   del:true, data:{id}}` / part variant) — the worker deletes the keyed
   item and broadcasts the tombstone so live viewers drop it. Message
