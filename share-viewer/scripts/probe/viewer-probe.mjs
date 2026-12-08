@@ -220,7 +220,7 @@ check("boot", async () => {
   ok("boot", g && g.n > 3, "rows render", `${g?.n} rows`)
   ok("boot", js("document.querySelector('[data-osh-vc]')?.dataset.oshVc") === "patched", "patched virtual core is the one running")
   ok("boot", /live/.test(await status()), "status live", await status())
-  ok("boot", (await navCount()) === 56, "nav lists every turn from the index", `${await navCount()}`)
+  ok("boot", (await navCount()) === 57, "nav lists every turn from the index", `${await navCount()}`)
   const firsts = (await rigLog(LIVE)).filter((l) => /budget=first/.test(l.q) && !/session=/.test(l.q))
   ok("boot", firsts.length === 1, "the first page is fetched exactly once", `${firsts.length}x`)
   ok("boot", /earlier messages/.test(await banner()), "banner names the unloaded count", await banner())
@@ -511,11 +511,11 @@ check("ws-live", async () => {
   ok("ws-live", !!grew, "the streamed assistant message arrives", `sh ${before.sh} -> ${afterAssist?.sh} sockets=${(await rigState(LIVE)).sockets} rev=${(await rigState(LIVE)).rev} log=${(await rigLog(LIVE)).map((l) => l.q.replace(/^./, "")).join(" | ")}`)
   ok("ws-live", afterAssist.top && before.top && afterAssist.top.id === before.top.id && near(afterAssist.st, before.st, 2), "the reader is not moved", `${before.top?.id}@${before.st} -> ${afterAssist.top?.id}@${afterAssist.st}`)
   await rigPost(LIVE, "/__append?role=user&text=" + encodeURIComponent("Live prompt from the rig"))
-  await waitFor(async () => (await navCount()) === 57, 6000, 200)
+  await waitFor(async () => (await navCount()) === 58, 6000, 200)
   const texts = await navTexts()
-  ok("ws-live", texts.length === 57 && /Live prompt from the rig/.test(texts.at(-1) ?? ""), "the new prompt joins the nav with its title", texts.at(-1))
+  ok("ws-live", texts.length === 58 && /Live prompt from the rig/.test(texts.at(-1) ?? ""), "the new prompt joins the nav with its title", texts.at(-1))
   await rigPost(LIVE, "/__tombstone?id=msg_live_2")
-  const gone = await waitFor(async () => (await navCount()) === 56, 6000, 200)
+  const gone = await waitFor(async () => (await navCount()) === 57, 6000, 200)
   ok("ws-live", !!gone && !(await navTexts()).some((t) => /Live prompt from the rig/.test(t)), "an undone turn leaves no phantom in the nav", `${await navCount()}`)
   ok("ws-live", (await geom())?.ov === 0, "no overlapping rows")
 })
@@ -535,14 +535,14 @@ check("catchup-live", async () => {
   await rigPost(NOWS, "/__append?role=user&text=" + encodeURIComponent("Queued prompt"))
   await sleep(6500)
   ok("catchup-live", dataHits() === before, "no periodic fetches while the socket is down", `${before} -> ${dataHits()}`)
-  ok("catchup-live", (await navCount()) === 56, "nothing arrives without a catch-up", `${await navCount()}`)
+  ok("catchup-live", (await navCount()) === 57, "nothing arrives without a catch-up", `${await navCount()}`)
   ok("catchup-live", !!js(`!!(${refreshBtn})`), "the header offers a refresh")
   js(`document.dispatchEvent(new Event("visibilitychange")); 1`)
-  const grew = await waitFor(async () => (await navCount()) === 57, 6000, 200)
+  const grew = await waitFor(async () => (await navCount()) === 58, 6000, 200)
   ok("catchup-live", !!grew, "a returning tab catches up", `${await navCount()}`)
   await rigPost(NOWS, "/__tombstone?id=msg_live_1")
   const clicked = !!js(`(() => { const b = ${refreshBtn}; if (!b) return false; b.click(); return true })()`)
-  const gone = await waitFor(async () => (await navCount()) === 56, 6000, 200)
+  const gone = await waitFor(async () => (await navCount()) === 57, 6000, 200)
   ok("catchup-live", clicked && !!gone, "the refresh button catches up", `${await navCount()}`)
 }, [NOWS])
 
@@ -834,6 +834,21 @@ const DEEP_TEXT = `(() => {
   return d ? d.getAttribute("data-tab") + "|" + deep(d).replace(/\\s+/g, " ") : ""
 })()`
 const turnInfo = () => js(DEEP_TEXT)
+/** close the request-info dialog, then open it for one message */
+const openInfo = async (messageID) => {
+  for (let i = 0; i < 8; i++) {
+    if (!js(`!!document.querySelector('[data-component="osh-turn-info"]')`)) break
+    js(`(() => {
+      const close = document.querySelector('[data-component="dialog-v2"] button[aria-label="Close"]')
+      if (close) close.click()
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      return 1
+    })()`)
+    await sleep(250)
+  }
+  js(`(() => { globalThis.__oshTurnInfo({ messageID: ${JSON.stringify(messageID)} }); return 1 })()`)
+  await sleep(600)
+}
 const clickInfoTab = (label) =>
   js(`(() => {
     const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim() === ${JSON.stringify(label)})
@@ -844,34 +859,127 @@ check("turninfo", async () => {
   await resetRig(LIVE)
   await freshPage()
   await open(base(LIVE), "", 4500)
-  const buttons = js(`document.querySelectorAll('[aria-label="Request info"]').length`)
-  if (buttons !== 1) return
-  js(`(() => { document.querySelector('[aria-label="Request info"]').click(); return 1 })()`)
-  await sleep(600)
-  js(`(() => { globalThis.__oshTurnInfo({ messageID: "msg_p45_as1" }); return 1 })()`)
-  await sleep(600)
+  // one captured button per stamped turn; every other settled turn's is
+  // muted. The footer (and so the button) shows on a turn's final text
+  // only, never on the trailing turn of a live share
+  const count = () => js(`(() => ({ captured: document.querySelectorAll('[aria-label="Request info"]').length, muted: document.querySelectorAll('[data-osh-turn-info="muted"]').length }))()`)
+  const buttons = count()
+  if (buttons.captured < 3) return
+  // a real jump to an older loaded turn mounts turns that all end unstamped
+  clickNav(41)
+  await sleep(2200)
+  const scrolled = count()
+  await openInfo("msg_p45_as1")
   const overview = turnInfo()
   ok("turninfo", overview.startsWith("overview|") && /probe\/probe-1/.test(overview) && /Variant/.test(overview) && /high/.test(overview) && /temperature/.test(overview) && /0\.7/.test(overview) && /reasoningEffort/.test(overview), "the dialog opens on the overview: model, variant, parameters", overview.slice(0, 200))
+  ok("turninfo", scrolled.muted >= 3 && scrolled.muted > buttons.muted, "a settled turn without a stamp gets a muted info button", JSON.stringify({ atOpen: buttons, scrolledUp: scrolled }))
   ok("turninfo", clickInfoTab("System prompt") === 1, "the system prompt is a secondary tab")
   const prompt = await waitFor(async () => {
     const text = turnInfo()
     return text.startsWith("prompt|") && /PROBE SYSTEM PROMPT MARKER/.test(text) ? text : false
   }, 8000, 250)
   ok("turninfo", !!prompt && /Rule 40/.test(prompt), "the system prompt tab renders the saved prompt", String(prompt).slice(0, 160))
+  // the kit pins a dialog body to overflow hidden; this one opts into scrolling
+  const body = js(`(() => { const b = document.querySelector('[data-component="osh-turn-info"] [data-slot="dialog-body"]'); const cs = getComputedStyle(b); b.scrollTop = 300; return { oy: cs.overflowY, ch: b.clientHeight, sh: b.scrollHeight, st: b.scrollTop, bar: (() => { const s = b.querySelector('.sticky'); return s ? getComputedStyle(s).position : 'none' })() } })()`)
+  ok("turninfo", body.oy === "auto" && body.sh > body.ch + 40 && body.st > 0 && body.bar === "sticky", "the dialog body scrolls under a sticky tab bar", JSON.stringify(body))
+  // the formatted view is the default: real markdown (a heading, list items, emphasis, code)
+  const formatted = js(`(() => { const d = document.querySelector('[data-component="osh-turn-info"] [data-view="formatted"]'); return d ? { h2: d.querySelectorAll('h2').length, li: d.querySelectorAll('li').length, strong: d.querySelectorAll('strong').length, code: d.querySelectorAll('code').length } : null })()`)
+  ok("turninfo", !!formatted && formatted.h2 === 1 && formatted.li === 40 && formatted.strong === 1 && formatted.code === 1, "the system prompt renders as markdown by default", JSON.stringify(formatted))
+  js(`(() => { const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim() === 'Source'); if (b) b.click(); return b ? 1 : 0 })()`)
+  const source = await waitFor(async () => {
+    const s = js(`(() => {
+      const d = document.querySelector('[data-component="osh-turn-info"]')
+      const host = d.querySelector('diffs-container')
+      const root = host && host.shadowRoot
+      if (!root) return false
+      const lines = root.querySelectorAll('[data-line]').length
+      const colored = [...root.querySelectorAll('[data-line] span')].filter((x) => /diffs-token/.test(x.getAttribute('style') || '')).length
+      return lines > 0 ? { lines, colored, formatted: !!d.querySelector('[data-view="formatted"]') } : false
+    })()`)
+    return s && s.colored > 0 ? s : false
+  }, 10000, 300)
+  ok("turninfo", !!source && source.formatted === false, "the source view is a highlighted file with line numbers", JSON.stringify(source))
+  // a wire-read request: its parameters exactly as posted
+  await openInfo("msg_p44_as1")
+  const wire = turnInfo()
+  ok("turninfo", wire.startsWith("overview|") && /model \(as posted\)/.test(wire) && /max_tokens/.test(wire) && /8000/.test(wire), "parameters read off the posted request list as posted", wire.slice(0, 220))
   ok("turninfo", clickInfoTab("Tools") === 1, "the tools are a secondary tab")
   await sleep(600)
   const tools = turnInfo()
-  ok("turninfo", tools.startsWith("tools|") && /3 tools/.test(tools) && /bash/.test(tools) && /Run a shell command/.test(tools), "the tools tab lists the saved tool set", tools.slice(0, 160))
+  ok("turninfo", tools.startsWith("tools|") && /3 tools/.test(tools) && /as posted · anthropic format/.test(tools) && /bash/.test(tools) && /Run a shell command/.test(tools), "the tools tab lists the saved tool set and where it came from", tools.slice(0, 200))
+  js(`(() => { const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim() === 'As posted'); if (b) b.click(); return b ? 1 : 0 })()`)
+  const rawView = await waitFor(async () => {
+    const text = turnInfo()
+    return text.startsWith("tools|") && /input_schema/.test(text) ? text : false
+  }, 8000, 250)
+  ok("turninfo", !!rawView, "the tool list exactly as the provider spelled it is one click away", String(rawView).slice(0, 200))
   js(`(() => { const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim().startsWith("bash")); if (b) b.click(); return b ? 1 : 0 })()`)
   const schema = await waitFor(async () => {
     const text = turnInfo()
     return text.startsWith("tools|") && /"required"/.test(text) && /"command"/.test(text) ? text : false
   }, 8000, 250)
   ok("turninfo", !!schema, "a tool expands to its JSON schema", String(schema).slice(0, 160))
+  // an item the plugin dropped for size says so instead of throwing
+  await openInfo("msg_p43_as1")
+  ok("turninfo", clickInfoTab("System prompt") === 1, "the dropped prompt's tab opens")
+  await sleep(400)
+  const dropped = turnInfo()
+  ok("turninfo", dropped.startsWith("prompt|") && /too large to share/.test(dropped), "a dropped item is reported, not rendered", dropped.slice(0, 200))
+  // a loaded turn without any stamp: the message's own facts and an explicit not captured
+  await openInfo("msg_p42_as1")
+  const muted = turnInfo()
+  ok("turninfo", muted.startsWith("overview|") && /not captured/.test(muted) && /Duration/.test(muted) && /Created/.test(muted), "an unstamped turn shows its own facts and says the request was not captured", muted.slice(0, 240))
+})
+
+// Pictures a share carries: inline, by reference (`media:<hash>`, fetched
+// from the server when shown), a read result of each kind, and a read from
+// a share made before tool attachments existed (never a fake picture).
+const MSG_ROW = (id) => `[...document.querySelectorAll('[data-row-key]')].find((e) => e.dataset.rowKey.endsWith(${JSON.stringify(`:${id}`)}) && e.dataset.rowKey.startsWith('user-message'))`
+const PART = (id) => `document.querySelector('[data-timeline-part-id=${JSON.stringify(id)}]')`
+check("attachments", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE))
+  const promptImgs = () => js(`(() => { const row = ${MSG_ROW("msg_att_user")}; if (!row) return null; return [...row.querySelectorAll('[data-slot="user-message-attachment-image"]')].map((i) => ({ src: i.src.slice(0, 12), w: i.naturalWidth, alt: i.alt })) })()`)
+  const prompt = await waitFor(async () => { const v = promptImgs(); return v && v.length === 2 && v.every((i) => i.w > 0) ? v : false }, 8000, 250)
+  ok("attachments", !!prompt && prompt.some((i) => i.src.startsWith("blob:")) && prompt.some((i) => i.src.startsWith("data:image")), "the prompt shows both pictures, decoded: the inline one and the one by reference", JSON.stringify(promptImgs()))
+  const fetched = (await rigLog(LIVE)).filter((l) => l.attachment)
+  ok("attachments", fetched.length === 1 && /^[0-9a-f]{64}$/.test(fetched[0].attachment), "the picture by reference was fetched once, by its hash", JSON.stringify(fetched))
+  // a read whose picture travels by reference: our own picture in the card
+  const opened = js(`(() => { const part = ${PART("prt_att_ref")}; const b = part && part.querySelector('[data-component="tool-trigger"]'); if (!b) return false; b.click(); return true })()`)
+  const shown = await waitFor(async () => {
+    const v = js(`(() => { const part = ${PART("prt_att_ref")}; const img = part && part.querySelector('[data-slot="osh-read-media"] [data-slot="osh-attachment-image"]'); return img && img.naturalWidth > 0 ? { src: img.src.slice(0, 5), w: img.naturalWidth } : false })()`)
+    return v || false
+  }, 8000, 250)
+  ok("attachments", opened && !!shown && shown.src === "blob:", "a picture a tool read by reference shows in its card", JSON.stringify({ opened, shown }))
+  ok("attachments", (await rigLog(LIVE)).filter((l) => l.attachment).length === 1, "and it is the picture already loaded, not a second request")
+  // a read from before attachments were carried: the status line stays
+  // text, says what happened, and is never painted as a picture
+  js(`(() => { const part = ${PART("prt_att_old")}; const b = part && part.querySelector('[data-component="tool-trigger"]'); if (b) b.click(); return !!b })()`)
+  await sleep(900)
+  const old = js(`(() => { const part = ${PART("prt_att_old")}; if (!part) return null; return { imgs: part.querySelectorAll('img').length, note: !!part.querySelector('[data-slot="osh-media-missing-note"]') } })()`)
+  ok("attachments", !!old && old.imgs === 0 && old.note, "a read with no picture in the share says so instead of a broken image", JSON.stringify(old))
+  ok("attachments", js(`[...document.images].filter((i) => /^data:image\\/png;base64,SW1hZ2U/.test(i.src)).length`) === 0, "no status line is ever turned into a picture")
+  // the other views: the prompt's pictures under its text
+  for (const view of ["reader", "casefile"]) {
+    js(`(() => { document.cookie = 'osh_settings=' + encodeURIComponent(JSON.stringify({ view: ${JSON.stringify(view)} })) + '; Path=/; Max-Age=31536000; SameSite=Lax'; return 1 })()`)
+    await freshPage()
+    await open(base(LIVE), "", 1500)
+    // a skin opens on the first turn; the pictures sit at the end
+    js(`(() => { const sc = document.querySelector('[data-transcript-scroll]'); if (sc) sc.scrollTop = sc.scrollHeight; return 1 })()`)
+    await sleep(800)
+    js(`(() => { const sc = document.querySelector('[data-transcript-scroll]'); if (sc) sc.scrollTop = sc.scrollHeight; return 1 })()`)
+    const skin = await waitFor(async () => {
+      const v = js(`(() => { const box = document.querySelector('[data-slot="osh-prompt-files"]'); if (!box) return false; const imgs = [...box.querySelectorAll('[data-slot="osh-attachment-image"]')]; return imgs.length === 2 && imgs.every((i) => i.naturalWidth > 0) ? imgs.map((i) => i.src.slice(0, 5)) : false })()`)
+      return v || false
+    }, 10000, 250)
+    ok("attachments", !!skin && skin.includes("blob:") && skin.includes("data:"), `the ${view} view shows the prompt's pictures too`, JSON.stringify(skin))
+  }
+  js(`(() => { document.cookie = 'osh_settings=; Path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT'; return 1 })()`)
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "attachments"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

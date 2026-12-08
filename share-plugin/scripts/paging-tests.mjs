@@ -23,7 +23,10 @@ import {
 } from "./suite-lib.mjs"
 
 const BACKEND = process.env.OPENSHARE_BACKEND === "bun" || process.argv.includes("bun") ? "bun" : "wrangler"
-const startBackend = (dir) => (BACKEND === "bun" ? startBunServer(dir, { port: WORKER_PORT }) : startWorker(dir))
+// a short attachment grace for P25's sweep: the defaults are an hour and
+// five minutes, which no suite waits out
+const ATT_GC = { ATTACHMENT_GC_GRACE_MS: "2000", ATTACHMENT_GC_EVERY_MS: "1000" }
+const startBackend = (dir) => (BACKEND === "bun" ? startBunServer(dir, { port: WORKER_PORT, vars: ATT_GC }) : startWorker(dir, { vars: ATT_GC }))
 
 const SUITE = BACKEND === "bun" ? "paging(bun)" : "paging"
 let passed = 0
@@ -536,6 +539,91 @@ try {
     const e = await sync13(oneGone)
     ok("P24 replaying those deletes writes nothing", e.json?.noop === true && (!wrangler || e.json?.gov?.rows === d.json?.gov?.rows), JSON.stringify(e.json))
     await req(W, "DELETE", `/api/share/${ID13}`, { body: { secret: S13 } })
+  }
+
+  // ---- P25 attachments: payloads moved out of an oversized message --------
+  {
+    const SID25 = "ses_paging_att"
+    const c = await req(W, "POST", CREATE, { token: CREATE_TOKEN, body: { sessionID: SID25 } })
+    const AID = c.json?.id ?? ""
+    const AS = c.json?.secret ?? ""
+    ok("P25 a share for a session with attachments is created", c.json?.ok === true && typeof AS === "string", JSON.stringify(c.json).slice(0, 120))
+    const { createHash } = await import("node:crypto")
+    const picture = (tag) => Buffer.from(`${tag}:` + "PNGDATA".repeat(16_000)).toString("base64") // ~86 KB, with a PNG signature
+    const pngOf = (tag) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(`${tag}:` + "PNGDATA".repeat(16_000))]).toString("base64")
+    const sha = (data) => createHash("sha256").update(Buffer.from(data, "base64")).digest("hex")
+    const attOf = (data, mime, name) => {
+      const hash = sha(data)
+      return { type: "attachment", sessionID: SID25, data: { id: `att_${hash}`, hash, mime, name, bytes: Buffer.from(data, "base64").length, data } }
+    }
+    const atts = ["shot-a", "shot-b", "shot-c"].map((t) => attOf(pngOf(t), "image/png", `${t}.png`))
+    const files = atts.map((a) => ({ mime: "image/png", source: { type: "inline" }, uri: `media:${a.data.hash}`, name: a.data.name, bytes: a.data.bytes }))
+    const post = (data) => req(W, "POST", `/api/share/${AID}/sync`, { body: { secret: AS, data } })
+    const r1 = await post([...atts, { type: "message", sessionID: SID25, data: { id: "msg_att_1", type: "user", time: { created: 1 }, text: "three screenshots", files } }])
+    ok("P25 a frame carrying payloads ahead of their message lands", r1.status === 200 && r1.json?.ok === true && r1.json.rev > 0, JSON.stringify(r1.json).slice(0, 200))
+    const url = `${W}/api/share/${AID}/attachment/${atts[1].data.hash}`
+    const got = await fetch(url)
+    const body = Buffer.from(await got.arrayBuffer())
+    ok("P25 a reference resolves to exactly the bytes it names, as a picture", got.status === 200 && got.headers.get("content-type") === "image/png" && body.equals(Buffer.from(pngOf("shot-b"), "base64")) && got.headers.get("etag") === `"${atts[1].data.hash}"` && got.headers.get("x-content-type-options") === "nosniff" && /max-age=300/.test(got.headers.get("cache-control") ?? ""), `${got.status} ${got.headers.get("content-type")} ${body.length} bytes`)
+    const again = await fetch(url, { headers: { "if-none-match": `"${atts[1].data.hash}"` } })
+    ok("P25 a cached picture revalidates without its bytes", again.status === 304, String(again.status))
+    ok("P25 an unknown hash is a 404, a malformed one too", (await fetch(`${W}/api/share/${AID}/attachment/${"0".repeat(64)}`)).status === 404 && (await fetch(`${W}/api/share/${AID}/attachment/not-a-hash`)).status === 404)
+    const whole = await req(W, "GET", `/api/share/${AID}/data`)
+    const shown = whole.json?.data?.find((i) => i.data?.id === "msg_att_1")
+    ok("P25 no read ever carries the payload itself: the page keeps the reference", whole.status === 200 && !JSON.stringify(whole.json).includes("PNGDATA") && shown?.data.files[0].uri === `media:${atts[0].data.hash}` && shown?.data.files[0].name === "shot-a.png", JSON.stringify(shown?.data.files))
+    const replay = await post(atts)
+    ok("P25 a replayed payload stores nothing", replay.json?.noop === true && replay.json.rev === r1.json.rev, JSON.stringify(replay.json).slice(0, 160))
+    const bad = await post([{ type: "attachment", sessionID: SID25, data: { id: "x", hash: "zz", mime: "a/b", data: "!!!" } }])
+    ok("P25 a malformed payload is refused", bad.status === 400, String(bad.status))
+    // a payload is served by what its bytes are, never by the mime it claims
+    const sneaky = attOf(pngOf("labelled"), "text/html", "page.html")
+    const script = attOf(Buffer.from("<html><script>alert(1)</script>").toString("base64"), "image/png", "trap.png")
+    const notes = attOf(Buffer.from("hello world\nsecond line").toString("base64"), "text/csv", "notes.csv")
+    await post([sneaky, script, notes])
+    const served = await Promise.all([sneaky, script, notes].map((a) => fetch(`${W}/api/share/${AID}/attachment/${a.data.hash}`).then(async (r) => [r.status, r.headers.get("content-type"), r.headers.get("content-disposition"), Buffer.from(await r.arrayBuffer()).toString("utf8").slice(0, 12)])))
+    ok("P25 a payload is typed by its bytes: a picture labelled HTML still serves as a picture", served[0][0] === 200 && served[0][1] === "image/png", JSON.stringify(served[0]))
+    ok("P25 anything that is neither a picture nor plain text is a download, never a page", served[1][0] === 200 && served[1][1] === "application/octet-stream" && /attachment/.test(served[1][2] ?? ""), JSON.stringify(served[1]))
+    ok("P25 text serves as plain text whatever its file calls itself", served[2][0] === 200 && served[2][1] === "text/plain; charset=utf-8" && served[2][3] === "hello world\n", JSON.stringify(served[2]))
+    // the plugin's handshake names the capability and lists what the share holds
+    const hello = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${AID}/ws?role=plugin`)
+      const timer = setTimeout(() => {
+        ws.close()
+        resolve(null)
+      }, 8000)
+      ws.onmessage = (m) => {
+        clearTimeout(timer)
+        const f = JSON.parse(m.data)
+        ws.close()
+        resolve(f)
+      }
+      ws.onerror = () => {
+        clearTimeout(timer)
+        resolve(null)
+      }
+      ws.onopen = () => ws.send(JSON.stringify({ op: "init", attach: { id: AID, secret: AS } }))
+    })
+    ok("P25 a plugin's handshake says the server resolves references and lists the payloads it holds", hello?.ok === true && hello.caps?.atts === true && Array.isArray(hello.atts) && [...atts, sneaky, script, notes].every((a) => hello.atts.some(([h]) => h === a.data.hash)), JSON.stringify({ caps: hello?.caps, atts: hello?.atts?.length, error: hello?.error }))
+    // the sweep: a payload nothing shows goes, once it is older than the
+    // grace, on a later write; a young one waits for its message
+    const late = attOf(pngOf("late"), "image/png", "late.png")
+    await new Promise((r) => setTimeout(r, 2600))
+    const sweptEarly = await post([late, { type: "message", sessionID: SID25, data: { id: "msg_att_2", type: "user", time: { created: 2 }, text: "a write that removes nothing" } }])
+    const young = await fetch(`${W}/api/share/${AID}/attachment/${late.data.hash}`)
+    const old = await fetch(`${W}/api/share/${AID}/attachment/${sneaky.data.hash}`)
+    ok("P25 a payload nothing shows is swept by a later write; a young one waits for its message", young.status === 200 && old.status === 404, `young ${young.status}, old ${old.status}`)
+    const shownStill = await fetch(`${W}/api/share/${AID}/attachment/${atts[0].data.hash}`)
+    ok("P25 the sweep never touches what a message still shows", shownStill.status === 200, String(shownStill.status))
+    const sweptMid = await req(W, "POST", `/api/share/${AID}/sync`, { body: { secret: AS, data: [{ type: "message", sessionID: SID25, del: true, data: { id: "msg_att_1" } }, { type: "message", sessionID: SID25, del: true, data: { id: "msg_att_2" } }] } })
+    await new Promise((r) => setTimeout(r, 2600))
+    const lastAck = await post([{ type: "message", sessionID: SID25, data: { id: "msg_att_3", type: "user", time: { created: 3 }, text: "the write that sweeps" } }])
+    const afterSweep = await Promise.all([...atts, late].map((a) => fetch(`${W}/api/share/${AID}/attachment/${a.data.hash}`).then((r) => r.status)))
+    ok("P25 once their message is gone the pictures go too", afterSweep.every((s) => s === 404), afterSweep.join(","))
+    const sweptNames = [sweptEarly, sweptMid, lastAck].flatMap((r) => (Array.isArray(r.json?.attsGone) ? r.json.attsGone : []))
+    ok("P25 the ack of each sweeping write names the payloads the server dropped (the plugin may send them again)", lastAck.json?.attsGone?.includes(late.data.hash) && sweptNames.sort().join() === [...atts, sneaky, script, notes, late].map((a) => a.data.hash).sort().join(), JSON.stringify({ early: sweptEarly.json?.attsGone?.length, mid: sweptMid.json?.attsGone?.length, last: lastAck.json?.attsGone?.length, want: 7 }))
+    const health = await (await fetch(`${W}/health`)).json()
+    ok("P25 the server's health says it resolves references (a plugin learns it before its handshake)", health.caps?.atts === true, JSON.stringify(health.caps))
+    await req(W, "DELETE", `/api/share/${AID}`, { body: { secret: AS } })
   }
 
   // ---- P11 cleanup ------------------------------------------------------

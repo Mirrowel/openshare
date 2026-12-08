@@ -9,7 +9,8 @@
 //   V3 delete: session.deleted removes the share
 //   V4 status seeding: activation of an idle session -> completed
 
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -35,6 +36,13 @@ const check = (label, ok, detail) => {
 }
 
 const sleepAsync = sleep
+
+/** the spool file name's hash of a server url (core.ts `h8`) */
+function h8(url) {
+  let h = 5381
+  for (let i = 0; i < url.length; i++) h = ((h << 5) + h + url.charCodeAt(i)) >>> 0
+  return h.toString(16).padStart(8, "0")
+}
 
 // --- a scripted v2 host -----------------------------------------------------------
 
@@ -510,6 +518,7 @@ try {
   const b2After = await (await httpGet(`${B2_URL}/api/share/${shareB2}/data`)).json()
   const b2HasPost = JSON.stringify(b2After).includes("post opt-out growth")
   check("M3: opted-out remote gets nothing more (share stays as-is)", !b2HasPost && b2After.rev === revB2AtOptOut, `rev ${revB2AtOptOut} -> ${b2After.rev}`)
+  if (b2HasPost || b2After.rev !== revB2AtOptOut) console.log("    bun tail:", String(bunWorker?.output?.() ?? "").split("\n").filter((l) => /sync|init|attach|POST|rev/.test(l)).slice(-12).join("\n"))
 
   await dispose2?.()
 
@@ -771,18 +780,19 @@ try {
   }, "M6: the revised reply lands", 45000)
   check("M6: a later request never claims an earlier reply", stampOf(after2b, "msg_req_2")?.prompt === req1.prompt && stampOf(after2b, "msg_req_3")?.prompt === req3.prompt,
     JSON.stringify({ reply2: stampOf(after2b, "msg_req_2")?.prompt === req1.prompt, reply3: stampOf(after2b, "msg_req_3")?.prompt === req3.prompt }))
-  // a small-model request (a title, a summary) is not captured at all: no
-  // item and no record, so the reply after it still answers the previous
-  // request (a params-only record would have claimed it without a prompt)
-  await fireRequest("You are a titling assistant. Reply with a title only.", TOOLS_1)
+  // a short prompt is a real request: a one-line agent prompt is legal,
+  // and the host's own title and compaction requests never reach this hook
+  const SHORT_PROMPT = "You are a titling assistant. Reply with a title only."
+  await fireRequest(SHORT_PROMPT, TOOLS_1)
   await addReply("msg_req_small", "a title")
   const afterSmall = await waitFor(async () => {
     const items = await shareItems6()
     return items.some((i) => i.type === "message" && i.data?.id === "msg_req_small" && i.data?.metadata?.openshare?.req) ? items : false
-  }, "M6: the reply after the small request lands stamped", 45000)
-  check("M6: a short (small-model) prompt is not captured",
-    !afterSmall.some((i) => i.type === "system_prompt" && i.data.text.includes("titling assistant")) && afterSmall.filter((i) => i.type === "system_prompt").length === 2 && stampOf(afterSmall, "msg_req_small")?.prompt === req3.prompt,
-    `prompts: ${afterSmall.filter((i) => i.type === "system_prompt").length} claimed by previous: ${stampOf(afterSmall, "msg_req_small")?.prompt === req3.prompt}`)
+  }, "M6: the reply to the short prompt lands stamped", 45000)
+  const shortItem = afterSmall.find((i) => i.type === "system_prompt" && i.data.text === SHORT_PROMPT)
+  check("M6: a short prompt is captured like any other and its reply names it",
+    !!shortItem && afterSmall.filter((i) => i.type === "system_prompt").length === 3 && stampOf(afterSmall, "msg_req_small")?.prompt === shortItem?.data.id,
+    `prompts: ${afterSmall.filter((i) => i.type === "system_prompt").length} names itself: ${stampOf(afterSmall, "msg_req_small")?.prompt === shortItem?.data.id}`)
 
   // M6b: unsharing keeps the captured requests. Sharing the session again
   // (same host process) creates a NEW share whose re-backfilled replies
@@ -802,8 +812,8 @@ try {
   const promptsB = reshard.items.filter((i) => i.type === "system_prompt")
   const stampedB = reshard.items.filter((i) => i.type === "message" && i.data?.metadata?.openshare?.req)
   check("M6b: a re-share re-delivers every saved prompt and tool set the stamps name",
-    reshard.share.id !== first6.id && promptsB.length === 2 && promptsB.some((p) => p.data.text === PROMPT_A) && promptsB.some((p) => p.data.text === PROMPT_B) && reshard.items.some((i) => i.type === "tools") &&
-      stampedB.length === 4 && stampedB.every((m) => promptsB.some((p) => p.data.id === m.data.metadata.openshare.req.prompt)),
+    reshard.share.id !== first6.id && promptsB.length === 3 && promptsB.some((p) => p.data.text === PROMPT_A) && promptsB.some((p) => p.data.text === PROMPT_B) && promptsB.some((p) => p.data.text === SHORT_PROMPT) &&
+      reshard.items.some((i) => i.type === "tools") && stampedB.length === 4 && stampedB.every((m) => promptsB.some((p) => p.data.id === m.data.metadata.openshare.req.prompt)),
     JSON.stringify({ prompts: promptsB.length, stamped: stampedB.length }))
 
   // M7: live turns read the host's newest page, not the transcript. A
@@ -906,10 +916,406 @@ try {
     viewer8.close()
     await sleepAsync(300)
   }
+
+  // M9: v1 request capture through the real v1 hooks. The host prepares a
+  // request as system hook -> parameters hook -> headers hook -> post. The
+  // record is built from what the host POSTS (tools and parameters exactly
+  // as sent), the title and compaction requests are never recorded and
+  // their parked prompts never reach a real request, and a request the
+  // plugin never sees posted falls back to the hooks and the registry.
+  // The stamps survive a plugin restart: the host re-sends old messages
+  // without plugin metadata and they keep what they were stamped with.
+  {
+    const { createEngine } = await import(distUrl("core.js"))
+    const { WIRE_HEADER } = await import(distUrl("wire-capture.js"))
+    const SID9 = "ses_v1req_0001"
+    // one model object per provider/model, as the host caches them (the
+    // hooks get the model record: `id` is the model id; messages name it
+    // `modelID`)
+    const MODEL = { providerID: "mockv1", id: "v1model" }
+    const TITLE_MODEL = { providerID: "mockv1", id: "small" }
+    const MODEL_MSG = { providerID: "mockv1", modelID: "v1model" }
+    const TITLE_PROMPT = "You are a title generator. Reply with a short title only."
+    const COMPACTION_PROMPT = "You are a compaction assistant. Summarize the conversation so far."
+    const MAIN_PROMPT = `You are a coding agent.\n<env>\n  Working directory: /mock/project\n</env>\n${rules}`
+    // a different agent's prompt: a real change (one more rule would read
+    // as drift and reuse the saved prompt)
+    const MAIN_PROMPT_2 = `You are a planning agent. ${"List every step, verify assumptions, and never edit a file. ".repeat(12)}`
+    const TOOLS9 = [
+      { name: "bash", description: "Run a command", input_schema: { type: "object", properties: { command: { type: "string" } } } },
+      { name: "exa_web_search", description: "Search the web", input_schema: { type: "object", properties: { query: { type: "string" } } } },
+    ]
+    const now9 = Date.now()
+    const store9 = { sessions: new Map(), messages: new Map(), updates: [] }
+    const info9 = { id: SID9, slug: "v1-req", projectID: "global", directory: "/mock/project", title: "v1 request capture", agent: "build", model: MODEL, version: "1.19.6", time: { created: now9 - 60000, updated: now9 }, metadata: {} }
+    store9.sessions.set(SID9, info9)
+    const pair9 = (id, role, text, t) => ({
+      info: { id, sessionID: SID9, role, ...(role === "assistant" ? { agent: "build", mode: "build", model: MODEL_MSG } : {}), time: { created: t, completed: t + 100 } },
+      parts: [{ id: `prt_${id}`, messageID: id, sessionID: SID9, type: "text", text }],
+    })
+    store9.messages.set(SID9, [pair9("msg_u0", "user", "old prompt", now9 - 50000), pair9("msg_a0", "assistant", "old reply", now9 - 49000)])
+    const client9 = {
+      session: {
+        async get({ path }) {
+          const s = store9.sessions.get(path.id)
+          if (!s) throw new Error("not found")
+          return { ...s, metadata: { ...(s.metadata ?? {}) } }
+        },
+        async update(input) {
+          store9.updates.push(input)
+          const s = store9.sessions.get(input?.path?.id ?? input?.sessionID)
+          const metadata = input?.body?.metadata ?? input?.metadata
+          if (s && metadata) s.metadata = { ...(s.metadata ?? {}), ...metadata }
+          return undefined
+        },
+        async list() {
+          return [...store9.sessions.values()]
+        },
+        // v1: a bare page, oldest first
+        async messages({ path }) {
+          return store9.messages.get(path.id) ?? []
+        },
+        async diff() {
+          return { files: [] }
+        },
+        async status() {
+          return []
+        },
+      },
+      tool: {
+        async list() {
+          return [{ id: "bash", description: "Run a command", parameters: { type: "object" } }, { id: "invalid", description: "", parameters: {} }]
+        },
+      },
+      app: {
+        async agents() {
+          return [{ name: "build", prompt: "You are build." }, { name: "title", prompt: TITLE_PROMPT, hidden: true }, { name: "compaction", prompt: COMPACTION_PROMPT, hidden: true }]
+        },
+      },
+    }
+    const realFetch = globalThis.fetch
+    const posted = []
+    // the provider endpoint: everything else keeps the real network
+    globalThis.fetch = async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input)
+      if (!url.startsWith("https://provider.test/")) return realFetch(input, init)
+      posted.push({ url, headers: init?.headers, body: init?.body })
+      return new Response("{}", { headers: { "content-type": "application/json" } })
+    }
+    const pluginDir = fileURLToPath(new URL("../dist/", import.meta.url))
+    const engineOpts = { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, urlFile: "none" }
+    let engine9 = createEngine({ client: client9, pluginDir, options: engineOpts })
+    const ev = (type, properties = {}) => ({ event: { type, properties: { sessionID: SID9, ...properties } } })
+    const shareItems9 = async () => {
+      const share = (await adminShares(WORKER_URL)).find((s) => s.sessionID === SID9)
+      if (!share) return []
+      const r = await httpGet(`${WORKER_URL}/api/share/${share.id}/data`)
+      return r.ok ? ((await r.json()).data ?? []) : []
+    }
+    const msg9 = (items, id) => items.find((i) => i.type === "message" && i.data?.id === id)?.data
+    const req9 = (items, id) => msg9(items, id)?.metadata?.openshare?.req
+    const addReply9 = async (id, text) => {
+      const m = pair9(id, "assistant", text, Date.now())
+      store9.messages.get(SID9).push(m)
+      await engine9.hooks.event(ev("message.updated", { info: m.info }))
+      await engine9.hooks.event(ev("message.part.updated", { part: m.parts[0] }))
+    }
+    const hookOut = { temperature: 0.7, topP: undefined, topK: undefined, maxOutputTokens: 8000, options: { thinking: { type: "enabled" } } }
+    /** one prepared request: prompt hook, parameters hook, headers hook, post */
+    const request9 = async (agent, model, prompt, body) => {
+      const H = engine9.hooks
+      const message = { id: "msg_u1" }
+      await H["experimental.chat.system.transform"]({ sessionID: SID9, model }, { system: [prompt] })
+      await H["chat.params"]({ sessionID: SID9, agent, model, message }, hookOut)
+      const marked = {}
+      await H["chat.headers"]({ sessionID: SID9, model, message }, { headers: marked })
+      if (body) await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: { "content-type": "application/json", ...marked }, body: JSON.stringify(body) })
+      return marked
+    }
+    try {
+      await engine9.hooks.event(ev("session.created", { info: store9.sessions.get(SID9) }))
+      const beforeFlag9 = await shareItems9()
+      check("M9: the session is dormant before its share flag", beforeFlag9.length === 0 && store9.updates.length === 0)
+      store9.sessions.set(SID9, { ...info9, metadata: { openshare: { enabled: true } } })
+      await engine9.hooks.event(ev("session.updated", { info: store9.sessions.get(SID9) }))
+      await waitFor(async () => (await shareItems9()).some((i) => i.type === "message" && i.data?.id === "msg_a0"), "M9: the session is shared and backfilled", 45000)
+
+      // The TUI marks an opt-out in the host's metadata; its event can
+      // arrive after a binding write the engine already queued (every ack
+      // schedules one). The write must keep the marker: dropping it kept
+      // the remote syncing to a server the user had left.
+      await addReply9("msg_opt_probe", "probe")
+      await waitFor(async () => (await shareItems9()).some((i) => i.type === "message" && i.data?.id === "msg_opt_probe"), "M9: a synced write lands (and schedules a binding write)", 45000)
+      const withOut = JSON.parse(JSON.stringify(store9.sessions.get(SID9).metadata))
+      withOut.openshare.servers[WORKER_URL] = { ...withOut.openshare.servers[WORKER_URL], optedOut: true }
+      store9.sessions.get(SID9).metadata = withOut
+      await sleepAsync(2600)
+      const hostEntry9 = () => store9.sessions.get(SID9).metadata?.openshare?.servers?.[WORKER_URL]
+      check("M9: a queued binding write keeps an opt-out the host recorded, with the page's id and secret", hostEntry9()?.optedOut === true && hostEntry9()?.id === withOut.openshare.servers[WORKER_URL].id && hostEntry9()?.secret === withOut.openshare.servers[WORKER_URL].secret, JSON.stringify({ ...hostEntry9(), secret: hostEntry9()?.secret ? "(kept)" : undefined }))
+      const back = JSON.parse(JSON.stringify(withOut))
+      delete back.openshare.servers[WORKER_URL].optedOut
+      store9.sessions.get(SID9).metadata = back
+
+      // the title fork parks its prompt between the main request's prompt
+      // hook and its parameters hook, and with ANOTHER model. As on the
+      // real host, the assistant message EXISTS before its request is
+      // prepared (the record lands moments after the message)
+      const H = engine9.hooks
+      const message = { id: "msg_u1" }
+      await addReply9("msg_a1", "step one")
+      await H["experimental.chat.system.transform"]({ sessionID: SID9, model: MODEL }, { system: [MAIN_PROMPT] })
+      await H["experimental.chat.system.transform"]({ sessionID: SID9, model: TITLE_MODEL }, { system: [TITLE_PROMPT] })
+      await H["chat.params"]({ sessionID: SID9, agent: "build", model: MODEL, message }, hookOut)
+      const marked = {}
+      await H["chat.headers"]({ sessionID: SID9, model: MODEL, message }, { headers: marked })
+      check("M9: the headers hook marks the request for the observer", typeof marked[WIRE_HEADER] === "string", JSON.stringify(marked))
+      const BODY1 = { model: "v1model", max_tokens: 8000, temperature: 0.7, system: [{ type: "text", text: MAIN_PROMPT }], tools: TOOLS9, messages: [{ role: "user", content: "go" }] }
+      await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: { "content-type": "application/json", ...marked }, body: JSON.stringify(BODY1) })
+      const titleMarked = {}
+      await H["chat.params"]({ sessionID: SID9, agent: "title", model: TITLE_MODEL, message }, hookOut)
+      await H["chat.headers"]({ sessionID: SID9, model: TITLE_MODEL, message }, { headers: titleMarked })
+      check("M9: the title request is never marked, and the marker never reaches the provider", Object.keys(titleMarked).length === 0 && posted.length === 1 && !JSON.stringify(posted[0].headers).toLowerCase().includes("openshare"), JSON.stringify({ titleMarked, posted: posted.map((p) => p.headers) }))
+      const items1 = await waitFor(async () => {
+        const items = await shareItems9()
+        return req9(items, "msg_a1")?.tools && req9(items, "msg_a1")?.prompt ? items : false
+      }, "M9: the reply is stamped from the posted request", 45000)
+      const prompts1 = items1.filter((i) => i.type === "system_prompt")
+      const tools1 = items1.filter((i) => i.type === "tools")
+      const req1 = req9(items1, "msg_a1")
+      check("M9: the saved prompt is the posted one; the title's prompt never became an item", prompts1.length === 1 && prompts1[0].data.text === MAIN_PROMPT && req1.prompt === prompts1[0].data.id, JSON.stringify(prompts1.map((p) => p.data.text.slice(0, 40))))
+      check("M9: the tool list is the posted one, raw and normalized, never the registry",
+        tools1.length === 1 && tools1[0].data.source === "request" && tools1[0].data.format === "anthropic" && JSON.stringify(tools1[0].data.raw) === JSON.stringify(TOOLS9) && tools1[0].data.tools.map((t) => t.name).join(",") === "bash,exa_web_search" && req1.tools === tools1[0].data.id,
+        JSON.stringify(tools1[0]?.data).slice(0, 300))
+      check("M9: the stamp's parameters are the posted ones", JSON.stringify(req1.params) === JSON.stringify({ model: "v1model", max_tokens: 8000, temperature: 0.7 }), JSON.stringify(req1.params))
+      check("M9: the reply older than capture stays unstamped", !msg9(items1, "msg_a0")?.metadata?.openshare)
+
+      // a compaction request on the SAME model object, right before the
+      // next real request: recorded nowhere, joined with nothing
+      await addReply9("msg_a2", "step two")
+      await H["experimental.chat.system.transform"]({ sessionID: SID9, model: MODEL }, { system: [COMPACTION_PROMPT] })
+      await H["chat.params"]({ sessionID: SID9, agent: "compaction", model: MODEL, message }, hookOut)
+      const marked2 = await request9("build", MODEL, MAIN_PROMPT_2, { ...BODY1, system: MAIN_PROMPT_2 })
+      check("M9: the request after a compaction is marked like any other", typeof marked2[WIRE_HEADER] === "string")
+      const items2 = await waitFor(async () => {
+        const items = await shareItems9()
+        const item = items.find((i) => i.type === "system_prompt" && i.data.text === MAIN_PROMPT_2)
+        return item && req9(items, "msg_a2")?.prompt === item.data.id ? items : false
+      }, "M9: the reply after the compaction names its own request", 45000)
+      const prompts2 = items2.filter((i) => i.type === "system_prompt")
+      check("M9: the compaction's prompt is neither saved nor joined to the request after it", prompts2.length === 2 && !prompts2.some((p) => p.data.text === COMPACTION_PROMPT) && req9(items2, "msg_a2")?.tools === req1.tools, JSON.stringify(prompts2.map((p) => p.data.text.slice(0, 40))))
+
+      // a provider with its own fetch: the post is never seen, and the
+      // record is finished from the hooks alone after its grace
+      await addReply9("msg_a3", "step three")
+      await request9("build", MODEL, MAIN_PROMPT_2, null)
+      const items3 = await waitFor(async () => {
+        const items = await shareItems9()
+        const item = items.find((i) => i.type === "tools" && i.data.source === "registry")
+        return item && req9(items, "msg_a3")?.tools === item.data.id ? items : false
+      }, "M9: an unobserved request falls back to the registry", 45000)
+      const registry = items3.find((i) => i.type === "tools" && i.data.source === "registry")
+      check("M9: the fallback names the registry without the host's placeholder tool, and the hook parameters", JSON.stringify(registry.data.tools.map((t) => t.name)) === '["bash"]' && req9(items3, "msg_a3")?.params?.maxOutputTokens === 8000 && req9(items3, "msg_a3")?.params?.temperature === 0.7, JSON.stringify(registry.data.tools.map((t) => t.name)))
+      check("M9: the earlier stamps are unchanged by the later requests", JSON.stringify(req9(items3, "msg_a1")) === JSON.stringify(req1) && req9(items3, "msg_a2")?.prompt === req9(items2, "msg_a2")?.prompt)
+
+      // the restart: a new engine, the same host, every message re-sent
+      // without plugin metadata
+      const durableFile = join(process.env.OPENSHARE_SPOOL_DIR, `requests-${SID9}.json`)
+      await waitFor(() => existsSync(durableFile), "M9: the stamp file is written", 15000)
+      const stampBefore = Object.fromEntries(["msg_a1", "msg_a2", "msg_a3"].map((id) => [id, JSON.stringify(req9(items3, id))]))
+      const countBefore = { prompts: items3.filter((i) => i.type === "system_prompt").length, tools: items3.filter((i) => i.type === "tools").length }
+      await engine9.hooks.dispose()
+      await sleepAsync(500)
+      engine9 = createEngine({ client: client9, pluginDir, options: engineOpts })
+      await engine9.hooks.event(ev("session.created", { info: store9.sessions.get(SID9) }))
+      await engine9.hooks.event(ev("session.updated", { info: store9.sessions.get(SID9) }))
+      const items4 = await waitFor(async () => {
+        const items = await shareItems9()
+        return ["msg_a1", "msg_a2", "msg_a3"].every((id) => req9(items, id)) ? items : false
+      }, "M9: the restarted plugin stamps the re-sent messages", 45000)
+      check("M9: a plugin restart keeps every stamp, item and count",
+        ["msg_a1", "msg_a2", "msg_a3"].every((id) => JSON.stringify(req9(items4, id)) === stampBefore[id]) && items4.filter((i) => i.type === "system_prompt").length === countBefore.prompts && items4.filter((i) => i.type === "tools").length === countBefore.tools,
+        JSON.stringify({ stamps: ["msg_a1", "msg_a2", "msg_a3"].map((id) => JSON.stringify(req9(items4, id)) === stampBefore[id]), prompts: items4.filter((i) => i.type === "system_prompt").length, tools: items4.filter((i) => i.type === "tools").length }))
+      check("M9: the restart stamps no message that never had a stamp", !msg9(items4, "msg_a0")?.metadata?.openshare)
+
+      // a read result too large for the item cap: the picture travels as
+      // its own item ahead of the message, and the message keeps a
+      // reference the viewer resolves by hash
+      const PIC_RAW = Buffer.alloc(1_150_000, 65)
+      const PIC_HASH = createHash("sha256").update(PIC_RAW).digest("hex")
+      const picMsg = { info: { id: "msg_a_pic", sessionID: SID9, role: "assistant", agent: "build", mode: "build", model: MODEL, time: { created: Date.now(), completed: Date.now() + 100 } }, parts: [{ id: "prt_a_pic", messageID: "msg_a_pic", sessionID: SID9, type: "tool", callID: "c_pic", name: "read", state: { status: "completed", input: { filePath: "/repo/big.png" }, output: "Image read successfully", attachments: [{ type: "file", mime: "image/png", url: `data:image/png;base64,${PIC_RAW.toString("base64")}`, filename: "big.png" }] }, time: { start: 1, end: 2 } }] }
+      store9.messages.get(SID9).push(picMsg)
+      await engine9.hooks.event(ev("message.updated", { info: picMsg.info }))
+      await engine9.hooks.event(ev("message.part.updated", { part: picMsg.parts[0] }))
+      const picItems = await waitFor(async () => {
+        const items = await shareItems9()
+        return msg9(items, "msg_a_pic")?.content?.[0]?.state?.attachments?.[0]?.url === `media:${PIC_HASH}` ? items : false
+      }, "M9: an oversized read result lands with a reference in place of its picture", 45000)
+      const page9 = await (await httpGet(`${WORKER_URL}/api/share/${(await adminShares(WORKER_URL)).find((s) => s.sessionID === SID9).id}/data`)).text()
+      const picRes = await fetch(`${WORKER_URL}/api/share/${(await adminShares(WORKER_URL)).find((s) => s.sessionID === SID9).id}/attachment/${PIC_HASH}`)
+      const picBytes = Buffer.from(await picRes.arrayBuffer())
+      const picAtt = msg9(picItems, "msg_a_pic")?.content?.[0]?.state?.attachments?.[0]
+      check("M9: the picture never rides a page, and its reference resolves to the exact bytes",
+        !page9.includes(PIC_RAW.toString("base64").slice(0, 200)) && picRes.status === 200 && picBytes.equals(PIC_RAW) && picAtt?.name === "big.png" && picAtt?.mime === "image/png",
+        `${picRes.status}, ${picBytes.length} bytes, page carries payload: ${page9.includes(PIC_RAW.toString("base64").slice(0, 200))}, attachment: ${JSON.stringify(picAtt)}`)
+      const share9b = (await adminShares(WORKER_URL)).find((s) => s.sessionID === SID9)
+      const hello9 = await new Promise((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${share9b.id}/ws?role=plugin`)
+        const timer = setTimeout(() => {
+          ws.close()
+          resolve(null)
+        }, 8000)
+        ws.onmessage = (m) => {
+          clearTimeout(timer)
+          const f = JSON.parse(m.data)
+          ws.close()
+          resolve(f)
+        }
+        ws.onerror = () => {
+          clearTimeout(timer)
+          resolve(null)
+        }
+        ws.onopen = () => ws.send(JSON.stringify({ op: "init", attach: { id: share9b.id, secret: String(store9.sessions.get(SID9)?.metadata?.openshare?.servers?.[WORKER_URL]?.secret ?? "") } }))
+      })
+      check("M9: the handshake lists the picture the share holds, so a replay never sends it again", hello9?.caps?.atts === true && hello9?.atts?.some(([h]) => h === PIC_HASH), JSON.stringify({ caps: hello9?.caps, atts: hello9?.atts?.length, error: hello9?.error }))
+
+      // the session's deletion takes the stamp file with it
+      const share9 = (await adminShares(WORKER_URL)).find((s) => s.sessionID === SID9)
+      const secret9 = store9.sessions.get(SID9)?.metadata?.openshare?.servers?.[WORKER_URL]?.secret
+      await engine9.hooks.event(ev("session.deleted"))
+      await waitFor(() => !existsSync(durableFile), "M9: the stamp file goes with the session", 15000)
+      check("M9: deleting the session removes its stamp file", !existsSync(durableFile))
+      // a plugin attaching to a share the server no longer holds gets its
+      // answer and can recreate: never a thrown handshake that times out
+      if (share9?.id && secret9) {
+        const gone = await new Promise((resolve) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${share9.id}/ws?role=plugin`)
+          const timer = setTimeout(() => {
+            ws.close()
+            resolve(undefined)
+          }, 8000)
+          ws.onmessage = (m) => {
+            clearTimeout(timer)
+            const frame = JSON.parse(m.data)
+            ws.close()
+            resolve(frame)
+          }
+          ws.onerror = () => {
+            clearTimeout(timer)
+            resolve(undefined)
+          }
+          ws.onopen = () => ws.send(JSON.stringify({ op: "init", attach: { id: share9.id, secret: String(secret9) } }))
+        })
+        await waitFor(async () => ((await adminShares(WORKER_URL)).some((s) => s.id === share9.id) ? false : true), "M9: the removed share leaves the listings", 15000)
+        check("M9: attaching to a removed share is answered, not thrown", gone?.op === "init" && gone.ok === false && /not found/.test(String(gone.error)), JSON.stringify(gone))
+      } else {
+        check("M9: attaching to a removed share is answered, not thrown", false, "no share id or secret to attach with")
+      }
+    } finally {
+      try {
+        await engine9.hooks.dispose()
+      } catch {}
+      globalThis.fetch = realFetch
+    }
+
+  {
+    // M10: share -> unshare -> share again, back to back. The removal of an
+    // unshare waits in the engine's queue; a share flag that returns
+    // before it runs must start a new share (it used to be answered
+    // "already sharing" and then removed from under the user), and a
+    // recovery file that names a share the server no longer holds must
+    // never make the plugin attach to that share again and again
+    const { createEngine } = await import(distUrl("core.js"))
+    const SID10 = "ses_reshare_0001"
+    const MODEL10 = { providerID: "mockv1", modelID: "v1model" }
+    const now10 = Date.now()
+    const sess10 = { id: SID10, slug: "reshare", projectID: "global", directory: "/mock/project", title: "re-share", agent: "build", model: MODEL10, version: "1.19.6", time: { created: now10 - 60000, updated: now10 }, metadata: {} }
+    const pair10 = (id, role, text, t) => ({ info: { id, sessionID: SID10, role, ...(role === "assistant" ? { agent: "build", mode: "build", model: MODEL10 } : {}), time: { created: t, completed: t + 100 } }, parts: [{ id: `prt_${id}`, messageID: id, sessionID: SID10, type: "text", text }] })
+    const msgs10 = [pair10("msg_r_user", "user", "hello", now10 - 5000), pair10("msg_r_as", "assistant", "hi there", now10 - 4000)]
+    const client10 = {
+      session: {
+        async get() {
+          return { ...sess10, metadata: { ...(sess10.metadata ?? {}) } }
+        },
+        async update(input) {
+          const metadata = input?.body?.metadata ?? input?.metadata
+          if (metadata) sess10.metadata = { ...(sess10.metadata ?? {}), ...metadata }
+          return undefined
+        },
+        async list() {
+          return [{ ...sess10 }]
+        },
+        async messages() {
+          return msgs10
+        },
+        async diff() {
+          return { files: [] }
+        },
+        async status() {
+          return []
+        },
+      },
+      tool: { async list() { return [] } },
+      app: { async agents() { return [] } },
+    }
+    const pluginDir10 = fileURLToPath(new URL("../dist/", import.meta.url))
+    const engine10 = createEngine({ client: client10, pluginDir: pluginDir10, options: { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, urlFile: "none" } })
+    const ev10 = (info, type = "session.updated") => ({ event: { type, properties: { sessionID: SID10, info } } })
+    const setMeta10 = (metadata) => {
+      sess10.metadata = metadata
+      return engine10.hooks.event(ev10({ ...sess10 }))
+    }
+    const binding10 = () => sess10.metadata?.openshare?.servers?.[WORKER_URL]
+    const shared10 = async (id) => {
+      const r = await httpGet(`${WORKER_URL}/api/share/${id}/data`)
+      if (!r.ok) return false
+      const items = (await r.json()).data ?? []
+      return items.some((i) => i.type === "message" && i.data?.id === "msg_r_as")
+    }
+    const waitShared10 = (notId) =>
+      waitFor(async () => {
+        const id = binding10()?.id
+        return id && id !== notId && (await shared10(id)) ? id : false
+      }, `M10: shared (${notId ? "a new share" : "first share"})`, 45000)
+    const DEAD10 = `d3ad${"0".repeat(28)}`
+    const metaFile10 = join(process.env.OPENSHARE_SPOOL_DIR, `${SID10}.${h8(WORKER_URL)}.meta.json`)
+    try {
+      await engine10.hooks.event(ev10({ ...sess10 }, "session.created"))
+      await setMeta10({ openshare: { enabled: true } })
+      const first10 = await waitShared10()
+      // the flag goes and comes back with nothing between: the removal is
+      // still waiting in the engine's queue when the flag returns
+      await Promise.all([setMeta10({}), setMeta10({ openshare: { enabled: true } })])
+      const second10 = await waitShared10(first10)
+      check("M10: a share flag that returns before the queued unshare ran starts a NEW share with the content", !!first10 && !!second10 && second10 !== first10, `${first10} -> ${second10}`)
+      await waitFor(async () => !((await httpGet(`${WORKER_URL}/api/share/${first10}/data`)).ok), "M10: the first share is removed", 20000)
+      check("M10: ...and the share it left behind is removed", true)
+      // a recovery file that names a share the server no longer holds
+      await setMeta10({})
+      await waitFor(() => !binding10(), "M10: binding cleared", 20000)
+      await sleepAsync(1500) // the removal's delayed socket close
+      writeFileSync(metaFile10, JSON.stringify({ shareId: DEAD10, secret: "gone", ackedRev: 3, sid: SID10, url: WORKER_URL }))
+      await setMeta10({ openshare: { enabled: true } })
+      const third10 = await waitShared10()
+      check("M10: a recovery file for a dead share is dropped: a fresh share is created instead of attaching to the dead one forever", !!third10 && third10 !== DEAD10 && third10 !== first10 && third10 !== second10, `${third10}`)
+      check("M10: the dead share's recovery file does not come back", !existsSync(metaFile10) || !readFileSync(metaFile10, "utf8").includes(DEAD10))
+    } finally {
+      try {
+        await engine10.hooks.dispose()
+      } catch {}
+    }
+  }
+  }
   await dispose6?.()
 } catch (error) {
   console.error("SUITE ERROR:", error.message)
   failures.push(`suite-error: ${error.message}`)
+  // the worker's own account of a failed run (errors it swallowed answer
+  // the plugin as "internal")
+  try {
+    const out = String(worker?.output?.() ?? "").split("\n")
+    const hits = out.flatMap((line, i) => (/ERROR|plugin-frame|Uncaught/.test(line) ? out.slice(i, i + 8) : []))
+    console.error([...new Set(hits)].slice(0, 40).join("\n") || out.slice(-10).join("\n"))
+  } catch {}
 } finally {
   try {
     worker?.kill()

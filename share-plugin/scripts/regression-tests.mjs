@@ -197,7 +197,10 @@ try {
   // The request-capture items are environment-dependent by nature (the
   // system prompt lists the host's skills, whose location and set differ
   // between the variants' sandboxes), so they leave the byte parity and
-  // get a shape check: one prompt, one tool set, the same names everywhere
+  // get a shape check: one prompt, one tool set, the same names everywhere.
+  // The tool set is read off the request the host really posted (the
+  // host's placeholder tool never appears in one); the registry stands in
+  // only for a request the plugin never saw
   const REQUEST_ITEMS = ["system_prompt", "tools"]
   const [standalone, pkg, pkgDir] = results.map((r) => stable({ ...r.normalized, items: r.normalized.items.filter((i) => !REQUEST_ITEMS.includes(i.type)) }))
   check("parity: package == standalone", pkg === standalone, diffSummary(standalone, pkg))
@@ -210,10 +213,16 @@ try {
       promptChars: items.find((i) => i.type === "system_prompt")?.data?.text?.length > 0,
       tools: tools.length,
       source: tools[0]?.data?.source,
+      format: tools[0]?.data?.format,
       names: tools[0]?.data?.tools?.map((t) => t.name),
     })
   })
-  check("parity: request capture in every variant (one prompt, one registry tool set, same tool names)", requestShapes.length === 3 && requestShapes.every((s) => s === requestShapes[0]) && JSON.parse(requestShapes[0]).prompts === 1 && (JSON.parse(requestShapes[0]).names ?? []).includes("bash"), requestShapes.join(" vs ").slice(0, 300))
+  const shape = requestShapes[0] ? JSON.parse(requestShapes[0]) : {}
+  check(
+    "parity: request capture in every variant, read off the posted request (one prompt, one tool set, same names)",
+    requestShapes.length === 3 && requestShapes.every((s) => s === requestShapes[0]) && shape.prompts === 1 && shape.promptChars === true && shape.tools === 1 && shape.source === "request" && Array.isArray(shape.names) && shape.names.includes("bash") && !shape.names.includes("invalid"),
+    requestShapes.join(" vs ").slice(0, 600),
+  )
 } catch (error) {
   console.error("SUITE ERROR:", error.message)
   failures.push(`suite-error: ${error.message}`)

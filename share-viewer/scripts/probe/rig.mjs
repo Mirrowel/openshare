@@ -181,6 +181,15 @@ const server = http.createServer(async (req, res) => {
   const api = p.match(/^\/api\/share\/([0-9a-f]+)\/(data|meta|auth|snapshot)$/)
   try {
     if (p === "/branding") return json(res, 200, {})
+    // one stored payload, as the backends serve it (tools/attachment-type.mjs)
+    const att = p.match(/^\/api\/share\/[0-9a-f]+\/attachment\/([0-9a-f]{64})$/)
+    if (att) {
+      st.log.push({ t: Date.now(), q: url.search, attachment: att[1] })
+      const hit = fx.attachments?.[att[1]]
+      if (!hit) return json(res, 404, { error: "no such attachment" })
+      res.writeHead(200, { "content-type": hit.mime, etag: `"${att[1]}"`, "cache-control": "no-store", "x-content-type-options": "nosniff" })
+      return res.end(Buffer.from(hit.data, "base64"))
+    }
     if (api && api[2] === "data") {
       st.log.push({ t: Date.now(), q: url.search })
       if (st.delay) await sleep(st.delay)

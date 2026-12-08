@@ -2,7 +2,7 @@
 // Pure, against an in-memory store whose transaction rolls back on a
 // throw (the contract the worker's storage.transaction() gives):
 //    node scripts/store-tests.mjs
-import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES } from "../../share-worker/store.mjs"
+import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, SEG_BYTES, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_BIN_BYTES } from "../../share-worker/store.mjs"
 import { pageBefore, pageKeys, indexKey as oldIndexKey } from "../../tools/share-index.mjs"
 
 let passed = 0
@@ -933,6 +933,53 @@ const two = () => ({ left: 2, deferred: false })
   ok("S41 a debt with nothing left to seal is cleared by one write that lands", cleared.live.sealOwed === false && s.ops - before === 1, `${s.ops - before} writes`)
   const idle = await sync(s, cleared.live, [], 3)
   ok("S41 and nothing is written after it", s.ops - before === 1 && idle.live === cleared.live, `${s.ops - before} writes in all`)
+}
+
+{
+  // attachments: packed one row per frame, located by hash, and swept only
+  // on a scan of every message body that confirms nothing shows them
+  const s = new Fake()
+  const io = countingIo(s)
+  const H = (n) => n.toString(16).padStart(64, "0")
+  const payload = (n) => ({ type: "attachment", sessionID: R, data: { id: `att_${H(n)}`, hash: H(n), mime: "image/png", name: `p${n}.png`, bytes: 750, data: "A".repeat(1000) } })
+  const frame = (ns) => new Map(ns.map((n) => [H(n), payload(n)]))
+  const T0 = 1_000_000
+  const live = newLive({ rev: 0, status: "live" })
+  const before = s.ops
+  const stored = await storeAttachments(s, live, frame([1, 2, 3]), io, T0)
+  ok("S42 one frame's payloads pack into one row", stored === 3 && s.ops - before === 1 && live.attBins.open === 1 && Object.keys(live.attAt).length === 3 && Object.keys(s.map.get("a:1").att).length === 3, `${stored} stored, ${s.ops - before} writes`)
+  const got = await readAttachment(s, live, H(2))
+  ok("S42 a hash reads back its payload", got?.d === "A".repeat(1000) && got.m === "image/png" && got.name === "p2.png" && got.w === T0 && (await readAttachment(s, live, H(99))) === null)
+  const mid = s.ops
+  ok("S42 a replay stores nothing", (await storeAttachments(s, live, frame([1, 2, 3]), io, T0 + 1)) === 0 && s.ops === mid, `${s.ops - mid} writes`)
+  ok("S42 the next frame's payloads pack into the row still open", (await storeAttachments(s, live, frame([4]), io, T0 + 2)) === 1 && s.ops - mid === 1 && Object.keys(s.map.get("a:1").att).length === 4 && live.attBins.next === 2, `${s.ops - mid} writes, ${Object.keys(s.map.get("a:1")?.att ?? {}).length} payloads`)
+  // a payload nothing fetched yet is bounded by the packing: one alone
+  // past the row budget still gets a row of its own
+  ok("S42 an oversized payload gets a row of its own and closes the open one", (await storeAttachments(s, live, new Map([[H(5), { type: "attachment", data: { hash: H(5), mime: "text/plain", data: "B".repeat(ATT_BIN_BYTES) } }]]), io, T0 + 3)) === 1 && s.map.get("a:2").att[H(5)].d.length === ATT_BIN_BYTES && live.attBins.open === 2 && live.attBins.next === 3)
+  // the message that shows two of them lands and seals into a frozen row
+  const shown = { type: "message", sessionID: R, data: { id: "msg_att_1", type: "user", time: { created: 5 }, text: "shots", files: [{ mime: "image/png", uri: `media:${H(1)}` }, { mime: "image/png", uri: `media:${H(2)}` }] } }
+  const sealedLive = forkLive((await sync(s, forkLive(live), [shown], 1, { force: true })).live)
+  const frozen = () => [...s.map].filter(([k]) => k.startsWith("m:")).map(([, v]) => JSON.stringify(v.items ?? {})).join("")
+  ok("S42 the sealed message keeps the references the scan must find", Object.keys(sealedLive.win).length === 0 && frozen().includes(`media:${H(1)}`) && frozen().includes(`media:${H(2)}`) && sealedLive.attAt[H(4)] !== undefined)
+  const g0 = s.ops
+  ok("S42 a young payload is never swept", (await gcAttachments(s, sealedLive, io, { now: T0 + 1000, grace: 3_600_000 })) === 0 && s.ops === g0 && Object.keys(sealedLive.attAt).length === 5)
+  const rowsRead = s.rowReads
+  const sweptHashes = []
+  const swept = await gcAttachments(s, sealedLive, io, { now: T0 + 2 * 3_600_000, grace: 3_600_000, gone: sweptHashes })
+  ok("S42 past the grace the payloads no message shows are swept, each row rewritten once, and the ack is told which", swept === 2 && Object.keys(sealedLive.attAt).sort().join() === [H(1), H(2)].sort().join() && Object.keys(s.map.get("a:1").att).length === 2 && !s.map.has("a:2") && (await readAttachment(s, sealedLive, H(3))) === null && sweptHashes.sort().join() === [H(3), H(4), H(5)].sort().join(), `${swept} rows, left: ${Object.keys(sealedLive.attAt).length}, gone: ${sweptHashes.length}`)
+  ok("S42 the scan read the frozen rows, and the shown pictures stay", s.rowReads > rowsRead && (await readAttachment(s, sealedLive, H(1)))?.d === "A".repeat(1000) && (await readAttachment(s, sealedLive, H(2)))?.d === "A".repeat(1000))
+  const g1 = s.ops
+  ok("S42 scans are throttled", (await gcAttachments(s, sealedLive, io, { now: T0 + 2 * 3_600_000 + 1000, grace: 3_600_000, every: 300_000 })) === 0 && s.ops === g1)
+  ok("S42 a frame that removed nothing sweeps only for the daily sweep", (await gcAttachments(s, sealedLive, io, { now: T0 + 2 * 3_600_000 + 300_000, grace: 3_600_000, every: 300_000, sweepOnly: true, sweep: 86_400_000 })) === 0)
+  // the last pictures go with their message
+  const gone = forkLive((await sync(s, sealedLive, [{ type: "message", sessionID: R, del: true, data: { id: "msg_att_1" } }], 2, {})).live)
+  const last = await gcAttachments(s, gone, io, { now: T0 + 10 * 3_600_000, grace: 3_600_000, every: 300_000 })
+  ok("S42 a deleted message's pictures are swept and their row removed", last === 1 && Object.keys(gone.attAt).length === 0 && !s.map.has("a:1"), `${last} rows, left: ${Object.keys(gone.attAt).length}`)
+  ok("S42 a share without attachments scans nothing", (await gcAttachments(s, gone, io, { now: T0 + 20 * 3_600_000 })) === 0)
+  // the reference scan the sweep and the snapshot share: every hash a
+  // message mentions, once, wherever it sits in the item
+  const refs = [...referencedHashes([shown, shown, { type: "message", data: { files: [{ uri: `media:${H(7)}` }] } }, `media:${H(8)}`])].sort().join()
+  ok("S42 the reference scan lists every hash the items mention, once", refs === [H(1), H(2), H(7), H(8)].sort().join() && referencedHashes([undefined, null]).size === 0, refs)
 }
 
 console.log(`\n[store-tests] ${passed} passed, ${failed} failed`)

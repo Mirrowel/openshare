@@ -4,8 +4,38 @@
 //
 // Wire shape: OpenShare contract v2, items as the plugin sends them. Every
 // item carries the session it belongs to at the item level.
+import { createHash } from "node:crypto"
+import { crc32, deflateSync } from "node:zlib"
 
 export const ROOT = "ses_probe_root"
+/** payloads the fixture's messages reference, by hash (the rig serves them) */
+export const attachments = {}
+
+/** a real PNG, 24x16, one flat color mixed from the tag: the browser has
+ *  to decode it (a truncated stub never loads) */
+function pngOf(tag) {
+  let seed = 7
+  for (const ch of tag) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0
+  const color = [40 + (seed % 180), 40 + ((seed >> 8) % 180), 40 + ((seed >> 16) % 180)]
+  const w = 24
+  const h = 16
+  const raw = Buffer.alloc((w * 3 + 1) * h)
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) Buffer.from(color).copy(raw, y * (w * 3 + 1) + 1 + x * 3)
+  const chunk = (type, data) => {
+    const length = Buffer.alloc(4)
+    length.writeUInt32BE(data.length)
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data])
+    const crc = Buffer.alloc(4)
+    crc.writeUInt32BE(crc32(body) >>> 0)
+    return Buffer.concat([length, body, crc])
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(w, 0)
+  ihdr.writeUInt32BE(h, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64")
+}
 
 export function idOfUser(t) {
   return `msg_p${t}_user`
@@ -118,7 +148,7 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
   // live share has no hover footer at all, by the kit's design). The
   // fixture's completion stamps sort nine prompts late, so turn t's last
   // text is completion t-9.
-  const PROBE_PROMPT = `You are the probe agent.\n<env>\n  Working directory: .\n  Today's date: Tue Dec 01 2026\n</env>\nPROBE SYSTEM PROMPT MARKER: answer with evidence, cite file paths.\n${Array.from({ length: 40 }, (_, i) => `- Rule ${i + 1}: keep the answer short and exact.`).join("\n")}`
+  const PROBE_PROMPT = `You are the probe agent.\n<env>\n  Working directory: .\n  Today's date: Tue Dec 01 2026\n</env>\nPROBE SYSTEM PROMPT MARKER: answer with evidence, cite file paths.\n\n## Probe rules\n\nKeep answers **short** and cite \`file paths\`.\n${Array.from({ length: 40 }, (_, i) => `- Rule ${i + 1}: keep the answer short and exact.`).join("\n")}`
   items.push({ type: "system_prompt", sessionID: ROOT, data: { id: "a1b2c3d4e5f6", text: PROBE_PROMPT, created: 9_000, model: { providerID: "probe", id: "probe-1" }, agent: "build" } })
   items.push({
     type: "tools",
@@ -134,11 +164,27 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
       created: 9_000,
       model: { providerID: "probe", id: "probe-1" },
       source: "request",
+      // read off the request the host posted: the list as the provider
+      // spelled it, and the format
+      format: "anthropic",
+      raw: [
+        { name: "bash", description: "Run a shell command in the project directory", input_schema: { type: "object", properties: { command: { type: "string", description: "the command" } }, required: ["command"] } },
+        { name: "read", description: "Read a file from disk", input_schema: { type: "object", properties: { path: { type: "string" }, offset: { type: "number" } } } },
+        { name: "grep", description: "Search the repository by pattern", input_schema: { type: "object", properties: { pattern: { type: "string" } } } },
+      ],
     },
   })
   const stamped = items.find((it) => it.data?.id === idOfAssistant(turns - 11, 1))
   stamped.data.model = { id: "probe-1", providerID: "probe", variant: "high" }
   stamped.data.metadata = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: { temperature: 0.7, topP: 0.9, maxOutputTokens: 8000, options: { reasoningEffort: "high" } } } } }
+  // a request read off the wire carries its parameters as posted
+  const wireStamped = items.find((it) => it.data?.id === idOfAssistant(turns - 12, 1))
+  wireStamped.data.model = { id: "probe-1", providerID: "probe" }
+  wireStamped.data.metadata = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: { model: "probe-1", max_tokens: 8000, temperature: 0.7 } } } }
+  // a saved item the plugin dropped for size keeps its id and nothing else
+  items.push({ type: "system_prompt", sessionID: ROOT, data: { id: "0d0d0d0d0d0d" }, _oshDropped: "oversize" })
+  const droppedStamped = items.find((it) => it.data?.id === idOfAssistant(turns - 13, 1))
+  droppedStamped.data.metadata = { openshare: { req: { prompt: "0d0d0d0d0d0d", params: {} } } }
 
   // an internal child (memory/dreamer style): parentID but no task call, so
   // it must never appear in the share's subagent list
@@ -176,5 +222,43 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
       }
     }
   }
-  return { items, root: ROOT, spawnTurns, bigThinkingTurn, bigChildTurn }
+  // a session that ends on a prompt with two screenshots and a read of
+  // each kind: one picture inline, one moved out to a payload item (a
+  // message too large for the item cap keeps `media:<sha256>` references;
+  // the rig serves the payload by hash), and one read from a share made
+  // before the plugin carried tool attachments (a status line only)
+  const PNG = (tag) => pngOf(tag)
+  const REF_HASH = createHash("sha256").update(Buffer.from(PNG("moved"), "base64")).digest("hex")
+  attachments[REF_HASH] = { mime: "image/png", data: PNG("moved") }
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_att_user",
+      type: "user",
+      time: { created: 70_001 },
+      text: "Two screenshots: one inline, one by reference",
+      files: [
+        { mime: "image/png", source: { type: "inline" }, name: "inline.png", data: PNG("inline") },
+        { mime: "image/png", source: { type: "inline" }, name: "moved.png", bytes: 612, uri: `media:${REF_HASH}` },
+      ],
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_att_as",
+      type: "assistant",
+      modelID: "md_probe",
+      time: { created: 70_002, completed: 70_900 },
+      content: [
+        { type: "tool", id: "prt_att_ref", name: "read", callID: "call_prt_att_ref", state: { status: "completed", input: { filePath: "shot.png" }, time: { start: 70_003, end: 70_400 }, content: [{ type: "text", text: "Image read successfully" }], attachments: [{ type: "file", mime: "image/png", url: `media:${REF_HASH}`, filename: "shot.png" }] } },
+        { type: "tool", id: "prt_att_old", name: "read", callID: "call_prt_att_old", state: { status: "completed", input: { filePath: "old.png" }, time: { start: 70_401, end: 70_800 }, content: [{ type: "text", text: "Image read successfully" }] } },
+        { type: "text", text: "The screenshots are attached above; the first was read back by reference." },
+      ],
+    },
+  })
+
+  return { items, root: ROOT, spawnTurns, bigThinkingTurn, bigChildTurn, attachments, refHash: REF_HASH }
 }

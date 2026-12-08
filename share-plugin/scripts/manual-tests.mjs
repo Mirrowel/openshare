@@ -269,31 +269,42 @@ try {
       return bindingUrlOf(b) ? b : undefined
     }, "S4: re-share binding")
     const newShareId = bindingUrlOf(reactivated).split("/").pop()
-    check("S4: re-share creates a NEW share", newShareId !== shareId && !!newShareId)
+    const reShared = newShareId !== shareId && !!newShareId
+    // on failure: the engine's own trace around the unshare that preceded it
+    const trace = () => {
+      const lines = serve2.output().split("\n").filter((l) => !/enqueue dedupe|send auth/.test(l))
+      try {
+        if (process.env.S4_TRACE) writeFileSync(process.env.S4_TRACE, serve2.output())
+      } catch {}
+      const from = lines.lastIndexOf("[openshare] share disabled")
+      return from < 0 ? lines.slice(-120).join("\n") : lines.slice(Math.max(0, from - 8), from + 90).join("\n")
+    }
+    check("S4: re-share creates a NEW share", reShared, reShared ? "" : `${newShareId} vs ${shareId}; plugin log:\n${trace()}`)
 
+    // backfill parity: the re-share carries the same content as the first
+    // share. What a message was stamped with is kept on disk per session,
+    // so the fresh host process (which never saw the request and re-sends
+    // every message without plugin metadata) re-applies the stamps and
+    // re-delivers the saved prompt and tool set they name. The backfill
+    // streams in chunks (messages, the diff, the saved request items): the
+    // share is complete once it MATCHES the first one, not merely once its
+    // messages are there
+    const REQUEST_ITEMS = ["system_prompt", "tools"]
+    const parityOf = (body) => JSON.stringify(normalizeShare(body, sandbox))
+    const a = parityOf(firstShareBody)
     const secondBody = await waitFor(async () => {
       const r = await httpGet(`${WORKER_URL}/api/share/${newShareId}/data`)
       if (!r.ok) throw new Error(`data fetch ${r.status}`)
       const parsed = await r.json()
-      const hasContent = (parsed.data ?? []).some(
-        (i) => i.type === "message" && i.data?.type === "assistant" && Array.isArray(i.data?.content) && i.data.content.length > 0,
-      )
-      return parsed.status === "completed" && hasContent ? parsed : undefined
-    }, "S4: re-share backfilled")
-
-    // backfill parity: the re-share carries the same content as the first
-    // share. Request capture is not retroactive: serve2 is a fresh host
-    // process that never saw the request, so the re-share carries no
-    // system_prompt/tools items and its parity leaves them out
-    const REQUEST_ITEMS = ["system_prompt", "tools"]
-    const parityOf = (body) => {
-      const normalized = normalizeShare(body, sandbox)
-      return JSON.stringify({ ...normalized, items: normalized.items.filter((i) => !REQUEST_ITEMS.includes(i.type)) })
-    }
-    const a = parityOf(firstShareBody)
+      return parsed.status === "completed" && parityOf(parsed) === a ? parsed : undefined
+    }, "S4: re-share backfilled (content == first share)")
     const b = parityOf(secondBody)
     check("S4: re-share content == first share content", a === b, diffSummary(a, b))
-    check("S4: request capture is not retroactive across a host restart", REQUEST_ITEMS.every((t) => secondBody.data.every((i) => i.type !== t)), `${secondBody.data.length} items`)
+    const stampsOf = (body) => JSON.stringify(body.data.filter((i) => i.type === "message" && i.data?.metadata?.openshare?.req).map((i) => [i.data.id, i.data.metadata.openshare.req]))
+    const stampsA = stampsOf(firstShareBody)
+    const stampsB = stampsOf(secondBody)
+    check("S4: request capture survives a host restart (same stamps, same items)",
+      stampsA !== "[]" && stampsA === stampsB && REQUEST_ITEMS.every((t) => secondBody.data.some((i) => i.type === t)), `${stampsA.length} chars; first stamp: ${stampsA.slice(0, 160)}`)
 
     // S7 (same serve — reuse beats a fresh spawn): per-session opts —
     // read auth rides the create frame; the share must reject anonymous

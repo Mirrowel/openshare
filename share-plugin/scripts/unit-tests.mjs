@@ -238,6 +238,16 @@ try {
   console.log(`${ok1 ? "PASS" : "FAIL"} backfill-walk: v1 250 messages (fetched=${r1.messages.length} unique=${u1} pages=${r1.pages} calls=${h1.calls()} truncated=${r1.truncated})`)
   if (!ok1) failures.push("backfill-walk: v1 full history")
 
+  // a walk reports whether it reached the end: only then may anything be
+  // dropped as "no longer on the host"
+  const okEnd = r1.complete === true
+  console.log(`${okEnd ? "PASS" : "FAIL"} backfill-walk: a walk that reached the last page reports complete`)
+  if (!okEnd) failures.push("backfill-walk: complete at the end")
+  const broken = await run({ fetchPage: async () => ({ error: "unavailable" }) }, false)
+  const okBroken = broken.messages.length === 0 && !broken.truncated && broken.complete === false
+  console.log(`${okBroken ? "PASS" : "FAIL"} backfill-walk: a host that answers nothing readable is not complete (fetched=${broken.messages.length} complete=${broken.complete})`)
+  if (!okBroken) failures.push("backfill-walk: unreadable host is not complete")
+
   // the original failure shape: with the cursor taken from the newest row
   // the same host yields 50 pages / 5,000 fetched / 149 unique
   const h1b = v1Host(1098)
@@ -653,6 +663,320 @@ try {
 } catch (e) {
   console.log("FAIL fit-item block:", String(e.message || e))
   failures.push("fit-item: block crashed")
+}
+
+// --- wire: what a v1 host posts to its model provider -----------------------
+// The request record is built from the posted body, scanned rather than
+// parsed: a conversation member can hold tens of MB of image data and must
+// cost nothing to skip.
+try {
+  const { scanWireRequest, normalizeWireTools, toolFormatOf } = await import(pathToFileURL(join(here(".."), "dist", "wire-request.js")).href)
+  const { installWireCapture, onWireRequest } = await import(pathToFileURL(join(here(".."), "dist", "wire-capture.js")).href)
+  const check = (label, ok, detail) => {
+    console.log(`${ok ? "PASS" : "FAIL"} wire: ${label}${ok || !detail ? "" : `: ${detail}`}`)
+    if (!ok) failures.push(`wire: ${label}`)
+  }
+
+  const ANTHROPIC_TOOLS = [
+    { name: "bash", description: "Run a command", input_schema: { type: "object", properties: { command: { type: "string" } } } },
+    { name: "read", description: "Read a file", input_schema: { type: "object", properties: {} } },
+  ]
+  const OPENAI_TOOLS = [{ type: "function", function: { name: "bash", description: "Run a command", parameters: { type: "object" } } }]
+  const GOOGLE_TOOLS = [{ functionDeclarations: [{ name: "bash", description: "Run a command", parameters: { type: "object" } }] }]
+  const SYSTEM = "You are a coding agent.\n<env>Working directory: /repo</env>"
+  const image = "A".repeat(3_000_000)
+  const anthropic = JSON.stringify({
+    model: "claude-x",
+    max_tokens: 8000,
+    temperature: 0.7,
+    system: [{ type: "text", text: SYSTEM }, { type: "text", text: "Be brief." }],
+    tools: ANTHROPIC_TOOLS,
+    messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: image } }, { type: "text", text: "look" }] }],
+  })
+  const openai = JSON.stringify({
+    model: "gpt-x",
+    messages: [
+      { role: "system", content: SYSTEM },
+      { role: "system", content: [{ type: "text", text: "Be brief." }] },
+      { role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } }, { type: "text", text: "look" }] },
+    ],
+    tools: OPENAI_TOOLS,
+    reasoning_effort: "high",
+    max_completion_tokens: 9000,
+    stream: true,
+  })
+  const google = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM }] },
+    tools: GOOGLE_TOOLS,
+    generationConfig: { temperature: 0.2, maxOutputTokens: 4096 },
+    contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: image } }] }],
+  })
+
+  const a = scanWireRequest(anthropic)
+  check("anthropic: the tool list is exactly as posted", JSON.stringify(a.tools) === JSON.stringify(ANTHROPIC_TOOLS) && a.toolFormat === "anthropic")
+  check("anthropic: system text blocks join, parameters and model are as posted", a.system === `${SYSTEM}\nBe brief.` && a.params.max_tokens === 8000 && a.params.temperature === 0.7 && a.model === "claude-x" && !("system" in a.params) && !("messages" in a.params), JSON.stringify(Object.keys(a.params)))
+
+  const o = scanWireRequest(openai)
+  check("openai: leading system messages are the prompt", o.system === `${SYSTEM}\nBe brief.` && o.toolFormat === "openai" && o.params.reasoning_effort === "high" && o.params.max_completion_tokens === 9000 && o.model === "gpt-x", JSON.stringify({ system: o.system?.slice(0, 40), params: Object.keys(o.params) }))
+
+  const g = scanWireRequest(google)
+  check("google: systemInstruction is the prompt", g.system === SYSTEM && g.toolFormat === "google" && g.params.generationConfig.maxOutputTokens === 4096)
+
+  const none = scanWireRequest(JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }))
+  check("a request without tools or system carries neither", none && none.tools === undefined && none.system === undefined && none.toolFormat === "unknown")
+  check("a body that is not an object answers undefined", scanWireRequest("[]") === undefined && scanWireRequest("not json") === undefined && scanWireRequest("") === undefined)
+
+  const weird = scanWireRequest('{"model":"m","messages":[{"role":"user","content":"a } [ \\" quote"}],"temperature":1}')
+  check("brackets and escaped quotes inside the conversation do not derail the scan", weird?.params.temperature === 1 && weird.model === "m", JSON.stringify(weird))
+
+  // the OpenAI Responses API: OAuth posts the prompt as top-level
+  // `instructions`, everyone else as the conversation's leading
+  // system/developer messages inside `input`
+  const RESP_TOOLS = [{ type: "function", name: "bash", description: "Run a command", parameters: { type: "object" } }]
+  const oauth = scanWireRequest(JSON.stringify({ model: "gpt-x", instructions: SYSTEM, input: [{ role: "user", content: "look" }], tools: RESP_TOOLS, reasoning: { effort: "high" }, stream: true }))
+  check("responses (oauth): `instructions` is the prompt, not a parameter", oauth?.system === SYSTEM && oauth.params.reasoning?.effort === "high" && !("instructions" in oauth.params) && !("input" in oauth.params) && oauth.toolFormat === "openai-responses" && oauth.tools?.length === 1, JSON.stringify(Object.keys(oauth?.params ?? {})))
+  const resp = scanWireRequest(JSON.stringify({ model: "gpt-x", input: [{ role: "developer", content: SYSTEM }, { role: "system", content: [{ type: "input_text", text: "Be brief." }] }, { role: "user", content: [{ type: "input_text", text: "look" }] }], tools: RESP_TOOLS }))
+  check("responses: leading system/developer messages of `input` are the prompt", resp?.system === `${SYSTEM}\nBe brief.` && !("input" in resp.params), JSON.stringify({ system: resp?.system?.slice(-20), keys: Object.keys(resp?.params ?? {}) }))
+
+  const norm = (list) => normalizeWireTools(list)
+  const na = norm(ANTHROPIC_TOOLS)
+  const no = norm(OPENAI_TOOLS)
+  const ng = norm(GOOGLE_TOOLS)
+  check(
+    "tools read the same whatever the spelling",
+    na.length === 2 && na[0].name === "bash" && na[0].description === "Run a command" && na[0].input.type === "object" &&
+      no.length === 1 && no[0].name === "bash" && no[0].description === "Run a command" && no[0].input.type === "object" &&
+      ng.length === 1 && ng[0].name === "bash" && ng[0].input.type === "object" && norm(undefined).length === 0 && toolFormatOf([]) === "unknown",
+    JSON.stringify({ na, no, ng }),
+  )
+
+  // the scan must not pay for the conversation: 3 MB of image data skipped
+  // in a small fraction of the time a full parse of it takes
+  scanWireRequest(openai)
+  JSON.parse(openai)
+  const t0 = performance.now()
+  for (let i = 0; i < 20; i++) scanWireRequest(openai)
+  const scanMs = (performance.now() - t0) / 20
+  const t1 = performance.now()
+  for (let i = 0; i < 20; i++) JSON.parse(openai)
+  const parseMs = (performance.now() - t1) / 20
+  // an absolute budget, not a ratio against JSON.parse: on a loaded runner
+// the two race and a correct scanner reads as slow
+check("scanning a 3 MB body stays well under a frame budget", scanMs < 60, `scan ${scanMs.toFixed(3)} ms vs parse ${parseMs.toFixed(3)} ms`)
+
+  // the fetch wrapper: a marked request is read and the marker never
+  // leaves; everything else is passed through untouched
+  const realFetch = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (input, init) => {
+    seen.push({ url: String(input), headers: init?.headers, body: init?.body })
+    return new Response("ok")
+  }
+  const got = []
+  // a second engine in the same process gets its own share of the bodies
+  const got2 = []
+  onWireRequest((marker, body) => got.push({ marker, body }))
+  installWireCapture()
+  installWireCapture()
+  const body = JSON.stringify({ model: "m", tools: OPENAI_TOOLS, messages: [] })
+  try {
+    await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer k", "X-OpenShare-Request": "abc123" }, body })
+    await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: new Headers({ "content-type": "application/json", "x-openshare-request": "hdr456" }), body })
+    await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: [["content-type", "application/json"], ["X-Openshare-Request", "arr789"]], body })
+    await globalThis.fetch("https://openshare.test/api/share/x/sync", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
+    await globalThis.fetch("https://provider.test/other")
+    const detach2 = onWireRequest((marker) => got2.push(marker))
+    await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: { "x-openshare-request": "second" }, body })
+    // a Request object carries its own body: the marker is still removed from what goes out, and nothing is read
+    await globalThis.fetch(new Request("https://provider.test/v1/messages", { method: "POST", headers: { "x-openshare-request": "req1" }, body }), { headers: { "x-openshare-request": "req2" } })
+    // the bodies are handed over just after each request starts
+    await new Promise((r) => setTimeout(r, 30))
+    detach2()
+    // nothing reaches an engine that is gone
+    await globalThis.fetch("https://provider.test/v1/messages", { method: "POST", headers: { "x-openshare-request": "third" }, body })
+    await new Promise((r) => setTimeout(r, 30))
+  } finally {
+    globalThis.fetch = realFetch
+    onWireRequest(undefined)
+  }
+  const headerValue = (h) => (h instanceof Headers ? h.get("x-openshare-request") ?? undefined : Array.isArray(h) ? (h.find((e) => e[0].toLowerCase() === "x-openshare-request") ?? [])[1] : Object.entries(h ?? {}).find(([k]) => k.toLowerCase() === "x-openshare-request")?.[1])
+  check("a marked request reaches the provider without the marker, its other headers intact", seen.slice(0, 3).every((s) => headerValue(s.headers) === undefined) && seen[0].headers.authorization === "Bearer k" && seen[0].headers["content-type"] === "application/json" && seen[1].headers.get("content-type") === "application/json" && seen[2].headers.length === 1, JSON.stringify(seen.slice(0, 3).map((s) => s.headers)))
+  check("each marker hands its body to every engine once", got.length === 5 && got.map((x) => x.marker).join(",") === "abc123,hdr456,arr789,second,third" && got.every((x) => x.body === body), JSON.stringify(got.map((x) => x.marker)))
+  check("an unmarked request is passed through untouched and never read", seen.length === 8 && seen[3].headers["content-type"] === "application/json" && seen[4].headers === undefined)
+  check("a second engine in the same process receives the same bodies, and only while attached", got2.join(",") === "abc123,hdr456,arr789,second", JSON.stringify(got2))
+  check("a Request object goes out without the marker and nothing of it is read", headerValue(seen[6].headers) === undefined && Object.keys(seen[6].headers).length === 0 && !got.some((x) => x.marker.startsWith("req")), JSON.stringify(seen[6].headers))
+} catch (e) {
+  console.log("FAIL wire block:", String(e.stack || e.message || e))
+  failures.push("wire: block crashed")
+}
+
+// --- attachments: payloads moved out of an oversized message ---------------
+// A message past the item cap ships its pictures as items of their own and
+// keeps `media:<sha256>` references; under the cap nothing changes.
+try {
+  const { extractAttachments, refHashes, ATTACHMENT_MAX_B64 } = await import(pathToFileURL(join(here(".."), "dist", "attachments.js")).href)
+  const { MAX_ITEM_JSON } = await import(pathToFileURL(join(here(".."), "dist", "fit-item.js")).href)
+  const { normalizeV1Message } = await import(pathToFileURL(join(here(".."), "dist", "contract.js")).href)
+  const { createHash } = await import("node:crypto")
+  const check = (label, ok, detail) => {
+    console.log(`${ok ? "PASS" : "FAIL"} atts: ${label}${ok || !detail ? "" : `: ${detail}`}`)
+    if (!ok) failures.push(`atts: ${label}`)
+  }
+  const sha = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex")
+  const b64 = (text) => Buffer.from(text, "utf8").toString("base64")
+  const file = (name, text) => ({ data: b64(text), mime: "image/png", source: { type: "inline" }, name })
+  /** a text long enough to count as a payload (tiny strings stay inline) */
+  const body = (tag) => `${tag}:`.padEnd(200, "x")
+  const user = (files, text = "look at these") => ({ type: "message", sessionID: "ses_1", data: { id: "msg_1", type: "user", time: { created: 1 }, text, files } })
+
+  // under the cap: the very same object, nothing to send beside it
+  const small = user([file("a.png", body("a"))])
+  const same = extractAttachments(small)
+  check("a message under the item cap is sent as it is", same.item === small && same.attachments.length === 0)
+
+  // ten screenshots: every one becomes an item, the message keeps references
+  const shots = Array.from({ length: 10 }, (_, i) => file(`shot-${i + 1}.png`, `picture ${i}:`.padEnd(180_000, "p")))
+  const ten = user(shots)
+  const before = JSON.stringify(ten)
+  const moved = extractAttachments(ten)
+  const refUris = moved.item.data.files.map((f) => f.uri)
+  check("ten screenshots become ten attachment items ahead of a small message", moved.attachments.length === 10 && JSON.stringify(moved.item).length < 2_000 && refUris.every((u) => /^media:[0-9a-f]{64}$/.test(u)), JSON.stringify({ items: moved.attachments.length, size: JSON.stringify(moved.item).length }))
+  check("a reference names its item's content hash, mime and size", moved.attachments.every((a, i) => moved.item.data.files[i].uri === `media:${a.data.hash}` && a.data.mime === "image/png" && a.data.name === `shot-${i + 1}.png` && a.data.bytes === Buffer.byteLength(`picture ${i}:`.padEnd(180_000, "p")) && a.type === "attachment" && a.sessionID === "ses_1" && a.data.id === `att_${a.data.hash}`))
+  check("the hash is the sha256 of the bytes, and the bytes round-trip", moved.attachments.every((a, i) => a.data.hash === sha(`picture ${i}:`.padEnd(180_000, "p")) && Buffer.from(a.data.data, "base64").toString("utf8") === `picture ${i}:`.padEnd(180_000, "p")))
+  check("the source message is never mutated", JSON.stringify(ten) === before)
+  check("the references of an item list its hashes", JSON.stringify(refHashes(moved.item)) === JSON.stringify(moved.attachments.map((a) => a.data.hash)))
+
+  // the same picture twice: one item, two references
+  const twice = extractAttachments(user([file("one.png", body("same")), file("two.png", body("same")), file("three.png", body("other")), ...Array.from({ length: 8 }, (_, i) => file(`f${i}.png`, body(`filler ${i}`).padEnd(180_000, "q")))]))
+  check("a picture sent twice is one item", twice.attachments.length === 10 && twice.item.data.files[0].uri === twice.item.data.files[1].uri, `${twice.attachments.length}`)
+
+  // a text file is kept, a PDF stays a placeholder, a huge picture is left out
+  const PDF = "%PDF-1.4" + ".".repeat(200)
+  const mixed = extractAttachments(
+    user([
+      { data: b64(body("notes")), mime: "text/plain", source: { type: "inline" }, name: "notes.txt" },
+      { data: b64(PDF), mime: "application/pdf", source: { type: "inline" }, name: "paper.pdf" },
+      { data: "A".repeat(ATTACHMENT_MAX_B64 + 10), mime: "image/png", source: { type: "inline" }, name: "huge.png" },
+      { data: b64(body("{a:1}")), mime: "application/vnd.api+json", source: { type: "inline" }, name: "api.json" },
+    ]),
+  )
+  const kinds = mixed.item.data.files.map((f) => (f.uri ? "ref" : f.omitted))
+  check("text is kept, a PDF and an oversized picture are noted and not sent", JSON.stringify(kinds) === JSON.stringify(["ref", "not-included", "over-limit", "ref"]) && mixed.attachments.map((a) => a.data.mime).join(",") === "text/plain,application/vnd.api+json" && mixed.item.data.files[1].bytes === Buffer.byteLength(PDF), JSON.stringify(kinds))
+
+  // a v1 read result: the pictures are in state.attachments
+  const READ = "read:" + "PNGDATA".repeat(75_000) // ~525 KB, three of them past the cap
+  const read = {
+    type: "message",
+    sessionID: "ses_1",
+    data: {
+      id: "msg_2",
+      type: "assistant",
+      content: [
+        {
+          type: "tool",
+          id: "prt_1",
+          name: "read",
+          state: { status: "completed", input: { filePath: "/repo/a.png" }, content: [{ type: "text", text: "Image read successfully" }], attachments: ["a.png", "a-copy.png", "c.png"].map((name, i) => ({ type: "file", mime: "image/png", url: `data:image/png;base64,${b64(i === 2 ? READ + "!" : READ)}`, filename: name })) },
+        },
+      ],
+    },
+  }
+  const readMoved = extractAttachments(read)
+  const readAtts = readMoved.item.data.content[0].state.attachments
+  check("pictures a tool read move out the same way", readMoved.attachments.length === 2 && readAtts[0].url === `media:${sha(READ)}` && readAtts[1].url === readAtts[0].url && readAtts[2].url === `media:${sha(READ + "!")}` && readAtts.every((a) => a.filename && a.type === "file" && a.mime === "image/png"), JSON.stringify(readMoved.attachments.map((a) => a.data.name)))
+
+  // a v2 file content block
+  const JPG = "JPG".repeat(200_000) // ~600 KB each, three of them past the cap
+  const v2 = {
+    type: "message",
+    sessionID: "ses_1",
+    data: { id: "msg_3", type: "assistant", content: [{ type: "tool", id: "prt_2", name: "read", state: { status: "completed", input: {}, content: [...["b.jpg", "c.jpg", "d.jpg"].map((name, i) => ({ type: "file", uri: `data:image/jpeg;base64,${b64(JPG + "!".repeat(i + 1))}`, mime: "image/jpeg", name })), { type: "text", text: "read" }] } }] },
+  }
+  const v2Moved = extractAttachments(v2)
+  const blocks = v2Moved.item.data.content[0].state.content
+  check("a v2 file block keeps its reference in the same field", v2Moved.attachments.length === 3 && v2Moved.attachments.every((a, i) => a.data.mime === "image/jpeg" && a.data.name === `${"bcd"[i]}.jpg` && blocks[i].uri === `media:${a.data.hash}`) && blocks[3].type === "text", JSON.stringify(blocks.map((b) => b.type)))
+
+  // a data URL that is not base64: decoded, then stored as base64
+  const plain = extractAttachments(user([{ data: "", url: "data:text/plain;charset=utf-8,hello%20world%0A", mime: "text/plain", source: { type: "uri", uri: "data:text/plain;charset=utf-8,hello%20world%0A" }, name: "note.txt" }, ...Array.from({ length: 8 }, (_, i) => file(`f${i}.png`, `filler ${i}:`.padEnd(180_000, "q")))]))
+  const note = plain.attachments.find((a) => a.data.mime === "text/plain")
+  check("a percent-encoded data URL is stored decoded", !!note && Buffer.from(note.data.data, "base64").toString("utf8") === "hello world\n" && note.data.hash === sha("hello world\n"))
+
+  // the plugin's v1 normalizer carries a read result's files
+  const normalized = normalizeV1Message({ id: "msg_9", sessionID: "ses_1", role: "assistant", time: { created: 2 } }, [
+    { id: "prt_9", type: "tool", callID: "c1", name: "read", state: { status: "completed", input: { filePath: "/repo/a.png" }, output: "Image read successfully", attachments: [{ type: "file", mime: "image/png", url: "data:image/png;base64,iVBORw0KGgo=" }] }, time: { start: 1, end: 2 } },
+  ])
+  const normTool = normalized.message.content.find((c) => c.type === "tool")
+  check("a v1 read result's picture survives the v1 -> v2 conversion", JSON.stringify(normTool.state.attachments) === JSON.stringify([{ type: "file", mime: "image/png", url: "data:image/png;base64,iVBORw0KGgo=" }]) && normTool.state.content[0].text === "Image read successfully", JSON.stringify(normTool.state))
+
+  // nothing else moves: other item types and tombstones are left alone
+  const other = { type: "session", sessionID: "ses_1", data: { id: "ses_1", x: "A".repeat(MAX_ITEM_JSON + 10) } }
+  const gone = { type: "message", del: true, sessionID: "ses_1", data: { id: "msg_x" } }
+  check("other items and tombstones are never touched", extractAttachments(other).item === other && extractAttachments(gone).item === gone)
+
+  // a server that cannot resolve references gets the message WITHOUT the
+  // payloads that overflowed it: whole, never half a picture
+  const { stripAttachments } = await import(pathToFileURL(join(here(".."), "dist", "attachments.js")).href)
+  const checkStrip = (label, ok2, detail) => {
+    console.log(`${ok2 ? "PASS" : "FAIL"} atts: ${label}${ok2 || !detail ? "" : `: ${detail}`}`)
+    if (!ok2) failures.push(`atts: ${label}`)
+  }
+  const BIG = "B".repeat(1_600_000)
+  const over = { type: "message", sessionID: "ses_1", data: { id: "msg_big", type: "assistant", content: [
+    { type: "tool", id: "p1", name: "read", state: { status: "completed", input: {}, content: [{ type: "text", text: "Image read successfully" }], attachments: [{ type: "file", mime: "image/png", url: `data:image/png;base64,${BIG}`, filename: "a.png" }] } },
+    { type: "text", text: "done" },
+  ] } }
+  const overBefore = JSON.stringify(over)
+  const stripped = stripAttachments(over)
+  const stripTool = stripped.data.content[0]
+  checkStrip("an oversized message for an older server loses its payloads whole, and keeps its text and tool calls", stripped !== over && stripTool.state.attachments === undefined && stripTool.state.content[0].text === "Image read successfully" && /omitted/.test(stripTool.state.content[1].text) && stripped.data.content[1].text === "done" && JSON.stringify(stripped).length < 2000, `${JSON.stringify(stripped).length} chars`)
+  checkStrip("the source message is never mutated by the strip", JSON.stringify(over) === overBefore)
+  const overPrompt = { type: "message", sessionID: "ses_1", data: { id: "msg_big_u", type: "user", time: { created: 1 }, text: "ten shots", files: shots.map((f, i) => ({ ...f, data: BIG })) } }
+  const strippedPrompt = stripAttachments(overPrompt)
+  checkStrip("a prompt's own files become cards by name", strippedPrompt.data.files.length === 10 && strippedPrompt.data.files.every((f, i) => f.name === `shot-${i + 1}.png` && f.data === undefined && f.mime === "application/octet-stream" && f.omitted === "too-large") && strippedPrompt.data.text === "ten shots")
+  checkStrip("a message under the cap, or one without payloads to take, is returned as it is", stripAttachments(small) === small && stripAttachments(other) === other)
+
+  // a payload larger than the item cap rides its own frames UNCLIPPED: the
+  // chunker fits ordinary items to the cap, a payload is bounded by its own
+  const { chunkedFrames } = await import(pathToFileURL(join(here(".."), "dist", "sync-frames.js")).href)
+  const { ATT_FRAME_BYTES, ATT_FRAME_ITEMS } = await import(pathToFileURL(join(here(".."), "dist", "attachments.js")).href)
+  const payloadBig = { ...moved.attachments[0], data: { ...moved.attachments[0].data, data: "A".repeat(1_600_000) } }
+  const frames = chunkedFrames([payloadBig, moved.item, { type: "message", sessionID: "ses_1", data: { id: "m9" } }], ATT_FRAME_ITEMS, ATT_FRAME_BYTES)
+  check("a payload past the item cap is sent whole, in a frame of its own budget", frames.length === 1 && frames[0].items[0] === payloadBig && frames[0].json.includes(payloadBig.data.data) && frames[0].json.length <= ATT_FRAME_BYTES + 2 && JSON.parse(frames[0].json)[2].data.id === "m9", `${frames.length} frames, ${frames[0]?.json.length} chars`)
+  const hashN = (n) => n.toString(16).padStart(64, "0")
+  const manyFrames = chunkedFrames(Array.from({ length: 6 }, (_, i) => ({ ...payloadBig, data: { ...payloadBig.data, hash: hashN(i), data: (i % 2 ? "A" : "B").repeat(1_600_000) } })), ATT_FRAME_ITEMS, ATT_FRAME_BYTES)
+  check("payloads pack into frames by the byte budget, four big ones to a frame", manyFrames.length === 2 && manyFrames[0].items.length === 4 && manyFrames[1].items.length === 2, manyFrames.map((f) => f.items.length).join("+"))
+
+  // the frames one server takes for a set of items: payloads as items
+  // ahead of their message for one that resolves references, the message
+  // with those payloads left out for any other
+  const { attachmentChunks, withoutKnown } = await import(pathToFileURL(join(here(".."), "dist", "sync-frames.js")).href)
+  const BIGPIC = (tag) => b64(`${tag}:`.padEnd(700_000, "x"))
+  const bigMsg = { type: "message", sessionID: "ses_1", data: { id: "msg_shots", type: "user", time: { created: 1 }, text: "three big screenshots", files: ["a", "b", "c"].map((t) => ({ data: BIGPIC(t), mime: "image/png", source: { type: "inline" }, name: `${t}.png` })) } }
+  const bigHashes = ["a", "b", "c"].map((t) => sha(`${t}:`.padEnd(700_000, "x")))
+  const withRefs = attachmentChunks([bigMsg, small], true)
+  const refItems = withRefs.flatMap((f) => f.items)
+  const attIdx = refItems.map((it, i) => (it?.type === "attachment" ? i : -1)).filter((i) => i >= 0)
+  const msgIdx = refItems.findIndex((it) => it?.type === "message" && it?.data?.id === "msg_shots")
+  check("a server that resolves references gets the payloads as items ahead of the message, which keeps references", attIdx.length === 3 && Math.max(...attIdx) < msgIdx && attIdx.map((i) => refItems[i]?.data?.hash).join() === bigHashes.join() && refItems[msgIdx].data.files.map((f) => f.uri).join() === bigHashes.map((h) => `media:${h}`).join() && JSON.stringify(refItems[msgIdx]).length < 2000 && withRefs.every((f) => f.json.length <= ATT_FRAME_BYTES + 2) && refItems.at(-1) === small, `${attIdx.length} payloads, message ${JSON.stringify(refItems[msgIdx]).length} chars, ${withRefs.length} frames`)
+  const shapes = attachmentChunks([bigMsg], true)
+  const known = withoutKnown(new Set([bigHashes[1]]), shapes).flatMap((f) => f.items)
+  check("a payload the server already holds is left out; the message still references it", known.filter((it) => it?.type === "attachment").length === 2 && !known.some((it) => it?.data?.hash === bigHashes[1]) && known.at(-1).data.files[1].uri === `media:${bigHashes[1]}`)
+  const fresh = withoutKnown(new Set(), shapes).flatMap((f) => f.items)
+  check("what one server already holds is settled per server: a second one still gets every payload", fresh.filter((it) => it?.type === "attachment").length === 3 && JSON.parse(shapes[0].json).length === 4, `${fresh.length} items`)
+  const plainChunks = attachmentChunks([bigMsg], false).flatMap((f) => f.items)
+  const plainMsg = plainChunks[0]
+  check("any other server gets the message with the payloads left out whole", !plainChunks.some((it) => it?.type === "attachment") && plainMsg.data.files.length === 3 && plainMsg.data.files.every((f) => f.data === undefined && f.omitted === "too-large") && JSON.stringify(plainChunks).length < 2000, `${JSON.stringify(plainChunks).length} chars`)
+  check("items under the cap travel as they are, whatever the server", attachmentChunks([small], true)[0].items[0] === small && attachmentChunks([small], false)[0].items[0] === small && attachmentChunks([], true).length === 0)
+
+  // how a stored payload is served (tools/attachment-type.mjs): by what
+  // its bytes are, never by the mime it claims
+  const { attachmentType } = await import(pathToFileURL(join(here("../.."), "tools", "attachment-type.mjs")).href)
+  const bytes = (text) => new TextEncoder().encode(text)
+  check("a picture is typed by its signature, a plain XML or text file by its content, anything else is a download", attachmentType(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13])) === "image/png" && attachmentType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])) === "image/jpeg" && attachmentType(bytes("hello world\nsecond line")) === "text/plain; charset=utf-8" && attachmentType(bytes("<?xml version=\"1.0\"?><rss><channel/></rss>")) === "text/plain; charset=utf-8", "")
+  check("an SVG serves as one (under a sandbox), HTML and binaries are downloads", attachmentType(bytes("<?xml version=\"1.0\"?>\n<!-- made -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>")) === "image/svg+xml" && attachmentType(bytes("<!doctype html><html><script>alert(1)</script></html>")) === null && attachmentType(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0, 0xff, 0xfe, 1, 2, 3])) === null && attachmentType(new Uint8Array(0)) === null)
+} catch (e) {
+  console.log("FAIL atts block:", String(e.stack || e.message || e))
+  failures.push("atts: block crashed")
 }
 
 if (checks === 0) failures.push("no checks ran")
