@@ -39,7 +39,10 @@ export type FileDiffInfo = Record<string, any>
 export type SystemPromptItem = { id: string; text: string; created?: number; model?: { providerID?: string; id?: string }; agent?: string }
 
 /** the tool set a request carried, exactly as the host gave it; `source`
- *  "registry" marks v1's stand-in (the model's tool registry list) */
+ *  "registry" marks v1's stand-in (the model's tool registry list, used
+ *  when the request the host posted was not observed). A set read off the
+ *  posted request also keeps the list as the provider spelled it (`raw`,
+ *  by `format`); `tools` is the common shape the viewer lists. */
 export type ToolsItem = {
   id: string
   tools: Array<{ name: string; description: string; input: unknown }>
@@ -47,6 +50,9 @@ export type ToolsItem = {
   created?: number
   model?: { providerID?: string; id?: string }
   source?: "request" | "registry"
+  raw?: unknown[]
+  format?: string
+  agent?: string
 }
 
 /** the request an assistant message answered (metadata.openshare.req):
@@ -218,6 +224,28 @@ export function fold(
         })
         if (mapped) list[i] = { ...m, content: nextContent }
       }
+    }
+  }
+
+  // A v2 host's read result carries the file it read as a file content
+  // block; every renderer shows a tool's files from state.attachments, so
+  // the blocks are copied there. COPIES, like the map above: the message
+  // objects are the store's item bodies.
+  for (const [sid, list] of Object.entries(result.message)) {
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i] as Record<string, any>
+      if (!Array.isArray(m?.content)) continue
+      let copied = false
+      const nextContent = m.content.map((part) => {
+        const state = part?.state
+        if (part?.type !== "tool" || !state || !Array.isArray(state.content)) return part
+        const files = state.content.filter((block: any) => block?.type === "file" && typeof block?.uri === "string")
+        if (!files.length) return part
+        copied = true
+        const attachments = files.map((block: any) => ({ type: "file", mime: String(block.mime ?? "application/octet-stream"), url: block.uri, ...(typeof block.name === "string" ? { name: block.name } : {}) }))
+        return { ...part, state: { ...state, attachments: [...attachments, ...(Array.isArray(state.attachments) ? state.attachments : [])] } }
+      })
+      if (copied) list[i] = { ...m, content: nextContent }
     }
   }
 

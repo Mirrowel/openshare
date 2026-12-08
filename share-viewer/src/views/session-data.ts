@@ -4,6 +4,7 @@
 import { type Accessor } from "solid-js"
 import type { RequestStamp, ShareData } from "../fold"
 import { visibleMessages } from "../fold"
+import { attachedFiles, type PromptFile } from "../media"
 
 export type AnyPart = { type: string; text?: string; name?: string; state?: any; [k: string]: any }
 
@@ -39,8 +40,9 @@ export type SessionSection = {
    *  the index's short excerpt. Never rendered as the prompt itself. */
   preview?: string
   /** every consecutive user prompt in this turn (>= 1; parallel prompts
-   *  fired together are ONE turn for counting, leader first) */
-  prompts: { id: string; text: string }[]
+   *  fired together are ONE turn for counting, leader first), each with
+   *  the files the prompt carried (inline or by reference) */
+  prompts: { id: string; text: string; files?: PromptFile[] }[]
   model?: { providerID?: string; id?: string }
   tools: ToolEntry[]
   reasoning: ReasoningEntry[]
@@ -53,9 +55,12 @@ export type SessionSection = {
   mode?: string
   at?: number
   /** the turn's first assistant message and its request stamp (the
-   *  plugin's request capture): the meta line's info button opens them */
+   *  plugin's request capture): the meta line's info button opens them.
+   *  `settled` is false while any of the turn's assistant messages is
+   *  still open (the button waits for the turn to end) */
   assistantMessageID?: string
   request?: RequestStamp
+  settled?: boolean
 }
 
 /** Sections of a session in timeline order. `data` may be the document or
@@ -93,7 +98,7 @@ function buildSessionSections(doc: ShareData, sessionID: string): SessionSection
       // src/turns.ts buildTurns (the timeline's grouping) - keep the
       // two in step
       if (current && prevWasUser) {
-        current.prompts.push({ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" })
+        current.prompts.push({ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "", files: attachedFiles(m.files) })
         prevWasUser = true
         continue
       }
@@ -102,7 +107,7 @@ function buildSessionSections(doc: ShareData, sessionID: string): SessionSection
         index: out.length,
         prompt: typeof m.text === "string" ? m.text.trim() : "",
         preview: typeof m._oshPreview === "string" ? m._oshPreview : undefined,
-        prompts: [{ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "" }],
+        prompts: [{ id: m.id, text: typeof m.text === "string" ? m.text.trim() : "", files: attachedFiles(m.files) }],
         model: m.metadata?.model,
         tools: [],
         reasoning: [],
@@ -128,6 +133,7 @@ function buildSessionSections(doc: ShareData, sessionID: string): SessionSection
       current.assistantMessageID = m.id
       current.request = (m.metadata?.openshare as { req?: RequestStamp } | undefined)?.req
     }
+    current.settled = (current.settled ?? true) && !!(m.time?.completed || m.finish || m.error)
     // per-message ordinals for text/reasoning: the kit's projection
     // synthesizes part ids as `${message.id}:${type}:${ordinal}` for
     // non-tool content (projection.ts contentEntries) - the search

@@ -17,6 +17,7 @@ import { createStore } from "solid-js/store"
 import { sessionStatusFor, type ShareData } from "./fold"
 import { buildTimelineDetail } from "./timeline-detail"
 import type { OshSettings } from "./settings"
+import { mediaProps } from "./media"
 
 export function GalleryTimeline(props: {
   messages: unknown[]
@@ -27,6 +28,7 @@ export function GalleryTimeline(props: {
   const d = () => props.data
   return (
     <DataProvider
+      {...mediaProps()}
       data={{
         session: (d()?.session ?? []) as never,
         session_status: Object.fromEntries((d()?.session ?? []).map((s) => [s.id, sessionStatusFor(d()?.status ?? "live", d()!, s.id)])),

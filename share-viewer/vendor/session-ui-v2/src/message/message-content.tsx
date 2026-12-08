@@ -1293,16 +1293,23 @@ export function AssistantTextContent(props: {
             <MetaItems items={meta()} slot="text-part" />
           </span>
         </Show>
-        {(props.message as any).metadata?.openshare?.req ? (
-          <MessageActionButton
-            icon="info"
-            size="small"
-            label="Request info"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}
-            aria-label="Request info"
-          />
-        ) : null}
+        {(() => {
+          // a settled turn opens its request info whether or not the plugin captured the request
+          const infoMessage = props.message as any
+          const captured = !!infoMessage.metadata?.openshare?.req
+          return !captured && !infoMessage.time?.completed && !infoMessage.finish && !infoMessage.error ? null : (
+            <span data-osh-turn-info={captured ? "captured" : "muted"}>
+              <MessageActionButton
+                icon="info"
+                size="small"
+                label={captured ? "Request info" : "Request info (not captured)"}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}
+                aria-label={captured ? "Request info" : "Request info (not captured)"}
+              />
+            </span>
+          )
+        })()}
       </div>
     )
   }

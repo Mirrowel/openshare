@@ -224,7 +224,7 @@ idempotently or throws "upstream drifted". Files are under
 
 ### Misc
 
-- **message-content.tsx - request-info footer button**: `MessageActionButton`'s icon union gains `"info"`, and `copyFooter()` appends an info button when the assistant message carries the plugin's request stamp (`metadata.openshare.req`). It opens the viewer's dialog through the `globalThis.__oshTurnInfo` bridge (vendored code must not import `src/`). Turns without a stamp render no button; the active turn of a live share has no hover footer by upstream design (`workingTurn`), so no button there either.
+- **message-content.tsx - request-info footer button**: `MessageActionButton`'s icon union gains `"info"`, and `copyFooter()` appends an info button after the footer of every SETTLED assistant message: `data-osh-turn-info="captured"` when it carries the plugin's request stamp (`metadata.openshare.req`), `"muted"` when not (the dialog then shows the message's own facts and says the request was not captured). A message still open (no `time.completed`, `finish` or `error`) renders no button. It opens the viewer's dialog through the `globalThis.__oshTurnInfo` bridge (vendored code must not import `src/`). The active turn of a live share has no hover footer by upstream design (`workingTurn`), so no button there either.
 - **ui.tool.todos locale key** is merged in the viewer's own dictionary
   (src/entry.tsx), not forked — recorded here because the report is an
   upstream bug we carry a workaround for.

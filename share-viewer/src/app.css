@@ -2160,3 +2160,68 @@ html[data-osh-preview-hover] .osh-out-grip::after {
 .osh-older:hover {
   color: var(--text-weak);
 }
+
+/* --- request info dialog ------------------------------------------------- */
+/* The kit pins a dialog body to overflow hidden with an UNLAYERED rule
+   (vendor ui-v2 dialog.css, specificity 0,3,0). A dialog whose body
+   scrolls opts in with `overflow-y-auto`; that Tailwind utility sits in
+   a layer and loses to the unlayered rule, so the body clips instead of
+   scrolling. The kit's tool-details dialog opts in the same way. */
+[data-component="dialog-v2"] [data-slot="dialog-container"] [data-slot="dialog-content"] [data-slot="dialog-body"].overflow-y-auto {
+  overflow-y: auto;
+}
+/* the request-info button of a turn whose request was not captured */
+[data-osh-turn-info="muted"] {
+  opacity: 0.5;
+}
+[data-osh-turn-info="muted"]:hover {
+  opacity: 1;
+}
+
+/* --- pictures carried by reference ---------------------------------------- */
+/* a prompt's pictures under its text (the classic timeline uses the kit's
+   own gallery; this is every other view) */
+[data-slot="osh-prompt-files"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+[data-slot="osh-prompt-files"] [data-slot="osh-attachment-image"] {
+  max-width: 320px;
+  max-height: 200px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+[data-slot="osh-prompt-file"] {
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--surface-base);
+  color: var(--text-weak);
+}
+/* a picture a tool read: shown in place of the file body */
+[data-slot="osh-read-media"] {
+  padding: 4px 0;
+}
+[data-slot="osh-read-media"] [data-slot="osh-attachment-image"] {
+  display: block;
+  max-width: 100%;
+  max-height: 560px;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+[data-slot="osh-media-pending"] {
+  display: inline-block;
+  width: 96px;
+  height: 96px;
+  border-radius: 8px;
+  background: var(--surface-base);
+}
+[data-slot="osh-media-missing"],
+[data-slot="osh-media-missing-note"] {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-weak);
+}

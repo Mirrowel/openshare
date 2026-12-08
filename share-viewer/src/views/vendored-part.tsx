@@ -17,6 +17,7 @@ import { createStore } from "solid-js/store"
 import { createSignal } from "solid-js"
 import type { OshSettings } from "../settings"
 import type { ToolEntry } from "./session-data"
+import { mediaProps } from "../media"
 
 // the page's share data + subagent navigation, set by the view host
 // (avoids plumbing it through every ordered-entry component). The nav
@@ -56,6 +57,7 @@ export function VendoredPart(props: { entry: ToolEntry; settings: OshSettings; d
     (props.settings.autoExpand.includes(props.entry.tool) || undefined)
   return (
     <DataProvider
+      {...mediaProps()}
       data={{
         session: (data()?.session ?? []) as any,
         session_status: Object.fromEntries((data()?.session ?? []).map((s) => [s.id, sessionStatusFor(data()?.status ?? "live", data()!, s.id)])),
@@ -74,6 +76,7 @@ export function VendoredPart(props: { entry: ToolEntry; settings: OshSettings; d
               input={(props.entry.state?.input ?? {}) as Record<string, unknown>}
               metadata={(props.entry.state?.metadata ?? {}) as Record<string, unknown>}
               output={props.entry.output ?? ""}
+              attachments={props.entry.state?.attachments}
               status={props.entry.status}
               // failed calls must read as failures in every view: ToolDisplay
               // swaps in the error card when status="error" AND error is set

@@ -42,6 +42,7 @@ import { searchQuery, setSearchQuery } from "./search-state"
 import { useSessionSections } from "./views/session-data"
 import { BrandMark, TranscriptMenuCore } from "./views/chrome"
 import { downloadSnapshot } from "./download-snapshot"
+import { mediaProps } from "./media"
 import { SettingsPanel, togglePanel } from "./settings-panel"
 import { ReaderView } from "./reader"
 import { VirtualTimeline } from "./timeline-v2"
@@ -1161,8 +1162,9 @@ function SessionView(props: {
         <FileComponentProvider component={File}>
           <DialogProvider>
           <DataProvider
+            {...mediaProps()}
             data={{
-              // wire data cast to the v2 summaries — the fold guarantees
+              // wire data cast to the v2 summaries - the fold guarantees
               // the fields the renderers actually read
               session: props.data.session as any,
               session_status: Object.fromEntries(props.data.session.map((s) => [s.id, sessionStatusFor(props.source.status(), props.data, s.id)])),
@@ -1232,6 +1234,7 @@ function MinimalTimeline(props: { source: ReturnType<typeof useShareSource> }) {
       <FileComponentProvider component={File}>
         <DialogProvider>
           <DataProvider
+            {...mediaProps()}
             data={{
               session: d.session as any,
               session_status: Object.fromEntries(d.session.map((s) => [s.id, sessionStatusFor(props.source.status(), d, s.id)])),
@@ -1469,6 +1472,7 @@ export function App() {
                 <FileComponentProvider component={File}>
               <DialogProvider>
                 <DataProvider
+                  {...mediaProps()}
                   data={{
                     session: (source.data()?.session ?? []) as any,
                     session_status: Object.fromEntries((source.data()?.session ?? []).map((s) => [s.id, sessionStatusFor(source.status(), source.data()!, s.id)])),

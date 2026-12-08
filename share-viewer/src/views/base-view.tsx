@@ -26,6 +26,7 @@ import { pagedFor, type OshSettings } from "../settings"
 import { Icon } from "@opencode/ui/icon"
 import { Mark } from "@opencode/ui/logo"
 import { sessionModelLabel } from "./session-data"
+import { PromptFiles } from "../media"
 
 // ---------------------------------------------------------------- skin ----
 export type SkinWrappers = {
@@ -234,7 +235,12 @@ export function BaseSessionView(props: ViewProps & { skin: Skin; navMinTurns?: n
                 first); `prompt` alone dropped the 2nd+ prompts of a
                 parallel burst in every skin */}
             <For each={p.section.prompts ?? [{ id: "", text: p.section.prompt }]}>
-              {(pr) => <p class="text-14-medium text-text-strong whitespace-pre-wrap break-words">{pr.text}</p>}
+              {(pr) => (
+                <>
+                  <p class="text-14-medium text-text-strong whitespace-pre-wrap break-words">{pr.text}</p>
+                  <PromptFiles files={pr.files} />
+                </>
+              )}
             </For>
           </Show>
           <MetaLine section={p.section} data={props.data} />

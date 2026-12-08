@@ -1846,15 +1846,18 @@ $2`,
   }
 
   // vendor fork (message-content): request-info button in the turn footer.
-  // An assistant message stamped by the plugin's request capture
-  // (metadata.openshare.req) gets an info button after the copy/model
-  // footer; it opens the viewer's request-info dialog through the
-  // __oshTurnInfo bridge (vendored code must not import from src/).
+  // A settled assistant message gets an info button after the copy/model
+  // footer, stamped by the plugin's request capture
+  // (metadata.openshare.req) or not: an unstamped one opens the same
+  // dialog on the message's own facts and says the request was not
+  // captured, marked by data-osh-turn-info="muted". The button opens the
+  // viewer's request-info dialog through the __oshTurnInfo bridge
+  // (vendored code must not import from src/).
   {
     const p = join(ROOT, "vendor/session-ui-v2/src/message/message-content.tsx")
     if (existsSync(p)) {
       let s = readFileSync(p, "utf8").replace(/\r\n/g, "\n")
-      const has = s.includes('icon="info"')
+      const has = s.includes("data-osh-turn-info=")
       if (!has) {
         const must = (cond, what) => {
           if (!cond) throw new Error("vendor-v2: request-info footer fork failed (" + what + ") - upstream drifted")
@@ -1881,20 +1884,27 @@ $2`,
             '            <MetaItems items={meta()} slot="text-part" />',
             "          </span>",
             "        </Show>",
-            "        {(props.message as any).metadata?.openshare?.req ? (",
-            "          <MessageActionButton",
-            '            icon="info"',
-            '            size="small"',
-            '            label="Request info"',
-            "            onMouseDown={(event) => event.preventDefault()}",
-            "            onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}",
-            '            aria-label="Request info"',
-            "          />",
-            "        ) : null}",
+            "        {(() => {",
+            "          // a settled turn opens its request info whether or not the plugin captured the request",
+            "          const infoMessage = props.message as any",
+            "          const captured = !!infoMessage.metadata?.openshare?.req",
+            '          return !captured && !infoMessage.time?.completed && !infoMessage.finish && !infoMessage.error ? null : (',
+            '            <span data-osh-turn-info={captured ? "captured" : "muted"}>',
+            "              <MessageActionButton",
+            '                icon="info"',
+            '                size="small"',
+            '                label={captured ? "Request info" : "Request info (not captured)"}',
+            "                onMouseDown={(event) => event.preventDefault()}",
+            "                onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}",
+            '                aria-label={captured ? "Request info" : "Request info (not captured)"}',
+            "              />",
+            "            </span>",
+            "          )",
+            "        })()}",
             "      </div>",
           ].join("\n"),
         )
-        must(s.includes('icon="info"'), "footer button")
+        must(s.includes("data-osh-turn-info="), "footer button")
         writeFileSync(p, s)
       }
     }

@@ -23,6 +23,7 @@ import { mediaKindFromPath } from "@opencode/session-ui/pierre/media"
 import { diffModeSignal, setDiffMode, overflowSignal, setOutputOverflow, fileOverflowSignal, setFileOverflow } from "./settings"
 import { deepQueryAll, onDeepChange } from "./shadow-dom"
 import { syncOutputCards } from "./output-resize"
+import { AttachmentImage, mediaHash } from "./media"
 
 /** Per-card overflow toggle: on the EXPANDED card body, never the collapsed
  *  trigger row. Wraps vs hidden-scrollbar scroll for long lines. FILE cards
@@ -47,6 +48,20 @@ function OverflowToggle(props: { tool?: "read" | "write" | "edit" }) {
 }
 
 const str = (value: unknown) => (typeof value === "string" ? value : "")
+
+/** whether a tool's text output is itself a picture's bytes (base64), by
+ *  the signature those bytes start with: never a status line that merely
+ *  sits on an image path */
+function isImageBase64(text: string): boolean {
+  if (text.length < 100 || !/^[A-Za-z0-9+/=\s]+$/.test(text)) return false
+  let head = ""
+  try {
+    head = atob(text.slice(0, 24))
+  } catch {
+    return false
+  }
+  return head.startsWith("\x89PNG") || head.startsWith("\xff\xd8\xff") || head.startsWith("GIF8") || head.startsWith("RIFF") || /^(<\?xml|<svg|<!--)/.test(head)
+}
 
 /** Copy the tool's rendered output. Clipboard API first, then a transient
  *  textarea (the viewer is served over https, but local probes are http). */
@@ -327,12 +342,15 @@ function FileCard(props: {
   const media = () => {
     const kind = mediaKindFromPath(props.path)
     if (!kind || !props.path) return undefined
-    // a ready-made image payload (v1 attachment data URL) renders as-is
+    // a ready-made image payload (a read result's attachment data URL) renders as-is
     if (props.mediaUrl && /^data:/.test(props.mediaUrl)) return { path: props.path, current: props.mediaUrl }
     // a payload that is already a data URL passes through as the value
     // itself (FileMedia accepts a plain string); raw base64 needs the
     // record form or the URL gets the prefix twice
     if (/^data:/.test(props.contents)) return { path: props.path, current: props.contents }
+    // only text that IS a picture's bytes: a status line on an image path
+    // ("Image read successfully") must never be painted as a picture
+    if (!isImageBase64(props.contents)) return undefined
     const mime = MIME[props.path.split(".").pop()!.toLowerCase()]
     if (!mime) return undefined
     return { path: props.path, current: { content: props.contents, encoding: "base64", mimeType: mime } }
@@ -458,13 +476,14 @@ const ReadTool = (props: ToolProps) => {
     const meta = (props.metadata as any) ?? {}
     return str(meta.preview) || str(props.output)
   })
-  // a read of an IMAGE carries the file as a v1 attachment (data URL); the
-  // text output is just "Image read successfully" - render the picture
-  const mediaUrl = createMemo(() => {
-    const list = (props as any).attachments as { mime?: string; url?: string }[] | undefined
-    const hit = (list ?? []).find((a) => typeof a?.url === "string" && a.url.startsWith("data:image/"))
-    return hit?.url
+  // a read of an IMAGE carries the file as an attachment: inline (a data
+  // URL) or by reference (`media:<hash>`, a message too large for the item
+  // cap); the text output is just "Image read successfully"
+  const media = createMemo(() => {
+    const list = ((props as any).attachments ?? []) as { mime?: string; url?: string; filename?: string; name?: string }[]
+    return list.find((a) => typeof a?.url === "string" && (a.url.startsWith("data:image/") || mediaHash(a.url)))
   })
+  const mediaUrl = createMemo(() => media()?.url)
   const failure = createMemo(() => errorText(props))
   const lines = createMemo(() => countLines(preview()))
   const lineStart = createMemo(() => {
@@ -472,6 +491,9 @@ const ReadTool = (props: ToolProps) => {
     if (Number.isFinite(stamped) && stamped > 1) return stamped
     return readStart(props)
   })
+  // the plugin used to drop a read result's attachments: the card then
+  // showed the status line as if it were the picture. Say what happened
+  const missing = createMemo(() => !media() && mediaKindFromPath(path()) === "image" && !/^data:/.test(preview()) && !isImageBase64(preview()))
   return (
     <div data-component="osh-read-tool">
       <BasicTool
@@ -496,7 +518,19 @@ const ReadTool = (props: ToolProps) => {
           when={!failure()}
           fallback={<pre class="osh-pre osh-pre-error">{failure()}</pre>}
         >
-          <FileCard tool="read" path={path()} contents={preview()} lineStart={lineStart()} lang={str((props.metadata as any)?.language)} mediaUrl={mediaUrl()} onRendered={() => props.onContentRendered?.()} />
+          <Show
+            when={!mediaHash(mediaUrl())}
+            fallback={
+              <div data-slot="osh-read-media">
+                <AttachmentImage file={{ mime: media()?.mime ?? "image/png", url: mediaUrl()!, name: media()?.filename ?? media()?.name ?? path() }} onRendered={() => props.onContentRendered?.()} />
+              </div>
+            }
+          >
+            <FileCard tool="read" path={path()} contents={preview()} lineStart={lineStart()} lang={str((props.metadata as any)?.language)} mediaUrl={mediaUrl()} onRendered={() => props.onContentRendered?.()} />
+          </Show>
+          <Show when={missing()}>
+            <div data-slot="osh-media-missing-note">The image is not in this share: it was read before the plugin carried tool attachments.</div>
+          </Show>
         </Show>
       </BasicTool>
     </div>

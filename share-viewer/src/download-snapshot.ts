@@ -14,8 +14,30 @@ type Envelope = {
   rev: number
   sessionID: string
   private?: Record<string, Record<string, string>>
+  /** the payloads the messages reference (`media:<hash>`), embedded: an
+   *  offline page has no server to fetch them from */
+  attachments?: Record<string, { mime: string; data: string }>
 }
 import type { Branding } from "./data-source"
+import { mediaHashes } from "./media"
+
+/** Every payload the share's messages reference. One that cannot be read
+ *  (swept, never landed) is left out: the offline page says so where it
+ *  would show. */
+async function fetchAttachments(shareID: string, items: unknown[]): Promise<Envelope["attachments"]> {
+  const hashes = new Set<string>()
+  for (const it of items) for (const hash of mediaHashes(it)) hashes.add(hash)
+  const out: Record<string, { mime: string; data: string }> = {}
+  for (const hash of hashes) {
+    const r = await fetch(`/api/share/${shareID}/attachment/${hash}`, { credentials: "same-origin", signal: AbortSignal.timeout(60_000) })
+    if (!r.ok) continue
+    const bytes = new Uint8Array(await r.arrayBuffer())
+    let binary = ""
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+    out[hash] = { mime: r.headers.get("content-type") ?? "application/octet-stream", data: btoa(binary) }
+  }
+  return Object.keys(out).length ? out : undefined
+}
 
 async function fetchEnvelope(shareID: string): Promise<Envelope> {
   const getJson = async (query: string) => {
@@ -88,6 +110,7 @@ async function fetchEnvelope(shareID: string): Promise<Envelope> {
  */
 export async function downloadSnapshot(shareID: string, branding: Branding): Promise<void> {
   const envelope = await fetchEnvelope(shareID)
+  envelope.attachments = await fetchAttachments(shareID, envelope.items)
   const { buildSnapshotHtml } = await import("../../tools/snapshot-builder.mjs")
   const html = await (await fetch("/index.html", { cache: "force-cache" })).text()
   const island = JSON.stringify({ ...envelope, branding }).replace(/</g, "\\u003c")
