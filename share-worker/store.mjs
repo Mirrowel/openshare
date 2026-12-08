@@ -378,18 +378,26 @@ function buildRow(n, entries) {
   return finishRow({ n, blk })
 }
 
-/** A row's size on disk, plain size and newest rev from its blocks. */
+/** A row's size on disk, plain size, newest rev and oldest block rev. */
 function finishRow(row) {
   let bytes = 0
   let plain = 0
   let rmax = 0
+  let rmin
   for (const b of row.blk) {
     bytes += b.z.length + BLOCK_OVERHEAD
     plain += b.plain
     if (b.rmax > rmax) rmax = b.rmax
+    if (rmin === undefined || b.rmax < rmin) rmin = b.rmax
   }
-  return { ...row, rmax, bytes, plain }
+  return { ...row, rmax, rmin: rmin ?? rmax, bytes, plain }
 }
+
+/** A frozen row as the content row lists it: number, newest rev, size on
+ *  disk, plain size, oldest block rev. A delta counts a row whole only
+ *  when its oldest rev is past the one asked, and lets its blocks decide
+ *  otherwise. */
+const rowEntry = (n, row) => [n, row.rmax, row.bytes, row.plain, row.rmin]
 
 /** Every message a row holds and where: id -> [block, position]. */
 const rowPositions = (row) => {
@@ -633,7 +641,7 @@ async function dropFromRow(storage, live, sid, idx, n, ids, io) {
   const nn = allocRow(live, sid)
   row.n = nn
   await io.put(segKey(sid, nn), row)
-  setRows(live, sid, rowsOf(live, sid).map((e) => (e[0] === n ? [nn, row.rmax, row.bytes, row.plain] : e)))
+  setRows(live, sid, rowsOf(live, sid).map((e) => (e[0] === n ? rowEntry(nn, row) : e)))
   // the frame's locator cache follows, for the ids the row still holds
   // that are not in the window (a window entry keeps its -1)
   for (const id of at.keys()) {
@@ -1385,7 +1393,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
       row.n = nn
       await io.put(segKey(sid, nn), row)
       live.gc.push(segKey(sid, n))
-      setRows(live, sid, [...(rowsOf(live, sid) ?? [])].map((e) => (e[0] === n ? [nn, row.rmax, row.bytes, row.plain] : e)))
+      setRows(live, sid, [...(rowsOf(live, sid) ?? [])].map((e) => (e[0] === n ? rowEntry(nn, row) : e)))
       for (const id of rowPositions(row).keys()) rowOf.set(id, [nn, live.winMeta[id]?.[1] ?? sealedHash.get(id) ?? old.h?.[id]])
     }
     // new messages: the session's open row becomes a frozen row as it is
@@ -1398,7 +1406,7 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
     const frozen = open ? freezeOpen(live, sid, open, out, waiting) : null
     if (frozen) {
       await io.put(segKey(sid, frozen.n), frozen)
-      setRows(live, sid, [...(rowsOf(live, sid) ?? []), [frozen.n, frozen.rmax, frozen.bytes, frozen.plain]])
+      setRows(live, sid, [...(rowsOf(live, sid) ?? []), rowEntry(frozen.n, frozen)])
       rows++
       for (const id of frozen.blk.flatMap((b) => b.ids)) if (id) rowOf.set(id, [frozen.n, live.winMeta[id]?.[1]])
     }
@@ -1479,7 +1487,11 @@ export async function sealIfNeeded(storage, live, io, force = false, budget = ne
  * `maxBytes` (the single-response ceiling): the caller answers 413
  * instead of materializing the share. */
 export async function deltaSince(storage, live, since, maxBytes = Infinity) {
-  const plan = []
+  // what the answer may hold, as plain text: the window, then the frozen
+  // rows whose newest write is past the rev. A row whose oldest write is
+  // past it counts whole; one that straddles it counts whole only while
+  // that stays under the ceiling, and is read for its blocks' own revs
+  // otherwise
   let bytes = JSON.stringify(live.winDel).length
   const open = live.open ?? {}
   for (const o of Object.values(open)) {
@@ -1487,17 +1499,38 @@ export async function deltaSince(storage, live, since, maxBytes = Infinity) {
     for (const t of Object.values(o.tail)) if (t.r > since) bytes += t.s.length
   }
   for (const [id, w] of Object.entries(live.win)) if (w?.i !== undefined && w.r > since) bytes += JSON.stringify(w.i).length
+  const plan = []
+  const straddle = []
   for (const [sid, list] of Object.entries(live.rows)) {
     for (const e of list) {
-      if (e[1] > since) {
-        plan.push([sid, e[0]])
-        bytes += e[3] ?? e[2] ?? 0
-      }
+      if (e[1] <= since) continue
+      const plain = e[3] ?? e[2] ?? 0
+      bytes += plain
+      // a row from before the block format carries no oldest rev
+      if (e[4] !== undefined && e[4] > since) plan.push([sid, e[0]])
+      else straddle.push([sid, e[0], plain])
     }
   }
   for (const [sid, dmax] of Object.entries(live.ixD)) {
     if (dmax.some((r) => r > since) && !rowsOf(live, sid)) bytes += 64 * 1024 // markers of a session without rows
   }
+  if (bytes > maxBytes && straddle.length) {
+    // the coarse count went past the ceiling: the straddling rows decide
+    // with the blocks they actually hold past the rev
+    for (const [sid, n, plain] of straddle) {
+      bytes -= plain
+      const row = await storage.get(segKey(sid, n))
+      if (!Array.isArray(row?.blk)) {
+        bytes += plain
+        plan.push([sid, n])
+        continue
+      }
+      let here = 0
+      for (const b of row.blk) if (b.rmax > since) here += b.plain
+      bytes += here
+      if (here) plan.push([sid, n])
+    }
+  } else plan.push(...straddle.map(([sid, n]) => [sid, n]))
   if (bytes > maxBytes) return null
   const out = []
   const seenTombs = new Set()
@@ -1516,8 +1549,10 @@ export async function deltaSince(storage, live, since, maxBytes = Infinity) {
     const row = await storage.get(segKey(sid, n))
     if (!row) continue
     // the window holds the newest body of a changed sealed message: the
-    // frozen copy is older, and a viewer merges last-wins
-    for (const [id, r, it] of rowEntries(row)) if (r > since && !live.winDel[id] && !live.win[id]) out.push(it)
+    // frozen copy is older, and a viewer merges last-wins. Only the
+    // blocks written past the rev are opened
+    const entries = Array.isArray(row.blk) ? row.blk.filter((b) => b.rmax > since).flatMap(unpackBlock) : rowEntries(row)
+    for (const [id, r, it] of entries) if (r > since && !live.winDel[id] && !live.win[id]) out.push(it)
   }
   // sealed markers: every session with buckets, with or without rows left
   for (const [sid, dmax] of Object.entries(live.ixD)) {
@@ -1665,7 +1700,7 @@ export async function convertRows(storage, live, io, budget = newBudget()) {
       for (const [id, , it] of entries) if (!live.win[id]) noteRefs(live, id, it)
       const row = buildRow(e[0], entries.map(toText))
       await io.put(segKey(sid, row.n), row)
-      list[i] = [row.n, row.rmax, row.bytes, row.plain]
+      list[i] = rowEntry(row.n, row)
       rows++
     }
   }
@@ -1794,7 +1829,7 @@ export async function migrateLegacy(storage, meta, hot, io) {
       closeBlock()
       const row = finishRow({ n: cur.n, blk: cur.blocks })
       await io.put(segKey(sid, row.n), row)
-      rowList.push([row.n, row.rmax, row.bytes, row.plain])
+      rowList.push(rowEntry(row.n, row))
       rows++
       cur = null
     }

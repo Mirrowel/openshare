@@ -582,6 +582,24 @@ const rowsOfLive = (live, sid) => live.rows[sid]
 }
 
 {
+  // a delta one rev after a seal that rewrote a big row: the row straddles
+  // the rev (most of it written before it, one message at the seal), so
+  // the ceiling is measured on the blocks written past the rev, not on
+  // the whole row
+  const s = new Fake()
+  let live = newLive({ rev: 0, status: "live" })
+  live = (await sync(s, live, Array.from({ length: 300 }, (_, i) => msg(R, i + 1, "q".repeat(2000))), 1, { force: true })).live
+  live = (await sync(s, live, [msg(R, 150, "changed at rev 2 " + "w".repeat(2000))], 2, { force: true })).live
+  const entry = live.rows[R][0]
+  ok("S24b the rewritten row is listed with its oldest and newest rev", live.rows[R].length === 1 && entry[1] === 2 && entry[4] === 1 && entry[3] > 500_000, `${JSON.stringify(entry)}`)
+  const one = await deltaSince(s, live, 1, 400_000)
+  ok("S24b a delta since the rev before the change is served under a ceiling below the row's size, carrying the one change", one?.length === 1 && one[0].data.id === "msg_ses_root_150" && one[0].data.content[0].text.startsWith("changed at rev 2"), `${one?.length} items`)
+  const all = await deltaSince(s, live, 0, 1_000_000)
+  ok("S24b a delta from the start still carries every message, 300 in all", all?.length === 300 && all.filter((i) => i.data.id === "msg_ses_root_150").length === 1, `${all?.length} items`)
+  ok("S24b and one from the start under that ceiling is refused, and one since the change is empty", (await deltaSince(s, live, 0, 400_000)) === null && (await deltaSince(s, live, 2, 400_000))?.length === 0)
+}
+
+{
   // one sync, one frozen row, many deletes: the row is rewritten once
   const s = new Fake()
   let live = newLive({ rev: 0, status: "live" })
@@ -1302,7 +1320,7 @@ const convert = async (s, live0, budget = newBudget()) =>
   const c = await convert(s, live)
   const rowA = s.map.get(segKey(R, 1))
   ok("C2 conversion rewrites each old row in place and nothing else: no bucket, the same keys and revs", c.rows === 2 && c.writes === 3 && !c.deferred && c.live.fmt === ROW_FORMAT && same([...s.map.keys()].sort(), ["ix:ses_root:0", "live", "m:ses_root:1", "m:ses_root:2"]) && same(s.map.get(ixKey(R, 0)), bucketBefore) && rowA.rmax === 1 && c.live.rev === 2 && c.live.nextRow[R] === 2, `${c.rows} rows, ${c.writes} writes`)
-  ok("C2 the rows are blocks now, listed with their plain size", Array.isArray(rowA.blk) && rowA.h === undefined && rowIds(rowA).length === 3 && same(c.live.rows[R].map((e) => e.length), [4, 4]) && c.live.rows[R][0][3] === all.slice(0, 3).reduce((n, m) => n + JSON.stringify(m).length, 0) && rowA.bytes < rowA.plain, `${rowA.bytes} B for ${rowA.plain} plain`)
+  ok("C2 the rows are blocks now, listed with their plain size", Array.isArray(rowA.blk) && rowA.h === undefined && rowIds(rowA).length === 3 && same(c.live.rows[R].map((e) => e.length), [5, 5]) && c.live.rows[R][0][3] === all.slice(0, 3).reduce((n, m) => n + JSON.stringify(m).length, 0) && rowA.bytes < rowA.plain, `${rowA.bytes} B for ${rowA.plain} plain`)
   ok("C2 the window's bodies moved onto the open tail as text", c.live.open[R].blk.length === 0 && same(Object.keys(c.live.open[R].tail).sort(), ["msg_ses_root_6", "msg_ses_root_7"]) && c.live.open[R].tail.msg_ses_root_6.s === JSON.stringify(all[5]) && c.live.win.msg_ses_root_6.at === 0 && c.live.win.msg_ses_root_6.r === 2 && c.live.win.msg_ses_root_7.i === undefined)
   const after = await fullMessages(s, c.live)
   ok("C2 every body reads the same before and after, and so does a page and a delta", after.missing === 0 && same(byId(after.items), byId(before.items)) && (await winBodies(s, c.live, R)).items.length === 7 && (await deltaSince(s, c.live, 1)).length === 2 && (await deltaSince(s, c.live, 0)).length === 7)
