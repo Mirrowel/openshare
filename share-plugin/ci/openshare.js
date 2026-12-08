@@ -5977,6 +5977,7 @@ function createEngine(deps) {
           if (type === "busy") {
             st.statusEpoch++;
             st.busy = true;
+            lastTargetsCheck = 0;
             schedulePublish(st);
             if (st.completedTimer) {
               clearTimeout(st.completedTimer);

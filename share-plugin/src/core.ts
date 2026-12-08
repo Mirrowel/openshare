@@ -5236,6 +5236,11 @@ export function createEngine(deps: EngineDeps): Engine {
             // the share stays on live forever.
             st.statusEpoch++
             st.busy = true
+            // a turn's first item re-reads the server list whatever the
+            // throttle: a server switched on between two turns must not
+            // wait for a later one (a turn starting inside the window
+            // would sync without it)
+            lastTargetsCheck = 0
             schedulePublish(st)
             if (st.completedTimer) {
               clearTimeout(st.completedTimer)
