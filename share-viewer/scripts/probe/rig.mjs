@@ -9,7 +9,7 @@
 // PROBE_TURNS, PROBE_BIG_THINKING, PROBE_BIG_CHILD (fixture shape).
 //
 // Control routes (probe only): /__reset, /__state, /__log, /__append,
-// /__tombstone, /__status, /__latency.
+// /__close, /__tombstone, /__status, /__latency.
 import http from "node:http"
 import os from "node:os"
 import { createHash } from "node:crypto"
@@ -220,14 +220,29 @@ const server = http.createServer(async (req, res) => {
       const n = ++st.live
       const base = 10_000_000 + n * 10
       const text = url.searchParams.get("text") || `Live update ${n}: ${filler(() => 0.5, Number(url.searchParams.get("bytes")) || 200)}`
+      // stamp=1: the reply carries a request stamp; open=1: it is still running
+      const reply = { id: `msg_live_${n}`, type: "assistant", modelID: "md_probe", time: { created: base }, content: [{ type: "text", text }] }
+      if (!url.searchParams.has("open")) reply.time.completed = base + 50
+      if (url.searchParams.has("stamp")) reply.metadata = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: {} } } }
       const it = role === "user"
         ? { type: "message", sessionID: sid, data: { id: `msg_live_${n}`, type: "user", time: { created: base }, text } }
-        : { type: "message", sessionID: sid, data: { id: `msg_live_${n}`, type: "assistant", modelID: "md_probe", time: { created: base, completed: base + 50 }, content: [{ type: "text", text }] } }
+        : { type: "message", sessionID: sid, data: reply }
       put(st, it)
       st.touched = [it]
       st.rev++
       push()
       return json(res, 200, { ok: true, rev: st.rev, id: it.data.id })
+    }
+    if (p === "/__close") {
+      // a running message finishes: completion time set, pushed as a change
+      const it = st.byId.get(url.searchParams.get("id") || "")
+      if (!it) return json(res, 404, { error: "unknown message" })
+      it.data.time = { ...it.data.time, completed: it.data.time.created + 900 }
+      put(st, it)
+      st.touched = [it]
+      st.rev++
+      push()
+      return json(res, 200, { ok: true, rev: st.rev })
     }
     if (p === "/__tombstone") {
       const it = drop(st, url.searchParams.get("id"))

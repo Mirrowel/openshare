@@ -129,10 +129,14 @@ function buildSessionSections(doc: ShareData, sessionID: string): SessionSection
       continue
     }
     if (m?.type !== "assistant" || !current) continue
-    if (!current.assistantMessageID) {
+    // the section's info button speaks for the turn's first CAPTURED reply,
+    // else its first: one that ran uncaptured must not stand in for a
+    // request a later reply made
+    const stamp = (m.metadata?.openshare as { req?: RequestStamp } | undefined)?.req
+    if (!current.request && stamp) {
       current.assistantMessageID = m.id
-      current.request = (m.metadata?.openshare as { req?: RequestStamp } | undefined)?.req
-    }
+      current.request = stamp
+    } else if (!current.assistantMessageID) current.assistantMessageID = m.id
     current.settled = (current.settled ?? true) && !!(m.time?.completed || m.finish || m.error)
     // per-message ordinals for text/reasoning: the kit's projection
     // synthesizes part ids as `${message.id}:${type}:${ordinal}` for

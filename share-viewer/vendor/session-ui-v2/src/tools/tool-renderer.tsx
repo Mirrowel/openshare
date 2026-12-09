@@ -271,6 +271,9 @@ function oshAgentColor(agent: string | undefined): string {
   oshAgentAssigned.set(agent, color)
   return color
 }
+// openshare fork: the footers tint an agent's name the same way (message-content.tsx
+// reads this bridge: a cross-import between the two vendored modules would cycle)
+;(globalThis as any).__oshAgentColor = oshAgentColor
 
 export function taskAgentName(raw: string | undefined, list?: readonly { name: string }[]) {
   if (!raw) return undefined

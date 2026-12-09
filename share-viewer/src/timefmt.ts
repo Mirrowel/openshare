@@ -73,3 +73,11 @@ export function timezoneHint(): string {
 // The vendored stamp (prompt footers) calls this instead of formatting
 // itself, so one cookie drives the whole session.
 ;(globalThis as any).__oshStamp = (ms: number) => compactStamp(ms)
+
+/** The stamp as two parts, for a footer style that sets the clock and the
+ *  day apart: the clock, and the date on any day other than today. */
+;(globalThis as any).__oshStampParts = (ms: number, now = Date.now()) => {
+  const text = compactStamp(ms, now)
+  const at = text.indexOf(" ")
+  return at < 0 ? { time: text } : { time: text.slice(0, at), date: text.slice(at + 1) }
+}

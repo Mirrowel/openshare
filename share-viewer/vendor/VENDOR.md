@@ -241,24 +241,28 @@ idempotently or throws "upstream drifted". Files are under
 
 ### Misc
 
-- **message-content.tsx - request-info footers**: `MessageActionButton`'s
-  icon union gains `"info"`, and `TurnInfoButton` (the fork's own component)
-  opens the viewer's dialog through the `globalThis.__oshTurnInfo` bridge
-  (vendored code must not import `src/`) from three footers. (1)
-  `copyFooter()`: every SETTLED assistant message, `data-osh-turn-info=
-  "captured"` when it carries the plugin's request stamp
-  (`metadata.openshare.req`), `"muted"` when not (the dialog then shows the
-  message's own facts and says the request was not captured). A message
-  still open (no `time.completed`, `finish` or `error`) renders no button,
-  so a streaming turn has none either. (2) The PROMPT's own hover footer
-  (`renderActions`): the answering message comes from the
-  `globalThis.__oshTurnMessage` bridge (as `__oshStamp`), read through a
-  memo so a data refold that changes nothing re-renders nothing. A prompt of
-  only attachments had no footer upstream; its footer's condition admits
-  `turnAnswer()` so the button has a home there. (3) `AssistantTurnFooter`:
-  the same line for a turn that ends off its text (copy of the turn's last
-  text, agent and model, turn duration, interrupt, request info), placed by
-  `session-timeline-row.tsx` (see above).
+- **message-content.tsx - the footers of a prompt and of a turn**:
+  `TurnInfoButton` (the fork's own component) opens the viewer's dialog
+  through the `globalThis.__oshTurnInfo` bridge from three footers and reads
+  what the host knows about a turn through `globalThis.__oshTurn` (vendored
+  code must not import `src/`): the turn's stamped replies and whether the
+  turn finished. A captured turn gets the button, with the turn's request
+  count from two up (`data-osh-requests`, a figure beside the icon); a
+  finished turn that was never captured gets a muted one (the dialog then
+  shows the message's own facts and says the request was not captured); a
+  turn still running uncaptured shows none. (1) `copyFooter()`, a reply's
+  text footer: `open="own"`, the dialog starts at its own message. (2) The
+  PROMPT's own hover footer (`renderActions`): the button sits BEFORE the
+  copy button, `open="first"`, and the footer's condition admits the turn's
+  first reply, so a prompt of only attachments has a home for it. (3)
+  `AssistantTurnFooter`, the same line for a turn that ends off its text
+  (placed by `session-timeline-row.tsx`, see above), `open="first"`. The
+  footer styles (`src/footer-styles/`, picked by `?footer=N`) rest on hooks
+  this fork adds: a meta item carries `data-osh-seg` (agent, model, variant,
+  duration, state; the prompt's time segment too), an agent item sets
+  `--osh-agent` (tool-renderer's `__oshAgentColor` bridge), a model's
+  provider is a `data-osh-dim` lead-in, and the prompt's stamp splits into
+  `data-osh-clock` and `data-osh-date` (`__oshStampParts`).
 - **ui.tool.todos locale key** is merged in the viewer's own dictionary
   (src/entry.tsx), not forked — recorded here because the report is an
   upstream bug we carry a workaround for.

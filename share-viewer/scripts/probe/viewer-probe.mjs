@@ -20,8 +20,15 @@ import { buildFixture, ROOT as FIXTURE_ROOT } from "./fixture.mjs"
 const here = path.dirname(fileURLToPath(import.meta.url))
 const dist = path.resolve(here, "../../dist")
 const SHARE = "aaaaaaaabbbbbbbbccccccccdddddddd"
-// prompts in the fixture's root session: the turn count the nav must list
-const TURNS = buildFixture().items.filter((it) => it.type === "message" && it.sessionID === FIXTURE_ROOT && it.data.type === "user").length
+// prompts in the fixture's root session, in time order (the nav lists them
+// so): their count is what the nav must list, their place is where a click lands
+const ROOT_PROMPTS = buildFixture()
+  .items.filter((it) => it.type === "message" && it.sessionID === FIXTURE_ROOT && it.data.type === "user")
+  .sort((a, b) => a.data.time.created - b.data.time.created)
+  .map((it) => it.data.id)
+const TURNS = ROOT_PROMPTS.length
+/** The 1-based nav position of a root prompt. */
+const navIndex = (id) => ROOT_PROMPTS.indexOf(id) + 1
 // the browser CLI: an explicit path, the global npm install, else whatever
 // `agent-browser` resolves to on PATH
 const CLI_ON_PATH = "agent-browser"
@@ -235,9 +242,9 @@ check("seek", async () => {
   await resetRig(LIVE)
   await freshPage()
   await open(base(LIVE))
-  await clickNav(54)
+  await clickNav(navIndex("msg_p53_user"))
   const landed = await waitFor(() => rowAt("msg_p53_user"), 5000, 100)
-  ok("seek", landed !== null && landed.top >= -2 && landed.top <= 8, "lands on the prompt at the viewport top", `top=${landed}`)
+  ok("seek", landed !== null && landed.top >= -2 && landed.top <= 8, "lands on the prompt at the viewport top", JSON.stringify(landed))
   const st1 = (await geom()).st
   await sleep(2500)
   const g = await geom()
@@ -1065,6 +1072,144 @@ check("turnfooter", async () => {
   ok("turnfooter", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
 })
 
+// A turn that straddles the first page: the page ends between its first
+// reply (600 KB) and its second, so its prompt and first reply are
+// unloaded placeholders while its last two replies are loaded and captured
+// (the state of every turn longer than a first page, for as long as the
+// reader stays away from the loaded top). The loaded replies keep their
+// request info and count their own requests; nothing hides and nothing
+// claims the turn was not captured.
+check("turnstraddle", async () => {
+  await resetRig(LIVE)
+  // slow pages hold the prefetch (the landing sits within its reach of the
+  // loaded top) back for the first look
+  await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=3500`)
+  await freshPage()
+  // the turn's own prompt is unloaded (a link to it would fetch this very
+  // page): land on the next newer prompt, two rows under the answer
+  await open(base(LIVE), "#msg_p48_user", 1200)
+  // the answer sits under the loaded top, far from the end the page opens
+  // at: wait for the row the landing mounts next to it
+  const there = await waitFor(() => rowAt("msg_st_as3"), 20_000, 250)
+  const state = () =>
+    js(`(() => { const t = ${textPart("STRADDLE TURN ANSWER")}; const w = t?.querySelector('[data-slot="text-part-copy-wrapper"]'); const i = w?.querySelector('[data-osh-turn-info]'); return { footer: !!w, info: i?.getAttribute('data-osh-turn-info') ?? null, n: i?.getAttribute('data-osh-requests') ?? null, prompts: document.querySelectorAll('[data-row-key="user-message:msg_st_user"]').length } })()`)
+  const cut = state()
+  const note = await banner()
+  const total = buildFixture().straddleRequests
+  const seen = Number(cut?.n)
+  ok("turnstraddle", !!there && !!cut && cut.footer && cut.info === "captured" && seen >= 1 && seen < total && cut.prompts === 0 && /earlier messages/.test(note), "a turn the first page cut keeps the request info on its loaded replies, counting the loaded requests", JSON.stringify({ cut, note }))
+  await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=0`)
+  // once the page before arrives the count is whole and the prompt agrees
+  let loaded = null
+  for (let i = 0; i < 6 && !loaded; i++) {
+    await wheel(-600, 2, 300)
+    loaded = await waitFor(() => {
+      const s = state()
+      return s.prompts === 1 && s.n === String(total) ? s : false
+    }, 4000, 400)
+  }
+  const prompt = PROMPT_INFO("msg_st_user")
+  ok("turnstraddle", !!loaded && prompt?.state === "captured" && prompt?.label === `Request info · ${total} requests in this turn`, "when the page before arrives the count is whole and the prompt's footer agrees", JSON.stringify({ loaded: loaded ?? null, prompt }))
+  ok("turnstraddle", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
+
+// The footers of one turn: the prompt's and the turn's end speak for the
+// same requests, the request count rides the info button, the dialog lists
+// every request of the turn, a reply that ran uncaptured opens on itself, a
+// running turn shows nothing on its open reply while the prompt's footer
+// already has the info, a prompt whose replies are not loaded says nothing,
+// a stamp whose version was pruned says so, `?footer=N` picks a footer
+// style, and the reveal slides out of the message.
+check("footer", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "#msg_multi_user", 4500)
+  const actions = js(`(() => { const a = document.querySelector('[data-row-key="user-message:msg_multi_user"] [data-slot="user-message-actions"]'); return a ? [...a.querySelectorAll('button')].map((b) => b.getAttribute('aria-label') || '') : null })()`)
+  ok("footer", Array.isArray(actions) && actions[0] === "Request info · 3 requests in this turn" && /opy/.test(actions[1] ?? ""), "the prompt's footer lists request info before copy", JSON.stringify(actions))
+  // the info button of one footer: its state, its count attribute, the figure it shows
+  const INFO = (el) =>
+    js(`(() => { const w = (${el})?.querySelector('[data-osh-turn-info]'); return w ? { state: w.getAttribute('data-osh-turn-info'), n: w.getAttribute('data-osh-requests'), shown: (w.querySelector('[data-slot="osh-turn-info-count"]')?.textContent ?? '').trim() } : null })()`)
+  const p = INFO(`document.querySelector('[data-row-key="user-message:msg_multi_user"] [data-slot="user-message-actions"]')`)
+  const r = INFO(`${textPart("MULTI TURN ANSWER")}?.querySelector('[data-slot="text-part-copy-wrapper"]')`)
+  ok("footer", p?.state === "captured" && p?.n === "3" && p?.shown === "3" && r?.state === "captured" && r?.n === "3" && r?.shown === "3", "a turn of three requests carries its count on the prompt's and the reply's info button", JSON.stringify({ p, r }))
+  const picker = () =>
+    js(
+      `(() => { const d = document.querySelector('[data-component="osh-turn-info"]'); return d ? { tabs: [...d.querySelectorAll('[role="tablist"][aria-label="Requests in this turn"] [role="tab"]')].map((t) => (t.textContent || '').replace(/\\s+/g, ' ').trim()), picked: d.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim() ?? null } : null })()`,
+    )
+  // the reply's own footer opens the list at its own request
+  js(`(() => { const b = ${textPart("MULTI TURN ANSWER")}?.querySelector('[data-slot="text-part-copy-wrapper"] [data-osh-turn-info] button'); b?.click(); return !!b })()`)
+  const own = await waitFor(() => picker(), 6000, 250)
+  ok("footer", !!own && own.tabs.join("|") === "1 · glob|2 · read|3 · answer" && own.picked === "3 · answer", "the reply's footer opens every request of the turn, at its own", JSON.stringify(own))
+  // picking another request swaps the facts (the requests differ in duration)
+  const durationRow = () => js(`[...document.querySelectorAll('[data-component="osh-turn-info"] .grid')].map((x) => (x.textContent || '').replace(/\\s+/g, ' ').trim()).find((t) => t.startsWith('Duration')) ?? null`)
+  const atOwn = durationRow()
+  js(`(() => { const t = [...document.querySelectorAll('[data-component="osh-turn-info"] [role="tab"]')].find((x) => /glob/.test(x.textContent || '')); t?.click(); return !!t })()`)
+  await sleep(300)
+  const atFirst = { picked: picker()?.picked ?? null, duration: durationRow() }
+  ok("footer", atFirst.picked === "1 · glob" && atOwn === "Duration190 ms" && atFirst.duration === "Duration298 ms", "picking a request shows that request's facts", JSON.stringify({ atOwn, atFirst }))
+  await closeInfo()
+  // the prompt's footer starts at the turn's first request
+  js(`(() => { const b = document.querySelector('[data-row-key="user-message:msg_multi_user"] [data-osh-turn-info] button'); b?.click(); return !!b })()`)
+  const first = await waitFor(() => picker()?.picked ?? null, 6000, 250)
+  ok("footer", first === "1 · glob", "the prompt's footer opens the turn's list at its first request", String(first))
+  await closeInfo()
+  // a reply that ran uncaptured in a captured turn opens on itself, after
+  // the turn's captured request; its bar names its facts to the styles
+  await open(base(LIVE), "#msg_mixed_as2", 3500)
+  const hooks = js(`(() => { const w = ${textPart("MIXED TURN ANSWER")}?.querySelector('[data-slot="text-part-copy-wrapper"]'); return w ? { segs: [...w.querySelectorAll('[data-osh-seg]')].map((s) => s.dataset.oshSeg), dim: w.querySelector('[data-osh-dim]')?.textContent ?? null, info: w.querySelector('[data-osh-turn-info]')?.getAttribute('data-osh-turn-info') ?? null } : null })()`)
+  js(`(() => { const b = ${textPart("MIXED TURN ANSWER")}?.querySelector('[data-slot="text-part-copy-wrapper"] [data-osh-turn-info] button'); b?.click(); return !!b })()`)
+  const mixed = await waitFor(
+    () => js(`(() => { const d = document.querySelector('[data-component="osh-turn-info"]'); return d ? { captured: d.getAttribute('data-captured'), text: (d.innerText || '').replace(/\\s+/g, ' '), tabs: [...d.querySelectorAll('[role="tablist"] [role="tab"]')].map((t) => (t.textContent || '').trim()), picked: d.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim() ?? null } : null })()`),
+    6000,
+    250,
+  )
+  ok("footer", hooks?.segs.join() === "model,duration" && hooks?.dim === "probe/" && hooks?.info === "captured", "the answer's bar names its facts and sets the provider dim; its button still says the turn was captured", JSON.stringify(hooks))
+  ok("footer", mixed?.captured === "false" && /not captured/.test(mixed.text) && mixed.tabs.join("|") === "1 · glob|2 · answer" && mixed.picked === "2 · answer", "a reply that ran uncaptured opens on itself, after the turn's captured request", JSON.stringify(mixed ? { captured: mixed.captured, tabs: mixed.tabs, picked: mixed.picked } : null))
+  await closeInfo()
+  // a stamp whose version was pruned: captured, and the dialog says so
+  const pruned = PROMPT_INFO("msg_prune_user")
+  js(`(() => { const b = document.querySelector('[data-row-key="user-message:msg_prune_user"] [data-osh-turn-info] button'); b?.click(); return !!b })()`)
+  const kept = await waitFor(
+    () =>
+      js(`(() => { const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent?.trim() === 'System prompt'); b?.click(); return !!b })()`),
+    6000,
+    250,
+  )
+  await sleep(300)
+  const prunedText = js(`(() => { const d = document.querySelector('[data-component="osh-turn-info"]'); return d ? { captured: d.getAttribute('data-captured'), text: (d.innerText || '').replace(/\\s+/g, ' ') } : null })()`)
+  ok("footer", pruned?.state === "captured" && !!kept && prunedText?.captured === "true" && /no longer kept/.test(prunedText.text) && !/not captured/i.test(prunedText.text), "a stamp whose version was pruned reads captured, no longer kept", JSON.stringify({ state: pruned?.state, text: prunedText?.text.slice(0, 140) }))
+  await closeInfo()
+  // a turn that runs on the live share: nothing on its open reply, the info already on the prompt
+  const runPrompt = await rigPost(LIVE, "/__append?role=user&text=" + encodeURIComponent("FOOTER RUN MARKER: a turn that runs"))
+  const runReply = await rigPost(LIVE, "/__append?role=assistant&text=" + encodeURIComponent("FOOTER RUN REPLY: still measuring") + "&stamp=1&open=1")
+  const opened = await waitFor(() => rowAt(runPrompt.id), 10_000, 250)
+  // the reply's own row first: an unmounted reply would pass "no footer" for the wrong reason
+  const replyRow = await waitFor(() => rowAt(runReply.id), 10_000, 250)
+  const running = js(`(() => { const t = ${textPart("FOOTER RUN REPLY")}; return { footer: !!t?.querySelector('[data-slot="text-part-copy-wrapper"]'), end: !!t?.closest('[data-timeline-row]')?.querySelector('[data-osh-turn-footer]') } })()`)
+  const runningPrompt = PROMPT_INFO(runPrompt.id)
+  ok("footer", !!opened && !!replyRow && running && !running.footer && !running.end && runningPrompt?.state === "captured", "a running turn shows no footer on its open reply while the prompt's footer already carries the request info", JSON.stringify({ running, runningPrompt }))
+  await fetch(`http://127.0.0.1:${LIVE}/__close?id=${runReply.id}`)
+  const closed = await waitFor(() => js(`(() => { const t = ${textPart("FOOTER RUN REPLY")}; return !!t?.querySelector('[data-slot="text-part-copy-wrapper"] [data-osh-turn-info="captured"]') })()`), 10_000, 250)
+  ok("footer", !!closed, "the reply's footer appears when the message closes")
+  // a prompt whose replies are not loaded yet: nothing is known about its
+  // requests, so the footer says nothing; once they load, the finished turn
+  // reads not captured. Slow reads keep the gap open long enough to look.
+  await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=4000`)
+  await freshPage()
+  await open(base(LIVE), "#msg_p19_user", 800)
+  const landed = await waitFor(() => rowAt("msg_p19_user"), 20_000, 250)
+  const earlyView = js(`(() => { const v = globalThis.__oshTurn?.(undefined, 'msg_p19_user'); return v ? { pending: v.pending, first: v.first ?? null, finished: v.finished } : null })()`)
+  const early = { view: earlyView, info: PROMPT_INFO("msg_p19_user") }
+  await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=0`)
+  ok("footer", !!landed && early.view?.pending === true && early.info === null, "a prompt whose replies are still unloaded carries no request info", JSON.stringify(early))
+  const later = await waitFor(async () => {
+    const v = PROMPT_INFO("msg_p19_user")
+    return v && v.state ? v : false
+  }, 25_000, 400)
+  ok("footer", later?.state === "muted" && later?.label === "Request info (not captured)", "once its replies load, the finished turn's prompt says not captured", JSON.stringify(later ?? null))
+  ok("footer", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
+
 // Pictures a share carries: inline, by reference (`media:<hash>`, fetched
 // from the server when shown), a read result of each kind, and a read from
 // a share made before tool attachments existed (never a fake picture).
@@ -1115,7 +1260,7 @@ check("attachments", async () => {
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "turnfooter", "attachments"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "turnfooter", "turnstraddle", "footer", "attachments"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

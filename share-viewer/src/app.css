@@ -783,6 +783,12 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   font-size: 13px;
   color: var(--text-weak);
 }
+/* a footer style sets the size on the item; a lead-in inside it (a model's
+   provider, the date) follows the item */
+:root body [data-slot="text-part-meta"] [data-osh-dim],
+:root body [data-slot="text-part-meta"] [data-osh-date] {
+  font-size: inherit;
+}
 :root body [data-timeline-row] [data-slot="user-message-meta-wrap"],
 :root body [data-timeline-row] [data-slot="user-message-meta-tail"],
 :root body [data-timeline-row] [data-slot="user-message-meta"],
@@ -846,6 +852,29 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
     opacity: 1;
     pointer-events: auto;
   }
+}
+
+/* The request-info button with a request count is the kit's small icon
+   button made wide enough for the number (a footer style gives it a look). */
+:root body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+:root body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  width: auto;
+  padding: 0 6px 0 5px;
+  gap: 3px;
+}
+
+/* The prompt's time segment sits inside the kit's two transition wrappers.
+   As boxes they would make a wrapper the bar's flex item and stand the
+   segment off its line; opened, the segment is a direct child like the
+   rest. (A share's prompts are never pending, the state they animate.) */
+:root body [data-slot="user-message-transition"]:has(> [data-slot="user-message-transition-inner"] > [data-slot="user-message-meta-tail"]),
+:root body [data-slot="user-message-transition-inner"]:has(> [data-slot="user-message-meta-tail"]) {
+  display: contents;
 }
 
 /* The shell command was monospace after the kit update, which widened every

@@ -1322,6 +1322,9 @@ function sessionLink(id: string | undefined, href?: (id: string, anchor?: string
         "  oshAgentAssigned.set(agent, color)",
         "  return color",
         "}",
+        "// openshare fork: the footers tint an agent's name the same way (message-content.tsx",
+        "// reads this bridge: a cross-import between the two vendored modules would cycle)",
+        ";(globalThis as any).__oshAgentColor = oshAgentColor",
         "",
         "",
       ].join("\n")
@@ -1965,34 +1968,188 @@ $2`,
     }
   }
 
-  // vendor fork (message-content): request info on a turn's footers.
-  // `TurnInfoButton` opens the viewer's request-info dialog through the
-  // __oshTurnInfo bridge (vendored code must not import from src/), for
-  // every footer that speaks for a message: the turn's text footer (a
-  // settled message gets the button whether or not the plugin captured the
-  // request: data-osh-turn-info="muted" when not), the PROMPT's own footer
-  // (the answering message comes from the __oshTurnMessage bridge, as
-  // __oshStamp) and `AssistantTurnFooter`, the footer a turn that ends off
-  // its text renders under its last assistant row. A prompt of only
-  // attachments has no footer upstream; the footer's own condition admits
-  // `turnAnswer()` so the button has a home there.
+  // vendor fork (message-content): the footers of a prompt and of a turn.
+  // The prompt's footer opens the request info of the turn it made (info
+  // before copy); the turn's text footer and `AssistantTurnFooter` (the
+  // footer a turn that ends off its text renders under its last assistant
+  // row) open the request info of the turn they speak for. `TurnInfoButton`
+  // reads what the host knows about a turn through the __oshTurn bridge
+  // (vendored code must not import from src/): the turn's stamped replies
+  // and whether it finished. Meta items name their fact (data-osh-seg), a
+  // model's provider is a dim lead-in, an agent item carries its color
+  // (--osh-agent, from tool-renderer's __oshAgentColor bridge) and the
+  // prompt's stamp splits into clock and date: the hooks the viewer's
+  // footer styles (src/footer-styles) are built on.
   {
     const p = join(ROOT, "vendor/session-ui-v2/src/message/message-content.tsx")
     if (existsSync(p)) {
       let s = readFileSync(p, "utf8").replace(/\r\n/g, "\n")
       const has = s.includes("data-osh-turn-info=")
       if (!has) {
-        const must = (cond, what) => {
-          if (!cond) throw new Error("vendor-v2: request-info footer fork failed (" + what + ") - upstream drifted")
+        // a function replacement keeps `$` in the inserted code literal
+        const rep = (from, to, what, all = false) => {
+          const next = all ? s.replaceAll(from, () => to) : s.replace(from, () => to)
+          if (next === s) throw new Error("vendor-v2: request-info footer fork failed (" + what + ") - upstream drifted")
+          s = next
         }
-        let before = s
-        s = s.replace(
-          "    icon: \"check\" | \"copy\" | \"reset\" | \"fork\" | \"arrow-down-to-line\" | \"outline-trash\"",
-          "    icon: \"check\" | \"copy\" | \"reset\" | \"fork\" | \"arrow-down-to-line\" | \"outline-trash\" | \"info\"",
-        )
-        must(s !== before, "icon union")
-        before = s
-        s = s.replace(
+        const FOOTER_COMPONENTS = [
+          "// openshare fork: what the host knows about a message's turn (__oshTurn bridge)",
+          "type TurnView = { requests?: string[]; first?: string; finished?: boolean; pending?: boolean; key?: string }",
+          "",
+          "// openshare fork: a footer's view of its turn, read through the host's",
+          "// bridge inside a memo: it changes when the view changes, not when a data",
+          "// refold changes nothing (the view carries a key for that)",
+          "const turnViewOf = (sessionID: string, messageID: string) =>",
+          "  createMemo(() => (globalThis as any).__oshTurn?.(sessionID, messageID) as TurnView | undefined, undefined, {",
+          "    equals: (a, b) => a?.key === b?.key,",
+          "  })",
+          "",
+          "// openshare fork: a footer's request-info button. `turn` names the",
+          "// turn's stamped replies; a footer's own stamped message counts even",
+          "// without a turn. A captured turn gets the button, with the turn's",
+          "// request count from two up; a finished turn that was never captured",
+          "// gets a muted one that says so (the dialog explains); a turn still",
+          "// running uncaptured, one whose replies are not loaded yet, or one",
+          "// nobody answered shows nothing. `open` picks where the dialog",
+          "// starts: \"own\" at the footer's own message, captured or not (a",
+          "// reply that ran uncaptured is never shown as another's request),",
+          "// \"first\" at the turn's first request.",
+          "function TurnInfoButton(props: {",
+          "  sessionID?: string",
+          "  message?: SessionMessageAssistant",
+          "  turn?: TurnView",
+          "  finished?: boolean",
+          "  open: \"own\" | \"first\"",
+          "}) {",
+          "  const own = () =>",
+          "    props.message && !!((props.message.metadata as any)?.openshare?.req) ? props.message.id : undefined",
+          "  const requests = () => (props.turn ? (props.turn.requests ?? []) : own() ? [own()!] : [])",
+          "  const count = () => requests().length",
+          "  const state = () => {",
+          "    if (props.turn?.pending) return undefined",
+          "    if (count() > 0) return \"captured\"",
+          "    return (props.finished ?? props.turn?.finished) && (props.message || props.turn?.first) ? \"muted\" : undefined",
+          "  }",
+          "  const label = () =>",
+          "    state() !== \"captured\"",
+          "      ? \"Request info (not captured)\"",
+          "      : count() > 1",
+          "        ? `Request info · ${count()} requests in this turn`",
+          "        : \"Request info\"",
+          "  const target = () =>",
+          "    props.open === \"own\" ? props.message?.id : (requests()[0] ?? props.turn?.first ?? props.message?.id)",
+          "",
+          "  return (",
+          "    <Show when={state()}>",
+          "      {(state) => (",
+          "        <span data-osh-turn-info={state()} data-osh-requests={count() > 1 ? count() : undefined}>",
+          "          <Tooltip appearance=\"compact\" value={label()} placement=\"top\" gutter={4}>",
+          "            <IconButton",
+          "              icon={",
+          "                <>",
+          "                  <Icon name=\"info\" size=\"small\" />",
+          "                  <Show when={count() > 1}>",
+          "                    <span data-slot=\"osh-turn-info-count\">{count()}</span>",
+          "                  </Show>",
+          "                </>",
+          "              }",
+          "              size=\"small\"",
+          "              variant=\"ghost-muted\"",
+          "              onMouseDown={(event) => event.preventDefault()}",
+          "              onClick={() => (globalThis as any).__oshTurnInfo?.({ sessionID: props.sessionID, messageID: target() })}",
+          "              aria-label={label()}",
+          "            />",
+          "          </Tooltip>",
+          "        </span>",
+          "      )}",
+          "    </Show>",
+          "  )",
+          "}",
+          "",
+          "// openshare fork: the footer of a turn that does not end on its last text",
+          "// part (a tool call or reasoning closes it, or it has no text at all). The",
+          "// kit parks the footer inside that text part, which carves a gap between the",
+          "// completion and the tool call after it; under the turn's LAST row the",
+          "// reader finds it where the turn ends. `message` opens the request info,",
+          "// `end` is the turn's last message (its interrupt), `text` is what the copy",
+          "// button takes.",
+          "export function AssistantTurnFooter(props: {",
+          "  message: SessionMessageAssistant",
+          "  end: SessionMessageAssistant",
+          "  text?: string",
+          "  turnDurationMs?: number | null",
+          "}) {",
+          "  const data = useData()",
+          "  const i18n = useI18n()",
+          "  const numfmt = createMemo(() => new Intl.NumberFormat(i18n.locale()))",
+          "  const mobile = createMediaQuery(\"(max-width: 767px)\")",
+          "  const turnView = turnViewOf((props.message as any).sessionID, props.message.id)",
+          "",
+          "  const interrupted = () => {",
+          "    const type = props.end.error?.type.toLowerCase()",
+          "",
+          "    return !!type && (type.includes(\"abort\") || type.includes(\"interrupt\"))",
+          "  }",
+          "",
+          "  const labels = createMemo<MetaItem[]>(() => {",
+          "    const agent = agentLabel(props.message.agent, data.agents)",
+          "",
+          "    return [...(agent ? [{ label: agent, kind: \"agent\", agent: props.message.agent }] : []), ...modelItems(data, props.message.model)]",
+          "  })",
+          "",
+          "  const duration = createMemo(() => {",
+          "    const completed = props.message.time.completed",
+          "",
+          "    const ms = props.turnDurationMs === null ? -1 : props.turnDurationMs !== undefined ? props.turnDurationMs : completed !== undefined ? completed - props.message.time.created : -1",
+          "",
+          "    if (!(ms >= 0)) return \"\"",
+          "    const total = Math.round(ms / 1000)",
+          "",
+          "    if (total < 60) return i18n.t(\"ui.message.duration.seconds\", { count: numfmt().format(total) })",
+          "",
+          "    return i18n.t(\"ui.message.duration.minutesSeconds\", {",
+          "      minutes: numfmt().format(Math.floor(total / 60)),",
+          "      seconds: numfmt().format(total % 60),",
+          "    })",
+          "  })",
+          "",
+          "  const meta = createMemo<MetaItem[]>(() => [",
+          "    ...(mobile() ? [] : labels()),",
+          "    ...(duration() ? [{ label: duration(), kind: \"duration\" }] : []),",
+          "    ...(interrupted() ? [{ label: i18n.t(\"ui.message.interrupted\"), kind: \"state\" }] : []),",
+          "  ])",
+          "",
+          "  const [copied, setCopied] = createSignal(false)",
+          "",
+          "  const copy = async () => {",
+          "    if (!props.text || !(await writeClipboard(props.text))) return",
+          "    setCopied(true)",
+          "    setTimeout(() => setCopied(false), 2000)",
+          "  }",
+          "",
+          "  return (",
+          "    <div data-slot=\"text-part-copy-wrapper\" data-osh-turn-footer=\"\" data-interrupted={interrupted() ? \"\" : undefined}>",
+          "      <Show when={props.text}>",
+          "        <MessageActionButton",
+          "          icon={copied() ? \"check\" : \"copy\"}",
+          "          size=\"small\"",
+          "          label={copied() ? i18n.t(\"ui.message.copied\") : i18n.t(\"ui.message.copyResponse\")}",
+          "          onMouseDown={(event) => event.preventDefault()}",
+          "          onClick={copy}",
+          "          aria-label={copied() ? i18n.t(\"ui.message.copied\") : i18n.t(\"ui.message.copyResponse\")}",
+          "        />",
+          "      </Show>",
+          "      <Show when={meta().length > 0}>",
+          "        <span data-slot=\"text-part-meta\">",
+          "          <MetaItems items={meta()} slot=\"text-part\" />",
+          "        </span>",
+          "      </Show>",
+          "      <TurnInfoButton sessionID={(props.message as any).sessionID} message={props.message} turn={turnView()} finished open=\"first\" />",
+          "    </div>",
+          "  )",
+          "}",
+        ]
+        rep(
           [
             "        </Show>",
             "      </div>",
@@ -2004,191 +2161,181 @@ $2`,
           ].join("\n"),
           [
             "        </Show>",
-            "        <TurnInfoButton message={props.message} />",
+            "        <TurnInfoButton sessionID={(props.message as any).sessionID} message={props.message} turn={turnView()} finished open=\"own\" />",
             "      </div>",
             "    )",
             "  }",
             "}",
             "",
+            ...FOOTER_COMPONENTS,
             "export function AssistantReasoningContent(props: {",
           ].join("\n"),
+          "footer button",
         )
-        must(s !== before, "footer button")
-        before = s
-        s = s.replace(
+        rep(
+          "type MetaItem = { label: string; variant?: boolean }",
           [
-            "  return { running, done, stem, ending: { running: running.slice(stem.length), done: done.slice(stem.length) } }",
-            "}",
+            "// openshare fork: `kind` names the fact for the footer styles (data-osh-seg),",
+            "// `dim` is a lead-in set weaker than the label (a model's provider), `agent`",
+            "// tints the item with its agent's color (--osh-agent)",
+            "type MetaItem = { label: string; variant?: boolean; kind?: string; dim?: string; agent?: string }",
+          ].join("\n"),
+          "meta item type",
+        )
+        rep(
+          [
+            "  if (!model.variant || model.variant === \"default\") return [{ label: name }]",
             "",
-            "export function AssistantTextContent(props: {",
+            "  return [{ label: name }, { label: model.variant[0]?.toUpperCase() + model.variant.slice(1), variant: true }]",
           ].join("\n"),
           [
-            "  return { running, done, stem, ending: { running: running.slice(stem.length), done: done.slice(stem.length) } }",
-            "}",
+            "  // openshare fork: a model id names its provider first (`provider/model`);",
+            "  // the provider is a lead-in, set dimmer than the model",
+            "  const provider = `${model.providerID}/`",
+            "  const item: MetaItem = name.startsWith(provider)",
+            "    ? { label: name.slice(provider.length), dim: provider, kind: \"model\" }",
+            "    : { label: name, kind: \"model\" }",
             "",
-            "// openshare fork: a message's request-info button, for every footer that",
-            "// speaks for it. A settled message gets it whether or not the plugin",
-            "// captured the request (`data-osh-turn-info=\"muted\"` when not: the dialog",
-            "// then says so); one still running uncaptured has nothing to show. Opens",
-            "// the viewer's request-info dialog through the __oshTurnInfo bridge",
-            "// (vendored code must not import from src/).",
-            "function TurnInfoButton(props: { message: SessionMessageAssistant }) {",
-            "  const captured = () => !!(props.message.metadata as any)?.openshare?.req",
-            "  const settled = () =>",
-            "    captured() || props.message.time.completed !== undefined || !!props.message.finish || !!props.message.error",
+            "  if (!model.variant || model.variant === \"default\") return [item]",
             "",
-            "  return (",
-            "    <Show when={settled()}>",
-            "      <span data-osh-turn-info={captured() ? \"captured\" : \"muted\"}>",
-            "        <MessageActionButton",
-            "          icon=\"info\"",
-            "          size=\"small\"",
-            "          label={captured() ? \"Request info\" : \"Request info (not captured)\"}",
-            "          onMouseDown={(event) => event.preventDefault()}",
-            "          onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}",
-            "          aria-label={captured() ? \"Request info\" : \"Request info (not captured)\"}",
-            "        />",
-            "      </span>",
-            "    </Show>",
-            "  )",
-            "}",
-            "",
-            "// openshare fork: the footer of a turn that does not end on its last text",
-            "// part (a tool call or reasoning closes it, or it has no text at all). The",
-            "// kit parks the footer inside that text part, which carves a gap between the",
-            "// completion and the tool call after it; under the turn's LAST row the",
-            "// reader finds it where the turn ends. `message` opens the request info,",
-            "// `end` is the turn's last message (its interrupt), `text` is what the copy",
-            "// button takes.",
-            "export function AssistantTurnFooter(props: {",
-            "  message: SessionMessageAssistant",
-            "  end: SessionMessageAssistant",
-            "  text?: string",
-            "  turnDurationMs?: number | null",
-            "}) {",
-            "  const data = useData()",
-            "  const i18n = useI18n()",
-            "  const numfmt = createMemo(() => new Intl.NumberFormat(i18n.locale()))",
-            "  const mobile = createMediaQuery(\"(max-width: 767px)\")",
-            "",
-            "  const interrupted = () => {",
-            "    const type = props.end.error?.type.toLowerCase()",
-            "",
-            "    return !!type && (type.includes(\"abort\") || type.includes(\"interrupt\"))",
-            "  }",
-            "",
-            "  const labels = createMemo<MetaItem[]>(() => {",
-            "    const agent = agentLabel(props.message.agent, data.agents)",
-            "",
-            "    return [...(agent ? [{ label: agent }] : []), ...modelItems(data, props.message.model)]",
-            "  })",
-            "",
-            "  const duration = createMemo(() => {",
-            "    const completed = props.message.time.completed",
-            "",
-            "    const ms = props.turnDurationMs === null ? -1 : props.turnDurationMs !== undefined ? props.turnDurationMs : completed !== undefined ? completed - props.message.time.created : -1",
-            "",
-            "    if (!(ms >= 0)) return \"\"",
-            "    const total = Math.round(ms / 1000)",
-            "",
-            "    if (total < 60) return i18n.t(\"ui.message.duration.seconds\", { count: numfmt().format(total) })",
-            "",
-            "    return i18n.t(\"ui.message.duration.minutesSeconds\", {",
-            "      minutes: numfmt().format(Math.floor(total / 60)),",
-            "      seconds: numfmt().format(total % 60),",
-            "    })",
-            "  })",
-            "",
+            "  return [item, { label: model.variant[0]?.toUpperCase() + model.variant.slice(1), variant: true, kind: \"variant\" }]",
+          ].join("\n"),
+          "model items",
+        )
+        rep(
+          [
+            "            data-variant={item.variant ? \"\" : undefined}",
+            "            dir={props.slot === \"text-part\" ? \"auto\" : undefined}",
+            "          >",
+            "            {item.label}",
+            "          </span>",
+          ].join("\n"),
+          [
+            "            data-variant={item.variant ? \"\" : undefined}",
+            "            data-osh-seg={item.kind}",
+            "            style={item.agent ? ({ \"--osh-agent\": (globalThis as any).__oshAgentColor?.(item.agent) } as any) : undefined}",
+            "            dir={props.slot === \"text-part\" ? \"auto\" : undefined}",
+            "          >",
+            "            <Show when={item.dim}>",
+            "              <span data-osh-dim>{item.dim}</span>",
+            "            </Show>",
+            "            {item.label}",
+            "          </span>",
+          ].join("\n"),
+          "meta item markup",
+        )
+        rep(
+          "    return [...(agent ? [{ label: agent }] : []), ...modelItems(data, props.model)]",
+          "    return [...(agent ? [{ label: agent, kind: \"agent\", agent: props.agent }] : []), ...modelItems(data, props.model)]",
+          "prompt agent item",
+        )
+        rep(
+          "    return [...(agent ? [{ label: agent }] : []), ...modelItems(data, props.message.model)]",
+          "    return [...(agent ? [{ label: agent, kind: \"agent\", agent: props.message.agent }] : []), ...modelItems(data, props.message.model)]",
+          "reply agent item",
+        )
+        rep(
+          [
             "  const meta = createMemo<MetaItem[]>(() => [",
             "    ...(mobile() ? [] : labels()),",
             "    ...[duration(), interrupted() ? i18n.t(\"ui.message.interrupted\") : \"\"].flatMap((label) =>",
             "      label ? [{ label }] : [],",
             "    ),",
             "  ])",
-            "",
-            "  const [copied, setCopied] = createSignal(false)",
-            "",
-            "  const copy = async () => {",
-            "    if (!props.text || !(await writeClipboard(props.text))) return",
-            "    setCopied(true)",
-            "    setTimeout(() => setCopied(false), 2000)",
-            "  }",
-            "",
-            "  return (",
-            "    <div data-slot=\"text-part-copy-wrapper\" data-osh-turn-footer=\"\" data-interrupted={interrupted() ? \"\" : undefined}>",
-            "      <Show when={props.text}>",
-            "        <MessageActionButton",
-            "          icon={copied() ? \"check\" : \"copy\"}",
-            "          size=\"small\"",
-            "          label={copied() ? i18n.t(\"ui.message.copied\") : i18n.t(\"ui.message.copyResponse\")}",
-            "          onMouseDown={(event) => event.preventDefault()}",
-            "          onClick={copy}",
-            "          aria-label={copied() ? i18n.t(\"ui.message.copied\") : i18n.t(\"ui.message.copyResponse\")}",
-            "        />",
-            "      </Show>",
-            "      <Show when={meta().length > 0}>",
-            "        <span data-slot=\"text-part-meta\">",
-            "          <MetaItems items={meta()} slot=\"text-part\" />",
-            "        </span>",
-            "      </Show>",
-            "      <TurnInfoButton message={props.message} />",
-            "    </div>",
-            "  )",
-            "}",
-            "",
-            "export function AssistantTextContent(props: {",
           ].join("\n"),
+          [
+            "  const meta = createMemo<MetaItem[]>(() => [",
+            "    ...(mobile() ? [] : labels()),",
+            "    // openshare fork: each fact names itself (data-osh-seg) for the footer styles",
+            "    ...(duration() ? [{ label: duration(), kind: \"duration\" }] : []),",
+            "    ...(interrupted() ? [{ label: i18n.t(\"ui.message.interrupted\"), kind: \"state\" }] : []),",
+            "  ])",
+          ].join("\n"),
+          "reply meta items",
         )
-        must(s !== before, "footer components")
-        before = s
-        s = s.replace(
+        rep(
+          [
+            "  // Mobile omits the per-response agent and model; see CurrentUserMessageDisplay.",
+            "  const mobile = createMediaQuery(\"(max-width: 767px)\")",
+          ].join("\n"),
+          [
+            "  // Mobile omits the per-response agent and model; see CurrentUserMessageDisplay.",
+            "  const mobile = createMediaQuery(\"(max-width: 767px)\")",
+            "  const turnView = turnViewOf((props.message as any).sessionID, props.message.id)",
+          ].join("\n"),
+          "reply turn view",
+        )
+        rep(
           "  const metaLabels = createMemo(() => (mobile() ? [] : labels()))",
           [
             "  const metaLabels = createMemo(() => (mobile() ? [] : labels()))",
             "",
-            "  // openshare fork: the prompt opens the request info of the turn it made.",
-            "  // The host resolves the answering message (__oshTurnMessage bridge, as",
-            "  // __oshStamp: vendored code must not import from src/); a memo, so a data",
-            "  // refold that changes nothing here re-renders nothing.",
-            "  const turnAnswer = createMemo(() => (globalThis as any).__oshTurnMessage?.(props.sessionID, props.message.id))",
-          ].join("\n"),
-        )
-        must(s !== before, "prompt memo")
-        before = s
-        s = s.replace(
-          [
-            "          </Menu.Context.Portal>",
-            "        </Menu.Context>",
-            "      </Show>",
-            "    </span>",
+            "  // openshare fork: the stamp as two parts, the clock and (on any other",
+            "  // day than today) the date, so a footer style can set them apart",
+            "  const stampParts = createMemo(",
+            "    () => (globalThis as any).__oshStampParts?.(props.message.time.created) as { time?: string; date?: string } | undefined,",
             "  )",
+            "  const clock = () => stampParts()?.time ?? stamp()",
+            "  const date = () => stampParts()?.date",
             "",
-            "  const renderAttachments = () => (",
+            "  // openshare fork: the prompt's footer speaks for the turn it made. The",
+            "  // host resolves that turn (__oshTurn bridge, as __oshStamp: vendored",
+            "  // code must not import from src/).",
+            "  const turnView = turnViewOf(props.sessionID, props.message.id)",
+          ].join("\n"),
+          "prompt memos",
+        )
+        rep(
+          [
+            "      </Show>",
+            "      {/* Like the iOS app, a Voice message's copy also offers the full prompt the session received, on right click. */}",
+            "      <Show",
+            "        when={props.voice}",
+            "        fallback={",
           ].join("\n"),
           [
-            "          </Menu.Context.Portal>",
-            "        </Menu.Context>",
             "      </Show>",
-            "      <Show when={turnAnswer()}>{(message) => <TurnInfoButton message={message()} />}</Show>",
-            "    </span>",
-            "  )",
-            "",
-            "  const renderAttachments = () => (",
+            "      {/* Like the iOS app, a Voice message's copy also offers the full prompt the session received, on right click. */}",
+            "      <TurnInfoButton sessionID={props.sessionID} turn={turnView()} open=\"first\" />",
+            "      <Show",
+            "        when={props.voice}",
+            "        fallback={",
           ].join("\n"),
+          "prompt button",
         )
-        must(s !== before, "prompt button")
-        before = s
-        s = s.replace(
+        rep(
+          "              <span data-slot=\"user-message-meta-tail\">",
+          "              <span data-slot=\"user-message-meta-tail\" data-osh-seg=\"time\">",
+          "prompt time segment",
+        )
+        rep(
+          [
+            "                    <time dir=\"auto\" dateTime={new Date(props.message.time.created).toISOString()}>",
+            "                      {stamp()}",
+            "                    </time>",
+          ].join("\n"),
+          [
+            "                    <time dir=\"auto\" dateTime={new Date(props.message.time.created).toISOString()}>",
+            "                      <span data-osh-clock>{clock()}</span>",
+            "                      <Show when={date()}>",
+            "                        {\" \"}",
+            "                        <span data-osh-date>{date()}</span>",
+            "                      </Show>",
+            "                    </time>",
+          ].join("\n"),
+          "prompt stamp parts",
+        )
+        rep(
           [
             "      {/* Like the TUI, a pending steer of only attachments still offers its actions. */}",
             "      <Show when={props.text || comments().length > 0 || pending()}>",
           ].join("\n"),
           [
             "      {/* Like the TUI, a pending steer of only attachments still offers its actions. A prompt of only attachments made its turn too, so its footer opens that turn's request info (openshare fork). */}",
-            "      <Show when={props.text || comments().length > 0 || pending() || turnAnswer()}>",
+            "      <Show when={props.text || comments().length > 0 || pending() || turnView()?.first}>",
           ].join("\n"),
+          "attachment-only footer",
         )
-        must(s !== before, "attachment-only footer")
         writeFileSync(p, s)
       }
     }

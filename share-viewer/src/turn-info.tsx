@@ -2,13 +2,13 @@
 // system prompt it ran with and the tools it carried. Everything comes from
 // the plugin's request capture: `system_prompt` / `tools` items per session
 // and each assistant message's `metadata.openshare.req` stamp naming them.
-// Turn footer (classic, conversation), the prompt's own footer and the
-// skins' meta line all open the same host dialog; the host resolves the
-// stamp against the fold.
-// A settled turn without a stamp still opens it: the message's own facts
+// Every footer of a turn opens the same host dialog: the prompt's own and
+// the turn's end footer start at the turn's first request, a reply's text
+// footer at its own message; a turn that made several requests lists them.
+// A finished turn without a stamp still opens it: the message's own facts
 // (model, agent, time, tokens, cost) are on the page whatever the plugin
 // saw, and an explicit "not captured" beats a button that comes and goes.
-import { createEffect, createSignal, on, For, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, on, For, Show, type JSX } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { Dialog, DialogBody, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
 import { useDialog } from "@opencode/ui/context/dialog"
@@ -18,7 +18,7 @@ import { Tooltip } from "@opencode/ui/tooltip"
 import { useFileComponent } from "@opencode/ui/context/file"
 import { Markdown } from "@opencode/session-ui/markdown"
 import type { RequestInfo, ShareData } from "./fold"
-import { visibleMessages } from "./fold"
+import { turnOfMessage, turnRequestIDs } from "./turns"
 
 export type TurnInfoRequest = { sessionID?: string; messageID: string }
 
@@ -33,9 +33,10 @@ export function openTurnInfo(req: TurnInfoRequest) {
 ;(globalThis as any).__oshTurnInfo = openTurnInfo
 
 /** The request an assistant message answered, resolved against the fold:
- *  its stamp plus the saved prompt / tools items it names. A message with
- *  no stamp (it ran while nothing was capturing) yields the message alone. */
-export function requestInfo(data: ShareData, req: TurnInfoRequest): RequestInfo & { message?: Record<string, any> } {
+ *  its stamp plus the saved prompt / tools items it names. A stamp may
+ *  name a version the plugin has pruned since: that field stays undefined
+ *  and the dialog says so. A message with no stamp yields itself alone. */
+export function requestInfo(data: ShareData, req: TurnInfoRequest): DialogInfo {
   let message: Record<string, any> | undefined
   let sid = req.sessionID
   if (sid) message = data.message[sid]?.find((m) => m?.id === req.messageID)
@@ -54,6 +55,7 @@ export function requestInfo(data: ShareData, req: TurnInfoRequest): RequestInfo 
   const prompts = data.system_prompt[sid] ?? []
   const tools = data.tools[sid] ?? []
   return {
+    sid,
     message,
     stamp,
     prompt: stamp?.prompt ? prompts.find((p) => p.id === stamp.prompt) : undefined,
@@ -61,41 +63,14 @@ export function requestInfo(data: ShareData, req: TurnInfoRequest): RequestInfo 
   }
 }
 
-const settled = (m: Record<string, any>) =>
-  !!m.metadata?.openshare?.req || m.time?.completed !== undefined || !!m.finish || !!m.error
-
-/** The assistant message that answers for a PROMPT's turn: its first
- *  stamped one (the request the turn opened with), else its first. undefined
- *  while nothing answers the prompt, or while its answer runs on uncaptured:
- *  the same rule that hides the button on a message. Read from the sorted
- *  view the timeline groups by (a raw list is only sorted while unloaded
- *  prompts sit in it): a prompt is followed by its answers up to the next
- *  prompt or shell message; an unloaded body is no evidence either way. */
-export function turnMessage(data: ShareData | undefined, sessionID: string | undefined, userMessageID: string) {
-  if (!data) return undefined
-  const sids = sessionID ? [sessionID] : Object.keys(data.message)
-  for (const sid of sids) {
-    if (sid === "constructor") continue
-    const list = visibleMessages(data, sid)
-    const at = list.findIndex((m) => m?.id === userMessageID)
-    if (at < 0) continue
-    const answers: Record<string, any>[] = []
-    for (let i = at + 1; i < list.length; i++) {
-      const m = list[i] as Record<string, any> | undefined
-      if (m?.type === "user" || m?.type === "shell") break
-      if (m?._oshUnloaded || m?.type !== "assistant") continue
-      answers.push(m)
-    }
-    const first = answers.find((m) => m.metadata?.openshare?.req) ?? answers[0]
-    return first && settled(first) ? first : undefined
-  }
-  return undefined
-}
+type DialogInfo = RequestInfo & { sid?: string; message?: Record<string, any> }
 
 type Tab = "overview" | "prompt" | "tools"
 type PromptView = "formatted" | "source"
 const NOT_CAPTURED = "The request behind this turn was not captured. The plugin records it for turns that run while it is loaded."
 const DROPPED = "This item was too large to share and was left out."
+const PRUNED_PROMPT = "Captured when this turn ran. That system prompt is no longer kept on the share: a long session prunes its oldest saved versions."
+const PRUNED_TOOLS = "Captured when this turn ran. That tool set is no longer kept on the share: a long session prunes its oldest saved versions."
 
 const fmtDate = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
 const fmtSize = (text: string) => {
@@ -157,24 +132,39 @@ function Row(props: { label: string; children: JSX.Element }) {
   )
 }
 
-type DialogInfo = RequestInfo & { message?: Record<string, any> }
-
 /** one host for every view; mounts inside the kit's DialogProvider and
  *  opens the dialog on the kit's dialog stack (the kit's `Dialog` renders
  *  kobalte's content, which only the stack provides a root for) */
 export function TurnInfoHost(props: { data: ShareData | undefined }) {
   const dialog = useDialog()
-  // bridge for the vendored prompt footer: the message whose request a
-  // prompt's button opens. Reads the data prop, so a caller's memo tracks it.
-  ;(globalThis as any).__oshTurnMessage = (sessionID: string, userMessageID: string) =>
-    turnMessage(props.data, sessionID, userMessageID)
+  // bridge for the vendored footers: the turn a message belongs to. Reads
+  // the data prop, so a caller's memo tracks it.
+  ;(globalThis as any).__oshTurn = (sessionID: string | undefined, messageID: string) =>
+    props.data ? turnOfMessage(props.data, sessionID, messageID) : undefined
   createEffect(
     on(
       open,
       (req) => {
         const data = props.data
         if (!req || !data) return
-        dialog.show(() => <TurnInfoDialog info={requestInfo(data, req)} />, undefined, "osh-turn-info")
+        const base = requestInfo(data, req)
+        const sid = base.sid
+        if (!base.message || !sid) return
+        // the dialog opens on the message asked for, inside the list of the
+        // turn's captured requests; a reply that ran uncaptured opens on
+        // itself, after them
+        const ids = turnRequestIDs(data, sid, req.messageID)
+        const list = ids.includes(req.messageID) ? ids : [...ids, req.messageID]
+        dialog.show(
+          () => (
+            <TurnInfoDialog
+              list={list.map((messageID) => requestInfo(data, { sessionID: sid, messageID }))}
+              activeID={req.messageID}
+            />
+          ),
+          undefined,
+          "osh-turn-info",
+        )
       },
       { defer: true },
     ),
@@ -182,28 +172,42 @@ export function TurnInfoHost(props: { data: ShareData | undefined }) {
   return <></>
 }
 
-function TurnInfoDialog(props: { info: DialogInfo }) {
+/** one line in the dialog's request picker: what that request did (a
+ *  model request either calls tools or answers) */
+function requestLabel(item: DialogInfo) {
+  const content = item.message?.content
+  const tools = Array.isArray(content) ? content.filter((part: any) => part?.type === "tool").map((part: any) => part.tool ?? part.name) : []
+  if (tools.length) return tools.slice(0, 2).join(", ") + (tools.length > 2 ? ` +${tools.length - 2}` : "")
+  return "answer"
+}
+
+function TurnInfoDialog(props: { list: DialogInfo[]; activeID: string }) {
   const fileComponent = useFileComponent()
+  const [picked, setPicked] = createSignal(props.activeID)
+  const info = createMemo(() => props.list.find((item) => item.message?.id === picked()) ?? props.list[0]!)
   const [tab, setTab] = createSignal<Tab>("overview")
   const [view, setView] = createSignal<PromptView>("formatted")
   const [filter, setFilter] = createSignal("")
   const [schema, setSchema] = createSignal<string | undefined>(undefined)
   const [raw, setRaw] = createSignal(false)
-  const message = () => props.info.message
+  const message = () => info().message
   const model = () => message()?.model as { providerID?: string; id?: string; variant?: string } | undefined
-  const rows = () => paramRows(props.info.stamp?.params)
+  const rows = () => paramRows(info().stamp?.params)
   // an item the plugin dropped for size keeps its id and nothing else
-  const promptText = () => (typeof props.info.prompt?.text === "string" ? (props.info.prompt!.text as string) : undefined)
-  const promptDropped = () => !!props.info.prompt && promptText() === undefined
+  const promptText = () => (typeof info().prompt?.text === "string" ? (info().prompt!.text as string) : undefined)
+  const promptDropped = () => !!info().prompt && promptText() === undefined
+  // the stamp names a saved version the plugin has pruned since: captured, no longer kept
+  const promptPruned = () => !!info().stamp?.prompt && !info().prompt
   const toolList = () => {
-    const list = Array.isArray(props.info.tools?.tools) ? props.info.tools!.tools : []
+    const list = Array.isArray(info().tools?.tools) ? info().tools!.tools : []
     const q = filter().trim().toLowerCase()
     return q ? list.filter((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) : list
   }
-  const toolsDropped = () => !!props.info.tools && !Array.isArray(props.info.tools?.tools)
-  const rawTools = () => (Array.isArray(props.info.tools?.raw) ? JSON.stringify(props.info.tools!.raw, null, 2) : undefined)
+  const toolsDropped = () => !!info().tools && !Array.isArray(info().tools?.tools)
+  const toolsPruned = () => !!info().stamp?.tools && !info().tools
+  const rawTools = () => (Array.isArray(info().tools?.raw) ? JSON.stringify(info().tools!.raw, null, 2) : undefined)
   const toolsSource = () => {
-    const item = props.info.tools
+    const item = info().tools
     if (!item) return undefined
     if (item.source === "registry") return "the model's tool registry (the outgoing request was not observed)"
     return `as posted${item.format && item.format !== "unknown" ? ` · ${item.format} format` : ""}`
@@ -225,32 +229,48 @@ function TurnInfoDialog(props: { info: DialogInfo }) {
     return m?.id ? `${m.providerID ? m.providerID + "/" : ""}${m.id}` : undefined
   }
   const title = () => modelName() ?? "Request info"
+  const requestClass = (id: string | undefined) =>
+    `max-w-[260px] truncate px-2 py-1 rounded-md text-12-regular cursor-pointer border-none ${info().message?.id === id ? "bg-background-stronger text-text-strong" : "text-text-weaker hover:text-text-base bg-transparent"}`
   return (
-    <div data-component="osh-turn-info" data-tab={tab()} data-captured={props.info.stamp ? "true" : "false"}>
+    <div data-component="osh-turn-info" data-tab={tab()} data-captured={info().stamp ? "true" : "false"}>
       <Dialog fit containerClass="!w-[min(calc(100vw_-_32px),920px)] max-h-[calc(100vh_-_92px)]">
         <DialogHeader>
           <DialogTitle>
             <span class="flex items-baseline gap-3">
               <span>Request info</span>
               <span class="text-12-mono text-text-weaker font-normal">{title()}</span>
-              <Show when={!props.info.stamp}>
+              <Show when={!info().stamp}>
                 <span class="text-12-regular text-text-weaker font-normal">· not captured</span>
               </Show>
             </span>
           </DialogTitle>
         </DialogHeader>
         <DialogBody class="min-h-0 flex-none overflow-y-auto">
-          <div class="sticky top-0 z-10 flex items-center gap-1 px-2 pt-1 pb-2 border-b border-border-weak-base" style="background: var(--v2-background-bg-layer-01)">
-            <button class={tabClass("overview")} onClick={() => setTab("overview")}>
-              Overview
-            </button>
-            <span class="w-px h-4 bg-border-weak-base mx-1" />
-            <button class={tabClass("prompt", true)} onClick={() => setTab("prompt")}>
-              System prompt
-            </button>
-            <button class={tabClass("tools", true)} onClick={() => setTab("tools")}>
-              Tools
-            </button>
+          <div class="sticky top-0 z-10 flex flex-col gap-2 px-2 pt-1 pb-2 border-b border-border-weak-base" style="background: var(--v2-background-bg-layer-01)">
+            <Show when={props.list.length > 1}>
+              <div class="flex items-center gap-1 text-12-regular text-text-weaker" role="tablist" aria-label="Requests in this turn">
+                <span class="pr-1">{props.list.length} requests</span>
+                <For each={props.list}>
+                  {(item, at) => (
+                    <button role="tab" class={requestClass(item.message?.id)} aria-selected={info().message?.id === item.message?.id} onClick={() => setPicked(item.message!.id)}>
+                      {at() + 1} · {requestLabel(item)}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
+            <div class="flex items-center gap-1">
+              <button class={tabClass("overview")} onClick={() => setTab("overview")}>
+                Overview
+              </button>
+              <span class="w-px h-4 bg-border-weak-base mx-1" />
+              <button class={tabClass("prompt", true)} onClick={() => setTab("prompt")}>
+                System prompt
+              </button>
+              <button class={tabClass("tools", true)} onClick={() => setTab("tools")}>
+                Tools
+              </button>
+            </div>
           </div>
 
           <Show when={tab() === "overview"}>
@@ -290,15 +310,17 @@ function TurnInfoDialog(props: { info: DialogInfo }) {
               <Show when={message()?.error}>
                 {(error) => <Row label="Error">{error().message ?? error().type}</Row>}
               </Show>
-              <Show when={props.info.stamp} fallback={<p class="text-13-regular text-text-weaker mt-3">{NOT_CAPTURED}</p>}>
-                <Show when={props.info.prompt?.created && created()}>
-                  {(_) => <Row label="Prompt saved">{fmtDate(props.info.prompt!.created!)}</Row>}
+              <Show when={info().stamp} fallback={<p class="text-13-regular text-text-weaker mt-3">{NOT_CAPTURED}</p>}>
+                <Show when={info().prompt?.created && created()}>
+                  {(_) => <Row label="Prompt saved">{fmtDate(info().prompt!.created!)}</Row>}
                 </Show>
-                <Show when={toolsSource()}>
+                <Show when={toolsSource() || toolsPruned()}>
                   {(source) => (
                     <Row label="Tools">
-                      {toolsDropped() ? "tool set left out" : `${props.info.tools?.tools.length ?? 0} tools`}
-                      <span class="text-text-weaker"> · {source()}</span>
+                      {toolsDropped() ? "tool set left out" : toolsPruned() ? "tool set no longer kept" : `${info().tools?.tools.length ?? 0} tools`}
+                      <Show when={toolsSource()}>
+                        <span class="text-text-weaker"> · {toolsSource()}</span>
+                      </Show>
                     </Row>
                   )}
                 </Show>
@@ -311,11 +333,11 @@ function TurnInfoDialog(props: { info: DialogInfo }) {
           </Show>
 
           <Show when={tab() === "prompt"}>
-            <Show when={promptText()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{promptDropped() ? DROPPED : NOT_CAPTURED}</p>}>
+            <Show when={promptText()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{promptDropped() ? DROPPED : promptPruned() ? PRUNED_PROMPT : NOT_CAPTURED}</p>}>
               {(text) => (
                 <div class="px-2 py-3 flex flex-col gap-2">
                   <div class="flex items-center gap-2 text-12-regular text-text-weaker">
-                    <Show when={props.info.prompt?.created} fallback={<span />}>
+                    <Show when={info().prompt?.created} fallback={<span />}>
                       {(at) => <span>saved {fmtDate(at())}</span>}
                     </Show>
                     <span>·</span>
@@ -348,17 +370,17 @@ function TurnInfoDialog(props: { info: DialogInfo }) {
           </Show>
 
           <Show when={tab() === "tools"}>
-            <Show when={props.info.tools && !toolsDropped()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{toolsDropped() ? DROPPED : NOT_CAPTURED}</p>}>
+            <Show when={info().tools && !toolsDropped()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{toolsDropped() ? DROPPED : toolsPruned() ? PRUNED_TOOLS : NOT_CAPTURED}</p>}>
               {(_) => (
                 <div class="px-2 py-3 flex flex-col gap-2">
                   <div class="flex items-center gap-3 text-12-regular text-text-weaker">
-                    <span data-slot="osh-tools-source">{props.info.tools!.tools.length} tools · {toolsSource()}</span>
+                    <span data-slot="osh-tools-source">{info().tools!.tools.length} tools · {toolsSource()}</span>
                     <Show when={rawTools()}>
                       <button type="button" class="px-2 py-0.5 rounded-md cursor-pointer border border-border-weak-base bg-transparent text-text-base hover:bg-background-stronger" onClick={() => setRaw(!raw())} aria-expanded={raw()}>
                         As posted
                       </button>
                     </Show>
-                    <Show when={props.info.tools!.created}>
+                    <Show when={info().tools!.created}>
                       {(at) => <span>saved {fmtDate(at())}</span>}
                     </Show>
                     <input

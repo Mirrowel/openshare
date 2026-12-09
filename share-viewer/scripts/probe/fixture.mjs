@@ -271,6 +271,77 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
   //  - the interrupted turn is the TRAILING one: on a live share the last
   //    turn stays the active one, and a closed active turn carries its
   //    footer all the same (a streaming one does not).
+  // a turn that straddles the first page: its prompt and its first reply
+  // (600 KB, more room than the first page has left) stay unloaded
+  // placeholders when the share opens at its end, while its last two
+  // replies are loaded and captured (a page can cut a turn anywhere). It
+  // sits where a full first page ends, so the first page stays full
+  const STRADDLE_REQUESTS = 3
+  // 47_200: between the second reply of turn 47 and the prompt of turn 48
+  const straddleAt = 47_200
+  const straddleReq = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: {} } } }
+  items.push({ type: "message", sessionID: ROOT, data: { id: "msg_st_user", type: "user", time: { created: straddleAt }, text: "STRADDLE PROMPT: a long job" } })
+  const straddleReply = (id, created, content) => ({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id,
+      type: "assistant",
+      modelID: "md_probe",
+      model: { id: "probe-1", providerID: "probe" },
+      time: { created, completed: created + 900 },
+      content,
+      metadata: straddleReq,
+    },
+  })
+  items.push(straddleReply("msg_st_as1", straddleAt + 1, [tool("prt_st_1", "read", { filePath: "src/part1.ts" }, { content: filler(rand, 600_000) })]))
+  items.push(straddleReply("msg_st_as2", straddleAt + 10, [tool("prt_st_2", "glob", { pattern: "src/part*.ts" }, { content: "src/part1.ts\nsrc/part2.ts" })]))
+  items.push(straddleReply("msg_st_as3", straddleAt + 20, [{ type: "text", text: "STRADDLE TURN ANSWER: the part read, nothing to change." }]))
+  // a turn whose first reply was captured and whose answer was not: the
+  // answer's own footer must open on itself, never on the captured request
+  items.push({ type: "message", sessionID: ROOT, data: { id: "msg_mixed_user", type: "user", time: { created: 64_950 }, text: "MIXED TURN MARKER: captured once, then not" } })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_mixed_as1",
+      type: "assistant",
+      modelID: "md_probe",
+      model: { id: "probe-1", providerID: "probe", variant: "high" },
+      time: { created: 64_951, completed: 64_970 },
+      content: [tool("prt_mixed_glob", "glob", { pattern: "fixtures/*.json" }, { content: "fixtures/a.json" })],
+      metadata: { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: {} } } },
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_mixed_as2",
+      type: "assistant",
+      modelID: "md_probe",
+      // a model id that names its provider: the footer sets the provider dim
+      model: { id: "probe/probe-1", providerID: "probe" },
+      time: { created: 64_980, completed: 64_990 },
+      content: [{ type: "text", text: "MIXED TURN ANSWER: the answer ran uncaptured." }],
+    },
+  })
+  // a captured turn whose system prompt version is no longer kept: its
+  // stamp names a version the plugin has pruned since (no item carries it)
+  items.push({ type: "message", sessionID: ROOT, data: { id: "msg_prune_user", type: "user", time: { created: 66_001 }, text: "PRUNE TURN MARKER: a captured turn whose prompt was pruned" } })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_prune_as",
+      type: "assistant",
+      modelID: "md_probe",
+      model: { id: "probe-1", providerID: "probe" },
+      time: { created: 66_002, completed: 66_500 },
+      content: [{ type: "text", text: "PRUNE TURN ANSWER: captured once, the prompt is gone." }],
+      metadata: { openshare: { req: { prompt: "0bad0bad0bad", tools: "f6e5d4c3b2a1", params: {} } } },
+    },
+  })
   items.push({ type: "message", sessionID: ROOT, data: { id: "msg_notext_user", type: "user", time: { created: 65_001 }, text: "List the fixtures only" } })
   items.push({
     type: "message",
@@ -308,6 +379,58 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
       content: [{ type: "text", text: "ONLY FILES MARKER: the screenshot is read; here is what it shows." }],
     },
   })
+  // a turn of THREE requests under one prompt (two tool calls, then the
+  // answer), every reply stamped and the prompt carrying its agent: the
+  // request count on the footers, the agent's segment on the bar
+  const multiReq = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: { temperature: 0.7 } } } }
+  const multiModel = { id: "probe-1", providerID: "probe", variant: "high" }
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: { id: "msg_multi_user", type: "user", agent: "build", time: { created: 68_001 }, text: "MULTI TURN MARKER: list the fixtures, read one, then summarize", metadata: { agent: "build" } },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_multi_as1",
+      type: "assistant",
+      agent: "build",
+      modelID: "md_probe",
+      model: multiModel,
+      time: { created: 68_002, completed: 68_300 },
+      content: [tool("prt_multi_glob", "glob", { pattern: "fixtures/*" }, { content: "fixtures/a.json\nfixtures/b.json" })],
+      metadata: multiReq,
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_multi_as2",
+      type: "assistant",
+      agent: "build",
+      modelID: "md_probe",
+      model: multiModel,
+      time: { created: 68_400, completed: 68_700 },
+      content: [tool("prt_multi_read", "read", { filePath: "fixtures/a.json" }, { content: '{ "name": "a" }' })],
+      metadata: multiReq,
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_multi_as3",
+      type: "assistant",
+      agent: "build",
+      modelID: "md_probe",
+      model: multiModel,
+      time: { created: 68_800, completed: 68_990 },
+      content: [{ type: "text", text: "MULTI TURN ANSWER: two fixtures, one read; the summary is done." }],
+      metadata: multiReq,
+    },
+  })
   items.push({ type: "message", sessionID: ROOT, data: { id: "msg_cut_user", type: "user", time: { created: 71_001 }, text: "Start the quota probe, then wait for my go" } })
   items.push({
     type: "message",
@@ -338,5 +461,5 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
     },
   })
 
-  return { items, root: ROOT, spawnTurns, bigThinkingTurn, bigChildTurn, attachments, refHash: REF_HASH }
+  return { items, root: ROOT, spawnTurns, bigThinkingTurn, bigChildTurn, attachments, refHash: REF_HASH, straddleRequests: STRADDLE_REQUESTS }
 }

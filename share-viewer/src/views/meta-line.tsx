@@ -16,8 +16,9 @@ export function MetaLine(props: { section: SessionSection; data: ShareData; clas
     props.section.at
       ? new Date(props.section.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
       : undefined
-  // the info button waits for a turn still running (classic footer parity)
-  const infoable = () => !!props.section.assistantMessageID && props.section.settled !== false
+  // a captured request shows the button while the turn runs; an uncaptured
+  // one only once the turn settled (the classic footers' rule)
+  const infoable = () => !!props.section.assistantMessageID && (!!props.section.request || props.section.settled !== false)
   return (
     <Show when={props.section.mode || modelShort() || time() || infoable()}>
       <div class={props.class ?? "text-12-mono text-text-weaker"}>
