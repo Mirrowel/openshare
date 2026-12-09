@@ -2797,7 +2797,14 @@ export function createEngine(deps: EngineDeps): Engine {
       return null
     }
     st.lastSentStatus = st.status
-    if (debugEvents) log(`frame: ${items.length} items, status ${st.status}`)
+    if (debugEvents) {
+      const kinds = new Map<string, number>()
+      for (const it of items) {
+        const type = String((it as { type?: unknown }).type)
+        kinds.set(type, (kinds.get(type) ?? 0) + 1)
+      }
+      log(`frame: ${items.length} items (${[...kinds].map(([type, n]) => (n > 1 ? `${type}x${n}` : type)).join(", ")}), status ${st.status}`)
+    }
     // The frame keeps its ORIGINAL items. A message too large for the item
     // cap sends its payloads as attachment items ahead of it, but only to
     // the servers that resolve them; every other server gets it without
@@ -4202,12 +4209,14 @@ export function createEngine(deps: EngineDeps): Engine {
     try {
       parsed = JSON.parse(readFileSync(durablePath(sid), "utf8"))
     } catch {
+      if (debugEvents) log(`request store ${sid.slice(0, 18)}: nothing to read`)
       return
     }
     if (!parsed || typeof parsed !== "object") return
     const stamps = new Map<string, Record<string, unknown>>()
     for (const [id, stamp] of Object.entries(parsed.stamps ?? {})) if (stamp && typeof stamp === "object") stamps.set(id, stamp)
     durable.set(sid, stamps)
+    if (debugEvents) log(`request store ${sid.slice(0, 18)}: read ${stamps.size} stamps, versions ${Object.keys(parsed.versions ?? {}).map((t) => `${t} ${parsed.versions?.[t]?.keys?.length ?? 0}`).join(", ") || "none"}`)
     for (const type of ["system_prompt", "tools"] as const) {
       const saved = parsed.versions?.[type]
       if (!Array.isArray(saved?.keys) || !saved.keys.length) continue
@@ -4649,13 +4658,18 @@ export function createEngine(deps: EngineDeps): Engine {
   const deliverSavedRequests = (sid: string) => {
     loadDurable(sid)
     const named = namedVersions(sid)
+    let sent = 0
     for (const [type, state] of versioned.get(sid) ?? []) {
       for (const key of state.keys) {
         if (!named.has(key)) continue
         const data = state.data.get(key)
-        if (data) deliver(sid, itemFor(type, data, sid))
+        if (data) {
+          deliver(sid, itemFor(type, data, sid))
+          sent++
+        }
       }
     }
+    if (debugEvents) log(`saved requests ${sid.slice(0, 18)}: ${named.size} named versions, ${sent} delivered`)
   }
 
   const stampsPass = (st: SessionState) => {
