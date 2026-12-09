@@ -1132,10 +1132,26 @@ try {
       check("M9: the earlier stamps are unchanged by the later requests", JSON.stringify(req9(items3, "msg_a1")) === JSON.stringify(req1) && req9(items3, "msg_a2")?.prompt === req9(items2, "msg_a2")?.prompt)
 
       // the restart: a new engine, the same host, every message re-sent
-      // without plugin metadata
+      // without plugin metadata. The store is written with the frame that
+      // carries the stamps, not after a debounce: the share shows all
+      // three and the file already holds them (read at once, no waiting)
       const durableFile = join(process.env.OPENSHARE_SPOOL_DIR, `requests-${SID9}.json`)
-      await waitFor(() => existsSync(durableFile), "M9: the stamp file is written", 15000)
       const stampBefore = Object.fromEntries(["msg_a1", "msg_a2", "msg_a3"].map((id) => [id, JSON.stringify(req9(items3, id))]))
+      const onDisk = (() => {
+        try {
+          return JSON.parse(readFileSync(durableFile, "utf8"))
+        } catch {
+          return null
+        }
+      })()
+      check("M9: the stamp file holds every stamp as soon as the share shows it",
+        !!onDisk && ["msg_a1", "msg_a2", "msg_a3"].every((id) => JSON.stringify(onDisk.stamps?.[id]) === stampBefore[id]),
+        onDisk
+          ? ["msg_a1", "msg_a2", "msg_a3"]
+              .filter((id) => JSON.stringify(onDisk.stamps?.[id]) !== stampBefore[id])
+              .map((id) => `${id}: disk ${JSON.stringify(onDisk.stamps?.[id])} / share ${stampBefore[id]}`)
+              .join(" | ") || "same"
+          : `no stamp file at ${durableFile}`)
       const countBefore = { prompts: items3.filter((i) => i.type === "system_prompt").length, tools: items3.filter((i) => i.type === "tools").length }
       await engine9.hooks.dispose()
       await sleepAsync(500)
