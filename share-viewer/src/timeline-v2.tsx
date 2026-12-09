@@ -1477,6 +1477,10 @@ export function VirtualTimeline(props: {
         ;(virtualizer as any).scrollOffset = el.scrollTop
         ;(virtualizer as any).maybeNotify?.()
       } catch {}
+      // each write lands at the end by construction; a scroll event between
+      // two of them found the view short of it and unpinned the reader,
+      // which left live follow off once the chase was over
+      if (el.scrollHeight - el.scrollTop - el.clientHeight <= END_EPSILON) setPinned(true)
     }
     chase()
     const timers = [600, 1400, 2600, 4200].map((ms) => setTimeout(chase, ms))
@@ -1749,6 +1753,8 @@ export function VirtualTimeline(props: {
     if (!props.loadOlder) return
     const oldestBefore = rowKeys()[0]
     const seek = pendingSeek
+    // a deliberate jump while the page was in flight outranks the glue below
+    const token = seekToken
     try {
       // "already in flight" is not a result: another loader (the shell's
       // first-page fetch on a cold subagent page, the palette's walk, a
@@ -1788,7 +1794,14 @@ export function VirtualTimeline(props: {
         else if (seek.partID) partWhenReady(seek.partID, seek.token)
         else seekWhenReady(seek.id, seek.token, seek.edge, seek.turnID)
       } else {
+        // a reader who stood at the end keeps it: the page lands above them
+        // while the first page's rows may still be mounting, and the anchor
+        // write that holds their row then reads as a scroll away from the
+        // end (it unpinned them, and live follow stopped for good). Read
+        // before the write: a scroll event has not told on it yet
+        const keepEnd = progressed && token === seekToken && pinned() && props.followLive !== false
         runHistory({ type: "page.loaded", progressed, more: unloadedIds().length > 0 })
+        if (keepEnd && scrollElement) chaseEnd(scrollElement)
         if (history.status === "idle" && unloadedIds().length > 0) probeHistory()
       }
       // a seek that arrived while this page was loading re-arms now: the
@@ -1812,8 +1825,11 @@ export function VirtualTimeline(props: {
     const toTop = el.scrollTop - topInset()
     if (toTop <= HISTORY_TOP_PX && el.scrollHeight > el.clientHeight + HISTORY_TOP_PX) runHistory({ type: "scroll.top" })
     // out of view: the next page starts while the reader is still
-    // viewports away from the loaded top (the machine keeps one in flight)
-    else if (toTop <= el.clientHeight * HISTORY_PREFETCH_VIEWPORTS) runHistory({ type: "scroll.near" })
+    // viewports away from the loaded top (the machine keeps one in flight).
+    // Not for a reader standing at the end: on a loaded view under 2.5
+    // viewports the end lies inside that distance, and the follow writes
+    // of a fresh open then asked for a page nobody had scrolled for
+    else if (toTop <= el.clientHeight * HISTORY_PREFETCH_VIEWPORTS && el.scrollHeight - el.scrollTop - el.clientHeight > END_EPSILON) runHistory({ type: "scroll.near" })
   }))
   // Already AT the top and wheeling up: no scroll event can report that
   // (the position cannot change), so the wheel itself asks. One page per
