@@ -29,6 +29,8 @@ console.error = (...args) => {
   engineLines.push(args.map(String).join(" "))
   if (engineLines.length > 4000) engineLines.shift()
 }
+// the whole trace for a passing run too, on request
+if (process.env.OPENSHARE_V2_TRACE) process.on("exit", () => printError(`--- engine trace ---\n${engineLines.join("\n")}\n---`))
 
 const distUrl = (name) => new URL(`../dist/${name}`, import.meta.url).href
 
@@ -1270,7 +1272,10 @@ try {
       app: { async agents() { return [] } },
     }
     const pluginDir10 = fileURLToPath(new URL("../dist/", import.meta.url))
-    const engine10 = createEngine({ client: client10, pluginDir: pluginDir10, options: { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, urlFile: "none" } })
+    // shareMode pinned: the flag drives sharing in manual mode only (in all
+    // mode a session that carries a binding keeps its page), and the
+    // default follows a tui.json the suite process must not depend on
+    const engine10 = createEngine({ client: client10, pluginDir: pluginDir10, options: { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, shareMode: "manual", urlFile: "none" } })
     const ev10 = (info, type = "session.updated") => ({ event: { type, properties: { sessionID: SID10, info } } })
     const setMeta10 = (metadata) => {
       sess10.metadata = metadata
