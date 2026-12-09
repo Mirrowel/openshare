@@ -430,7 +430,19 @@ export type Engine = {
 // stderr.
 let stderrInfoAllowed = true
 
+/** OPENSHARE_DEBUG_LOG: a file receiving every info, error and debug line
+ *  (a suite reads it after a run; stderr keeps its own rules). Turns the
+ *  debug events on. */
+const debugLogPath = process.env.OPENSHARE_DEBUG_LOG
+const toDebugLog = (a: unknown[]) => {
+  if (!debugLogPath) return
+  try {
+    appendFileSync(debugLogPath, `[${METADATA_KEY}] ${a.map(String).join(" ")}\n`)
+  } catch {}
+}
+
 const log = (...a: unknown[]) => {
+  toDebugLog(a)
   if (!stderrInfoAllowed) return
   try {
     console.error(`[${METADATA_KEY}]`, ...a)
@@ -438,9 +450,10 @@ const log = (...a: unknown[]) => {
 }
 
 /** Error-class log: reaches stderr in BOTH modes (worker down, refused
- * init, mismatch recreate, timeouts — things an owner must see even with
- * the TUI installed). */
+ *  init, mismatch recreate, timeouts — things an owner must see even with
+ *  the TUI installed). */
 const logError = (...a: unknown[]) => {
+  toDebugLog(a)
   try {
     console.error(`[${METADATA_KEY}]`, ...a)
   } catch {}
@@ -4527,6 +4540,7 @@ export function createEngine(deps: EngineDeps): Engine {
   const v1Complete = (hit: V1Hit, wire: WireRequest | undefined) => {
     if (hit.timer) clearTimeout(hit.timer)
     const { sid, rec } = hit
+    if (debugEvents) log(`request ${sid.slice(0, 18)}: finished ${wire ? "from the posted body" : "from the hooks alone"}, record ${rec.at}`)
     const meta = { ...(rec.model ? { model: rec.model } : {}), ...(rec.agent ? { agent: rec.agent } : {}) }
     const system = wire?.system !== undefined ? wire.system : takeParked(sid, hit.model)
     if (wire?.system !== undefined) dropParkedText(sid, wire.system)
@@ -4597,12 +4611,23 @@ export function createEngine(deps: EngineDeps): Engine {
    *  can be observed after its first stamp, and a host re-send carries no
    *  stamp. */
   const stampRequests = (bySession: Map<string, IndexedMessage[]>) => {
+    const say = log
     for (const [sid, list] of bySession) {
       loadDurable(sid)
       const log = reqLog.get(sid) ?? []
       const stamps = durable.get(sid) ?? new Map<string, Record<string, unknown>>()
       durable.set(sid, stamps)
       const picked = log.length ? pairRequests(log, list) : undefined
+      // debug: a reply with no record while records exist, with what each
+      // side is (the pair windows and the agent rule decide)
+      if (debugEvents && log.length) {
+        const misses = list.filter((m) => m.role === "assistant" && !picked?.get(String(m.data.id)))
+        if (misses.length) {
+          const records = log.map((r) => `${r.at}${r.agent ? ` agent=${r.agent}` : ""}`).join(",")
+          const replies = misses.map((m) => `${String(m.data.id).slice(0, 14)} created ${m.created}${m.agent ? ` agent=${m.agent}` : ""}`).join(", ")
+          say(`stamps ${sid.slice(0, 18)}: records ${records}; replies without one: ${replies}`)
+        }
+      }
       let changed = false
       for (const m of list) {
         if (m.role !== "assistant") continue
@@ -5080,7 +5105,7 @@ export function createEngine(deps: EngineDeps): Engine {
   }
 
   // ---- events ------------------------------------------------------------
-  const debugEvents = !!process.env.OPENSHARE_DEBUG_EVENTS
+  const debugEvents = !!process.env.OPENSHARE_DEBUG_EVENTS || !!debugLogPath
 
   const trackChild = (sid: string, info: SessionInfo | undefined) => {
     // ONLY a task-named child is tracked (noteTaskChildren registers it);
@@ -5528,6 +5553,7 @@ export function createEngine(deps: EngineDeps): Engine {
         })
         const nonce = randomBytes(8).toString("hex")
         rec.nonce = nonce
+        if (debugEvents) log(`request ${sid.slice(0, 18)}: recorded at ${rec.at}, agent ${agent ?? "-"}, model ${model?.providerID ?? "?"}/${model?.id ?? "?"}`)
         v1LastParams.set(sid, { model, message: input.message, nonce })
         const hit: V1Hit = { sid, rec, model }
         v1ByNonce.set(nonce, hit)
