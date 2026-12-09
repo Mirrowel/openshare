@@ -367,6 +367,12 @@ export function CurrentUserMessageDisplay(props: {
 
   const metaLabels = createMemo(() => (mobile() ? [] : labels()))
 
+  // openshare fork: the prompt opens the request info of the turn it made.
+  // The host resolves the answering message (__oshTurnMessage bridge, as
+  // __oshStamp: vendored code must not import from src/); a memo, so a data
+  // refold that changes nothing here re-renders nothing.
+  const turnAnswer = createMemo(() => (globalThis as any).__oshTurnMessage?.(props.sessionID, props.message.id))
+
   const stamp = createMemo(() => {
     const created = props.message.time.created
     // openshare fork: the host owns the clock. Default is the time as
@@ -568,6 +574,7 @@ export function CurrentUserMessageDisplay(props: {
           </Menu.Context.Portal>
         </Menu.Context>
       </Show>
+      <Show when={turnAnswer()}>{(message) => <TurnInfoButton message={message()} />}</Show>
     </span>
   )
 
@@ -756,8 +763,8 @@ export function CurrentUserMessageDisplay(props: {
           </Show>
         </div>
       </Show>
-      {/* Like the TUI, a pending steer of only attachments still offers its actions. */}
-      <Show when={props.text || comments().length > 0 || pending()}>
+      {/* Like the TUI, a pending steer of only attachments still offers its actions. A prompt of only attachments made its turn too, so its footer opens that turn's request info (openshare fork). */}
+      <Show when={props.text || comments().length > 0 || pending() || turnAnswer()}>
         <div data-slot="user-message-copy-wrapper">
           <span data-slot="user-message-meta-wrap">
             <span data-slot="user-message-meta">
@@ -1182,6 +1189,116 @@ function splitEnding(running: string, done: string) {
   return { running, done, stem, ending: { running: running.slice(stem.length), done: done.slice(stem.length) } }
 }
 
+// openshare fork: a message's request-info button, for every footer that
+// speaks for it. A settled message gets it whether or not the plugin
+// captured the request (`data-osh-turn-info="muted"` when not: the dialog
+// then says so); one still running uncaptured has nothing to show. Opens
+// the viewer's request-info dialog through the __oshTurnInfo bridge
+// (vendored code must not import from src/).
+function TurnInfoButton(props: { message: SessionMessageAssistant }) {
+  const captured = () => !!(props.message.metadata as any)?.openshare?.req
+  const settled = () =>
+    captured() || props.message.time.completed !== undefined || !!props.message.finish || !!props.message.error
+
+  return (
+    <Show when={settled()}>
+      <span data-osh-turn-info={captured() ? "captured" : "muted"}>
+        <MessageActionButton
+          icon="info"
+          size="small"
+          label={captured() ? "Request info" : "Request info (not captured)"}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}
+          aria-label={captured() ? "Request info" : "Request info (not captured)"}
+        />
+      </span>
+    </Show>
+  )
+}
+
+// openshare fork: the footer of a turn that does not end on its last text
+// part (a tool call or reasoning closes it, or it has no text at all). The
+// kit parks the footer inside that text part, which carves a gap between the
+// completion and the tool call after it; under the turn's LAST row the
+// reader finds it where the turn ends. `message` opens the request info,
+// `end` is the turn's last message (its interrupt), `text` is what the copy
+// button takes.
+export function AssistantTurnFooter(props: {
+  message: SessionMessageAssistant
+  end: SessionMessageAssistant
+  text?: string
+  turnDurationMs?: number | null
+}) {
+  const data = useData()
+  const i18n = useI18n()
+  const numfmt = createMemo(() => new Intl.NumberFormat(i18n.locale()))
+  const mobile = createMediaQuery("(max-width: 767px)")
+
+  const interrupted = () => {
+    const type = props.end.error?.type.toLowerCase()
+
+    return !!type && (type.includes("abort") || type.includes("interrupt"))
+  }
+
+  const labels = createMemo<MetaItem[]>(() => {
+    const agent = agentLabel(props.message.agent, data.agents)
+
+    return [...(agent ? [{ label: agent }] : []), ...modelItems(data, props.message.model)]
+  })
+
+  const duration = createMemo(() => {
+    const completed = props.message.time.completed
+
+    const ms = props.turnDurationMs === null ? -1 : props.turnDurationMs !== undefined ? props.turnDurationMs : completed !== undefined ? completed - props.message.time.created : -1
+
+    if (!(ms >= 0)) return ""
+    const total = Math.round(ms / 1000)
+
+    if (total < 60) return i18n.t("ui.message.duration.seconds", { count: numfmt().format(total) })
+
+    return i18n.t("ui.message.duration.minutesSeconds", {
+      minutes: numfmt().format(Math.floor(total / 60)),
+      seconds: numfmt().format(total % 60),
+    })
+  })
+
+  const meta = createMemo<MetaItem[]>(() => [
+    ...(mobile() ? [] : labels()),
+    ...[duration(), interrupted() ? i18n.t("ui.message.interrupted") : ""].flatMap((label) =>
+      label ? [{ label }] : [],
+    ),
+  ])
+
+  const [copied, setCopied] = createSignal(false)
+
+  const copy = async () => {
+    if (!props.text || !(await writeClipboard(props.text))) return
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2000)
+  }
+
+  return (
+    <div data-slot="text-part-copy-wrapper" data-osh-turn-footer="" data-interrupted={interrupted() ? "" : undefined}>
+      <Show when={props.text}>
+        <MessageActionButton
+          icon={copied() ? "check" : "copy"}
+          size="small"
+          label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={copy}
+          aria-label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
+        />
+      </Show>
+      <Show when={meta().length > 0}>
+        <span data-slot="text-part-meta">
+          <MetaItems items={meta()} slot="text-part" />
+        </span>
+      </Show>
+      <TurnInfoButton message={props.message} />
+    </div>
+  )
+}
+
 export function AssistantTextContent(props: {
   id: string
   text: string
@@ -1293,23 +1410,7 @@ export function AssistantTextContent(props: {
             <MetaItems items={meta()} slot="text-part" />
           </span>
         </Show>
-        {(() => {
-          // a settled turn opens its request info whether or not the plugin captured the request
-          const infoMessage = props.message as any
-          const captured = !!infoMessage.metadata?.openshare?.req
-          return !captured && !infoMessage.time?.completed && !infoMessage.finish && !infoMessage.error ? null : (
-            <span data-osh-turn-info={captured ? "captured" : "muted"}>
-              <MessageActionButton
-                icon="info"
-                size="small"
-                label={captured ? "Request info" : "Request info (not captured)"}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}
-                aria-label={captured ? "Request info" : "Request info (not captured)"}
-              />
-            </span>
-          )
-        })()}
+        <TurnInfoButton message={props.message} />
       </div>
     )
   }

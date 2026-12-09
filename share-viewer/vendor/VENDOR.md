@@ -125,6 +125,23 @@ idempotently or throws "upstream drifted". Files are under
   cumulative-only check once shipped a half-applied fork after upstream
   grew a line between anchor parts, and auto-expand went dead while the
   shell row kept working.
+- **session-timeline-row.tsx - turn footer under the last row**: a turn can
+  end on a tool call AFTER its last text part; the kit parks the footer
+  inside that text part, carving a gap between the completion and the tool
+  call. `copyContentIDWithRelocation` suppresses the in-text footer when the
+  turn's last entry is not the text part carrying it (a tool call or
+  reasoning after the text, or no text at all), and the turn's LAST
+  assistant row renders `AssistantTurnFooter` under itself instead (above a
+  trailing divider or notice). Revealed by the row's hover; the kit's footer
+  layout, scoped to the text part, is restated in `src/app.css` under
+  `[data-osh-turn-footer]`. The fork also decides "still streaming" itself
+  (`turnIsStreaming`): a footer waits for the turn's LAST message to close
+  (completed, errored or interrupted), not for the session to idle. On a
+  live share the last turn stays the active, "working" one until the next
+  prompt, and the kit's `workingTurn` guard would leave a turn that just
+  finished or was interrupted with no footer there; `footerTextID` is the
+  kit's `copyContentID` without that guard. A turn that is genuinely
+  streaming shows no footer, as upstream.
 - **timeline-row / message-content.tsx — stamps**: prompt timestamps are
   absolute 24-hour values from the host clock (`__oshStamp`), not the kit's
   "3 minutes ago" relatives; the header toggle switches the whole session to
@@ -224,7 +241,24 @@ idempotently or throws "upstream drifted". Files are under
 
 ### Misc
 
-- **message-content.tsx - request-info footer button**: `MessageActionButton`'s icon union gains `"info"`, and `copyFooter()` appends an info button after the footer of every SETTLED assistant message: `data-osh-turn-info="captured"` when it carries the plugin's request stamp (`metadata.openshare.req`), `"muted"` when not (the dialog then shows the message's own facts and says the request was not captured). A message still open (no `time.completed`, `finish` or `error`) renders no button. It opens the viewer's dialog through the `globalThis.__oshTurnInfo` bridge (vendored code must not import `src/`). The active turn of a live share has no hover footer by upstream design (`workingTurn`), so no button there either.
+- **message-content.tsx - request-info footers**: `MessageActionButton`'s
+  icon union gains `"info"`, and `TurnInfoButton` (the fork's own component)
+  opens the viewer's dialog through the `globalThis.__oshTurnInfo` bridge
+  (vendored code must not import `src/`) from three footers. (1)
+  `copyFooter()`: every SETTLED assistant message, `data-osh-turn-info=
+  "captured"` when it carries the plugin's request stamp
+  (`metadata.openshare.req`), `"muted"` when not (the dialog then shows the
+  message's own facts and says the request was not captured). A message
+  still open (no `time.completed`, `finish` or `error`) renders no button,
+  so a streaming turn has none either. (2) The PROMPT's own hover footer
+  (`renderActions`): the answering message comes from the
+  `globalThis.__oshTurnMessage` bridge (as `__oshStamp`), read through a
+  memo so a data refold that changes nothing re-renders nothing. A prompt of
+  only attachments had no footer upstream; its footer's condition admits
+  `turnAnswer()` so the button has a home there. (3) `AssistantTurnFooter`:
+  the same line for a turn that ends off its text (copy of the turn's last
+  text, agent and model, turn duration, interrupt, request info), placed by
+  `session-timeline-row.tsx` (see above).
 - **ui.tool.todos locale key** is merged in the viewer's own dictionary
   (src/entry.tsx), not forked — recorded here because the report is an
   upstream bug we carry a workaround for.

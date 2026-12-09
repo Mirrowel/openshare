@@ -15,10 +15,13 @@ import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { buildFixture, ROOT as FIXTURE_ROOT } from "./fixture.mjs"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const dist = path.resolve(here, "../../dist")
 const SHARE = "aaaaaaaabbbbbbbbccccccccdddddddd"
+// prompts in the fixture's root session: the turn count the nav must list
+const TURNS = buildFixture().items.filter((it) => it.type === "message" && it.sessionID === FIXTURE_ROOT && it.data.type === "user").length
 // the browser CLI: an explicit path, the global npm install, else whatever
 // `agent-browser` resolves to on PATH
 const CLI_ON_PATH = "agent-browser"
@@ -220,7 +223,7 @@ check("boot", async () => {
   ok("boot", g && g.n > 3, "rows render", `${g?.n} rows`)
   ok("boot", js("document.querySelector('[data-osh-vc]')?.dataset.oshVc") === "patched", "patched virtual core is the one running")
   ok("boot", /live/.test(await status()), "status live", await status())
-  ok("boot", (await navCount()) === 57, "nav lists every turn from the index", `${await navCount()}`)
+  ok("boot", (await navCount()) === TURNS, "nav lists every turn from the index", `${await navCount()}`)
   const firsts = (await rigLog(LIVE)).filter((l) => /budget=first/.test(l.q) && !/session=/.test(l.q))
   ok("boot", firsts.length === 1, "the first page is fetched exactly once", `${firsts.length}x`)
   ok("boot", /earlier messages/.test(await banner()), "banner names the unloaded count", await banner())
@@ -511,11 +514,11 @@ check("ws-live", async () => {
   ok("ws-live", !!grew, "the streamed assistant message arrives", `sh ${before.sh} -> ${afterAssist?.sh} sockets=${(await rigState(LIVE)).sockets} rev=${(await rigState(LIVE)).rev} log=${(await rigLog(LIVE)).map((l) => l.q.replace(/^./, "")).join(" | ")}`)
   ok("ws-live", afterAssist.top && before.top && afterAssist.top.id === before.top.id && near(afterAssist.st, before.st, 2), "the reader is not moved", `${before.top?.id}@${before.st} -> ${afterAssist.top?.id}@${afterAssist.st}`)
   await rigPost(LIVE, "/__append?role=user&text=" + encodeURIComponent("Live prompt from the rig"))
-  await waitFor(async () => (await navCount()) === 58, 6000, 200)
+  await waitFor(async () => (await navCount()) === TURNS + 1, 6000, 200)
   const texts = await navTexts()
-  ok("ws-live", texts.length === 58 && /Live prompt from the rig/.test(texts.at(-1) ?? ""), "the new prompt joins the nav with its title", texts.at(-1))
+  ok("ws-live", texts.length === TURNS + 1 && /Live prompt from the rig/.test(texts.at(-1) ?? ""), "the new prompt joins the nav with its title", texts.at(-1))
   await rigPost(LIVE, "/__tombstone?id=msg_live_2")
-  const gone = await waitFor(async () => (await navCount()) === 57, 6000, 200)
+  const gone = await waitFor(async () => (await navCount()) === TURNS, 6000, 200)
   ok("ws-live", !!gone && !(await navTexts()).some((t) => /Live prompt from the rig/.test(t)), "an undone turn leaves no phantom in the nav", `${await navCount()}`)
   ok("ws-live", (await geom())?.ov === 0, "no overlapping rows")
 })
@@ -535,14 +538,14 @@ check("catchup-live", async () => {
   await rigPost(NOWS, "/__append?role=user&text=" + encodeURIComponent("Queued prompt"))
   await sleep(6500)
   ok("catchup-live", dataHits() === before, "no periodic fetches while the socket is down", `${before} -> ${dataHits()}`)
-  ok("catchup-live", (await navCount()) === 57, "nothing arrives without a catch-up", `${await navCount()}`)
+  ok("catchup-live", (await navCount()) === TURNS, "nothing arrives without a catch-up", `${await navCount()}`)
   ok("catchup-live", !!js(`!!(${refreshBtn})`), "the header offers a refresh")
   js(`document.dispatchEvent(new Event("visibilitychange")); 1`)
-  const grew = await waitFor(async () => (await navCount()) === 58, 6000, 200)
+  const grew = await waitFor(async () => (await navCount()) === TURNS + 1, 6000, 200)
   ok("catchup-live", !!grew, "a returning tab catches up", `${await navCount()}`)
   await rigPost(NOWS, "/__tombstone?id=msg_live_1")
   const clicked = !!js(`(() => { const b = ${refreshBtn}; if (!b) return false; b.click(); return true })()`)
-  const gone = await waitFor(async () => (await navCount()) === 57, 6000, 200)
+  const gone = await waitFor(async () => (await navCount()) === TURNS, 6000, 200)
   ok("catchup-live", clicked && !!gone, "the refresh button catches up", `${await navCount()}`)
 }, [NOWS])
 
@@ -834,8 +837,8 @@ const DEEP_TEXT = `(() => {
   return d ? d.getAttribute("data-tab") + "|" + deep(d).replace(/\\s+/g, " ") : ""
 })()`
 const turnInfo = () => js(DEEP_TEXT)
-/** close the request-info dialog, then open it for one message */
-const openInfo = async (messageID) => {
+/** close the request-info dialog if it is open */
+const closeInfo = async () => {
   for (let i = 0; i < 8; i++) {
     if (!js(`!!document.querySelector('[data-component="osh-turn-info"]')`)) break
     js(`(() => {
@@ -846,6 +849,10 @@ const openInfo = async (messageID) => {
     })()`)
     await sleep(250)
   }
+}
+/** close the request-info dialog, then open it for one message */
+const openInfo = async (messageID) => {
+  await closeInfo()
   js(`(() => { globalThis.__oshTurnInfo({ messageID: ${JSON.stringify(messageID)} }); return 1 })()`)
   await sleep(600)
 }
@@ -860,11 +867,18 @@ check("turninfo", async () => {
   await freshPage()
   await open(base(LIVE), "", 4500)
   // one captured button per stamped turn; every other settled turn's is
-  // muted. The footer (and so the button) shows on a turn's final text
-  // only, never on the trailing turn of a live share
-  const count = () => js(`(() => ({ captured: document.querySelectorAll('[aria-label="Request info"]').length, muted: document.querySelectorAll('[data-osh-turn-info="muted"]').length }))()`)
-  const buttons = count()
-  if (buttons.captured < 3) return
+  // muted. Counted on the turn's TEXT footer only (the prompt's footer and
+  // the footer of a turn that ends off its text carry buttons of their own);
+  // a streaming turn shows none
+  const count = () => js(`(() => ({ captured: document.querySelectorAll('[data-component="text-part"] [data-osh-turn-info="captured"] button').length, muted: document.querySelectorAll('[data-component="text-part"] [data-osh-turn-info="muted"]').length }))()`)
+  const atOpen = count()
+  // the stamped turns sit above the mounted window at open (the fixture
+  // ends with special turns): a real jump to one mounts them
+  js(`(() => { const b = [...document.querySelectorAll(${JSON.stringify(NAV_SEL)})].find((x) => /Prompt 55:/.test((x.textContent || '').replace(/\\s+/g, ' '))); if (b) b.click(); return !!b })()`)
+  await waitFor(() => rowAt("msg_p54_user"), 8000, 200)
+  await sleep(1800)
+  const stamped = count()
+  ok("turninfo", stamped.captured >= 3, "a jump to the stamped turns mounts their footers, each with a captured info button", JSON.stringify({ atOpen, stamped }))
   // a real jump to an older loaded turn mounts turns that all end unstamped
   clickNav(41)
   await sleep(2200)
@@ -872,7 +886,7 @@ check("turninfo", async () => {
   await openInfo("msg_p45_as1")
   const overview = turnInfo()
   ok("turninfo", overview.startsWith("overview|") && /probe\/probe-1/.test(overview) && /Variant/.test(overview) && /high/.test(overview) && /temperature/.test(overview) && /0\.7/.test(overview) && /reasoningEffort/.test(overview), "the dialog opens on the overview: model, variant, parameters", overview.slice(0, 200))
-  ok("turninfo", scrolled.muted >= 3 && scrolled.muted > buttons.muted, "a settled turn without a stamp gets a muted info button", JSON.stringify({ atOpen: buttons, scrolledUp: scrolled }))
+  ok("turninfo", scrolled.muted >= 3 && scrolled.captured === 0, "a settled turn without a stamp gets a muted info button", JSON.stringify({ stamped, scrolledUp: scrolled }))
   ok("turninfo", clickInfoTab("System prompt") === 1, "the system prompt is a secondary tab")
   const prompt = await waitFor(async () => {
     const text = turnInfo()
@@ -967,6 +981,90 @@ check("turninfo", async () => {
   ok("turninfo", muted.startsWith("overview|") && /not captured/.test(muted) && /Duration/.test(muted) && /Created/.test(muted), "an unstamped turn shows its own facts and says the request was not captured", muted.slice(0, 240))
 })
 
+// A turn that ends off its text (a tool call after the text, or no text at
+// all) carries its footer under its LAST row instead of nowhere: time, copy
+// of the turn's last text, request info. A turn that ends on its text keeps
+// the kit's footer inside that text. And the PROMPT's own footer carries
+// the request info of the turn it made, so nothing is hunted down in the
+// last message.
+const TURN_ROWS = (uid) => `(() => {
+  const sc = document.querySelector('[data-transcript-scroll]').getBoundingClientRect()
+  const rows = [...document.querySelectorAll('[data-timeline-row][data-message-id=${JSON.stringify(uid)}]')].map((el) => {
+    const r = el.getBoundingClientRect()
+    const f = el.querySelector('[data-osh-turn-footer]')
+    const cs = f ? getComputedStyle(f) : null
+    return {
+      tag: el.dataset.timelineRow,
+      top: Math.round(r.top - sc.top),
+      h: Math.round(r.height),
+      x: Math.round(r.left),
+      w: Math.round(r.width),
+      footer: !!f,
+      op: cs?.opacity,
+      pe: cs?.pointerEvents,
+      text: f ? (f.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+      copy: !!f?.querySelector('button[aria-label*="opy"]'),
+      info: f?.querySelector('[data-osh-turn-info]')?.getAttribute('data-osh-turn-info') ?? null,
+      interrupted: f?.hasAttribute('data-interrupted') ?? null,
+    }
+  }).sort((a, b) => a.top - b.top)
+  const parts = rows.filter((x) => x.tag === 'AssistantPart')
+  return { scTop: Math.round(sc.top), rows, last: parts.at(-1) ?? null, footers: rows.filter((x) => x.footer).length }
+})()`
+const PROMPT_INFO = (uid) => js(`(() => {
+  const row = [...document.querySelectorAll('[data-row-key]')].find((e) => e.dataset.rowKey === ${JSON.stringify("user-message:" + uid)})
+  const wrap = row?.querySelector('[data-slot="user-message-actions"] [data-osh-turn-info]')
+  const b = wrap?.querySelector('button')
+  return wrap && b ? { state: wrap.getAttribute('data-osh-turn-info'), label: b.getAttribute('aria-label') } : null
+})()`)
+const textPart = (marker) => `[...document.querySelectorAll('[data-component="text-part"]')].find((e) => (e.textContent || '').includes(${JSON.stringify(marker)}))`
+check("turnfooter", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "", 4500)
+  const cut = js(TURN_ROWS("msg_cut_user"))
+  const noText = js(TURN_ROWS("msg_notext_user"))
+  const total = js(`document.querySelectorAll('[data-osh-turn-footer]').length`)
+  ok("turnfooter", !!cut && cut.footers === 1 && !!cut.last && cut.last.footer && cut.rows.length >= 3, "a turn a tool call closes carries its footer under its LAST assistant row, once, as the live share's trailing (active) turn", JSON.stringify(cut?.rows.map((x) => [x.tag, x.h, x.footer])))
+  ok("turnfooter", !!cut?.last && cut.last.copy && cut.last.info === "captured" && cut.last.interrupted === true && /Interrupted/i.test(cut.last.text) && /\d\s?(s|ms)/.test(cut.last.text), "the footer holds copy, the turn's time and its interrupt, and the request info", JSON.stringify(cut?.last))
+  ok("turnfooter", js(`(() => { const t = ${textPart("CUT TURN MARKER")}; return t ? !t.querySelector('[data-slot="text-part-copy-wrapper"]') : null })()`) === true, "the text before the tool call shows no footer of its own")
+  ok("turnfooter", !!noText && noText.footers === 1 && !!noText.last?.footer && !noText.last.copy && noText.last.info === "muted" && /\d/.test(noText.last.text), "a turn without any text gets the footer too, without a copy button", JSON.stringify(noText?.last))
+  // hidden with the pointer elsewhere (two rows above, still inside the
+  // scroller), shown over the row (a real pointer)
+  const parked = cut?.last
+  ab(["mouse", "move", "900", String(Math.round((cut?.scTop ?? 0) + Math.max(10, (parked?.top ?? 200) - 100)))])
+  await sleep(300)
+  const before = js(TURN_ROWS("msg_cut_user"))?.last
+  ab(["mouse", "move", String(Math.round(parked.x + parked.w / 2)), String(Math.round(cut.scTop + parked.top + Math.min(parked.h / 2, 12)))])
+  await sleep(300)
+  const after = js(TURN_ROWS("msg_cut_user"))?.last
+  ok("turnfooter", !!before && before.op === "0" && before.pe === "none" && !!after && after.op === "1" && after.pe === "auto", "the footer hides until the row is hovered", JSON.stringify({ before: before && [before.op, before.pe], after: after && [after.op, after.pe] }))
+  // the prompt's own footer: a stamped turn, an unstamped one, and a prompt
+  // that carries a picture and no text (it had no footer at all before)
+  const cutPrompt = PROMPT_INFO("msg_cut_user")
+  const noTextPrompt = PROMPT_INFO("msg_notext_user")
+  const onlyPrompt = PROMPT_INFO("msg_only_user")
+  ok("turnfooter", cutPrompt?.state === "captured" && noTextPrompt?.state === "muted" && onlyPrompt?.state === "muted", "the prompt's hover footer carries the request info of the turn it made, a prompt of only a picture included", JSON.stringify({ cutPrompt, noTextPrompt, onlyPrompt }))
+  js(`(() => { const row = [...document.querySelectorAll('[data-row-key]')].find((e) => e.dataset.rowKey === 'user-message:msg_cut_user'); const b = row?.querySelector('[data-slot="user-message-actions"] [data-osh-turn-info] button'); if (b) b.click(); return !!b })()`)
+  const dialog = await waitFor(async () => { const t = turnInfo(); return t.startsWith("overview|") ? t : false }, 6000, 250)
+  ok("turnfooter", !!dialog && /probe\/probe-1/.test(dialog) && /Variant/.test(dialog) && /high/.test(dialog) && /reasoningEffort/.test(dialog), "the prompt's button opens the turn's request: model, variant, parameters", String(dialog).slice(0, 200))
+  await closeInfo()
+  ok("turnfooter", total === 2 && js(`(() => { const t = ${textPart("screenshots are attached")}; return t ? !!t.querySelector('[data-slot="text-part-copy-wrapper"]') && !t.querySelector('[data-osh-turn-footer]') : null })()`) === true, "a turn that ends on its text keeps the kit's footer inside that text, nowhere else", `footers=${total}`)
+  // a closed active turn that ends on its TEXT shows the kit's footer too
+  // (the trailing turn of a live share stayed "working" until the next
+  // prompt): a new prompt and its reply arrive over the socket
+  await rigPost(LIVE, "/__append?role=user&text=" + encodeURIComponent("Follow-up after the interrupt"))
+  await rigPost(LIVE, "/__append?role=assistant&bytes=300")
+  const live = await waitFor(async () => {
+    const v = js(`(() => { const t = ${textPart("Live update 2")}; return t ? { footer: !!t.querySelector('[data-slot="text-part-copy-wrapper"]'), info: !!t.querySelector('[data-osh-turn-info="muted"]') } : null })()`)
+    return v && v.footer ? v : false
+  }, 10_000, 250)
+  ok("turnfooter", !!live && live.info && PROMPT_INFO("msg_live_1")?.state === "muted", "a closed turn that ends on its text shows the kit's footer while it is the live share's active turn", JSON.stringify(live))
+  const still = js(TURN_ROWS("msg_cut_user"))
+  ok("turnfooter", still?.footers === 1 && !!still.last?.footer && js(`document.querySelectorAll('[data-osh-turn-footer]').length`) === 2, "the interrupted turn keeps its footer once it is no longer the active one", JSON.stringify({ footers: still?.footers }))
+  ok("turnfooter", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
+
 // Pictures a share carries: inline, by reference (`media:<hash>`, fetched
 // from the server when shown), a read result of each kind, and a read from
 // a share made before tool attachments existed (never a fake picture).
@@ -1005,8 +1103,10 @@ check("attachments", async () => {
     js(`(() => { const sc = document.querySelector('[data-transcript-scroll]'); if (sc) sc.scrollTop = sc.scrollHeight; return 1 })()`)
     await sleep(800)
     js(`(() => { const sc = document.querySelector('[data-transcript-scroll]'); if (sc) sc.scrollTop = sc.scrollHeight; return 1 })()`)
+    // (the fixture holds a second prompt of one picture: the box with both
+    // pictures is the one meant here)
     const skin = await waitFor(async () => {
-      const v = js(`(() => { const box = document.querySelector('[data-slot="osh-prompt-files"]'); if (!box) return false; const imgs = [...box.querySelectorAll('[data-slot="osh-attachment-image"]')]; return imgs.length === 2 && imgs.every((i) => i.naturalWidth > 0) ? imgs.map((i) => i.src.slice(0, 5)) : false })()`)
+      const v = js(`(() => { for (const box of document.querySelectorAll('[data-slot="osh-prompt-files"]')) { const imgs = [...box.querySelectorAll('[data-slot="osh-attachment-image"]')]; if (imgs.length === 2 && imgs.every((i) => i.naturalWidth > 0)) return imgs.map((i) => i.src.slice(0, 5)) } return false })()`)
       return v || false
     }, 10000, 250)
     ok("attachments", !!skin && skin.includes("blob:") && skin.includes("data:"), `the ${view} view shows the prompt's pictures too`, JSON.stringify(skin))
@@ -1015,7 +1115,7 @@ check("attachments", async () => {
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "attachments"]
+const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "turnfooter", "attachments"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

@@ -2,8 +2,9 @@
 // system prompt it ran with and the tools it carried. Everything comes from
 // the plugin's request capture: `system_prompt` / `tools` items per session
 // and each assistant message's `metadata.openshare.req` stamp naming them.
-// Turn footer (classic, conversation) and the skins' meta line both open the
-// same host dialog; the host resolves the stamp against the fold.
+// Turn footer (classic, conversation), the prompt's own footer and the
+// skins' meta line all open the same host dialog; the host resolves the
+// stamp against the fold.
 // A settled turn without a stamp still opens it: the message's own facts
 // (model, agent, time, tokens, cost) are on the page whatever the plugin
 // saw, and an explicit "not captured" beats a button that comes and goes.
@@ -17,6 +18,7 @@ import { Tooltip } from "@opencode/ui/tooltip"
 import { useFileComponent } from "@opencode/ui/context/file"
 import { Markdown } from "@opencode/session-ui/markdown"
 import type { RequestInfo, ShareData } from "./fold"
+import { visibleMessages } from "./fold"
 
 export type TurnInfoRequest = { sessionID?: string; messageID: string }
 
@@ -57,6 +59,37 @@ export function requestInfo(data: ShareData, req: TurnInfoRequest): RequestInfo 
     prompt: stamp?.prompt ? prompts.find((p) => p.id === stamp.prompt) : undefined,
     tools: stamp?.tools ? tools.find((t) => t.id === stamp.tools) : undefined,
   }
+}
+
+const settled = (m: Record<string, any>) =>
+  !!m.metadata?.openshare?.req || m.time?.completed !== undefined || !!m.finish || !!m.error
+
+/** The assistant message that answers for a PROMPT's turn: its first
+ *  stamped one (the request the turn opened with), else its first. undefined
+ *  while nothing answers the prompt, or while its answer runs on uncaptured:
+ *  the same rule that hides the button on a message. Read from the sorted
+ *  view the timeline groups by (a raw list is only sorted while unloaded
+ *  prompts sit in it): a prompt is followed by its answers up to the next
+ *  prompt or shell message; an unloaded body is no evidence either way. */
+export function turnMessage(data: ShareData | undefined, sessionID: string | undefined, userMessageID: string) {
+  if (!data) return undefined
+  const sids = sessionID ? [sessionID] : Object.keys(data.message)
+  for (const sid of sids) {
+    if (sid === "constructor") continue
+    const list = visibleMessages(data, sid)
+    const at = list.findIndex((m) => m?.id === userMessageID)
+    if (at < 0) continue
+    const answers: Record<string, any>[] = []
+    for (let i = at + 1; i < list.length; i++) {
+      const m = list[i] as Record<string, any> | undefined
+      if (m?.type === "user" || m?.type === "shell") break
+      if (m?._oshUnloaded || m?.type !== "assistant") continue
+      answers.push(m)
+    }
+    const first = answers.find((m) => m.metadata?.openshare?.req) ?? answers[0]
+    return first && settled(first) ? first : undefined
+  }
+  return undefined
 }
 
 type Tab = "overview" | "prompt" | "tools"
@@ -131,6 +164,10 @@ type DialogInfo = RequestInfo & { message?: Record<string, any> }
  *  kobalte's content, which only the stack provides a root for) */
 export function TurnInfoHost(props: { data: ShareData | undefined }) {
   const dialog = useDialog()
+  // bridge for the vendored prompt footer: the message whose request a
+  // prompt's button opens. Reads the data prop, so a caller's memo tracks it.
+  ;(globalThis as any).__oshTurnMessage = (sessionID: string, userMessageID: string) =>
+    turnMessage(props.data, sessionID, userMessageID)
   createEffect(
     on(
       open,

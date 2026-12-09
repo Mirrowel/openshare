@@ -261,5 +261,82 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
     },
   })
 
+  // turns after the generated ones:
+  //  - a turn that never wrote text, and the interrupt shape (a new prompt
+  //    arrives while a tool runs, so a tool call follows the text). Their
+  //    footer (time, copy, request info) sits under the last tool row, and
+  //    the prompt's own footer carries the request info.
+  //  - a prompt with a picture and no text: its footer exists for the sake
+  //    of the turn's request info alone.
+  //  - the interrupted turn is the TRAILING one: on a live share the last
+  //    turn stays the active one, and a closed active turn carries its
+  //    footer all the same (a streaming one does not).
+  items.push({ type: "message", sessionID: ROOT, data: { id: "msg_notext_user", type: "user", time: { created: 65_001 }, text: "List the fixtures only" } })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_notext_as",
+      type: "assistant",
+      modelID: "md_probe",
+      time: { created: 65_002, completed: 65_900 },
+      content: [
+        { type: "reasoning", text: "One glob call answers it.", time: { start: 65_003, end: 65_100 } },
+        tool("prt_notext_glob", "glob", { pattern: "fixtures/*" }, { content: "fixtures/a.json\nfixtures/b.json" }),
+      ],
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_only_user",
+      type: "user",
+      time: { created: 67_001 },
+      text: "",
+      files: [{ mime: "image/png", source: { type: "inline" }, name: "only.png", data: PNG("only") }],
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_only_as",
+      type: "assistant",
+      modelID: "md_probe",
+      time: { created: 67_002, completed: 67_900 },
+      content: [{ type: "text", text: "ONLY FILES MARKER: the screenshot is read; here is what it shows." }],
+    },
+  })
+  items.push({ type: "message", sessionID: ROOT, data: { id: "msg_cut_user", type: "user", time: { created: 71_001 }, text: "Start the quota probe, then wait for my go" } })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_cut_as1",
+      type: "assistant",
+      modelID: "md_probe",
+      model: { id: "probe-1", providerID: "probe", variant: "high" },
+      time: { created: 71_002, completed: 71_600 },
+      content: [
+        { type: "reasoning", text: "The probe script exists; run it with --nocapture and read the summary.", time: { start: 71_003, end: 71_200 } },
+        { type: "text", text: "CUT TURN MARKER: quota probe scheduled. Starting the measurement now, it takes about a minute." },
+      ],
+      metadata: { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: { temperature: 0.7, topP: 0.9, maxOutputTokens: 8000, options: { reasoningEffort: "high" } } } } },
+    },
+  })
+  items.push({
+    type: "message",
+    sessionID: ROOT,
+    data: {
+      id: "msg_cut_as2",
+      type: "assistant",
+      modelID: "md_probe",
+      time: { created: 71_700, completed: 72_400 },
+      error: { name: "AbortError", type: "abort", message: "The user aborted the request" },
+      content: [tool("prt_cut_bash", "shell", { command: "cargo test -- --nocapture" }, { content: "running 4 tests\ntest result: ok" })],
+    },
+  })
+
   return { items, root: ROOT, spawnTurns, bigThinkingTurn, bigChildTurn, attachments, refHash: REF_HASH }
 }

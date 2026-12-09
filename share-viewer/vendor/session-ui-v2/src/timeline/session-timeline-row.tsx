@@ -39,6 +39,7 @@ import {
 } from "../message/current-message"
 import {
   AssistantReasoningContent,
+  AssistantTurnFooter,
   SessionCompactionMessage,
   SessionCompactionQueued,
 } from "../message/message-content"
@@ -226,35 +227,58 @@ export function createSessionTimelineRowRenderer(input: {
       : undefined
   }
 
-  // openshare fork: an interrupted turn can end on a tool call AFTER its
-  // last text part. The in-text footer then renders in a carved gap
-  // between the completion and its tool call - worse than no footer. The
-  // turn carries tool output after its text, so the reader loses nothing
-  // by having no copy footer on it: suppress the footer entirely for
-  // that shape.
-  const turnEndsOnNonText = (messageID: string) => {
-    if (workingTurn(messageID)) return false
+  // openshare fork: the kit's copyContentID above without its `workingTurn`
+  // guard: the text part that carries a closed turn's footer
+  const footerTextID = (messageID: string) => {
+    const message = input.projection
+      .assistantMessagesByParent()
+      .get(messageID)
+      ?.findLast((message) => message.content.some((content) => content.type === "text" && !!content.text.trim()))
+
+    return message
+      ? Timeline.contentEntries(message).findLast(
+          (entry) => entry.content.type === "text" && !!entry.content.text.trim(),
+        )?.id
+      : undefined
+  }
+
+  // openshare fork: a turn streams until its LAST message closes (completed,
+  // errored or interrupted), not until the session idles: on a live share
+  // the last turn stays the active, "working" one until the next prompt, so
+  // a turn that just finished or was interrupted would show no footer there
+  const turnIsStreaming = (messageID: string) => {
+    if (!workingTurn(messageID)) return false
+
+    const last = input.projection.assistantMessagesByParent().get(messageID)?.at(-1)
+
+    return !last || (last.time.completed === undefined && !last.error && !(last as { finish?: unknown }).finish)
+  }
+
+  // openshare fork: a turn can end on a tool call AFTER its last text part.
+  // The in-text footer then renders in a carved gap between the completion
+  // and its tool call - worse than no footer. So the footer moves: a turn
+  // whose last entry is not the text part carrying it (a tool call or
+  // reasoning after the text, or no text at all) shows nothing inside its
+  // text, and the same footer under its LAST assistant row instead
+  // (AssistantTurnFooter, below).
+  const turnEndsOffText = (messageID: string) => {
+    if (turnIsStreaming(messageID)) return false
 
     const messages = input.projection.assistantMessagesByParent().get(messageID) ?? emptyAssistantMessages
 
-    let lastTextEntryID: string | undefined
     let lastEntryID: string | undefined
 
     for (const message of messages) {
-      for (const entry of Timeline.contentEntries(message)) {
-        lastEntryID = entry.id
-
-        if (entry.content.type === "text" && !!(entry.content as { text?: string }).text?.trim()) {
-          lastTextEntryID = entry.id
-        }
-      }
+      for (const entry of Timeline.contentEntries(message)) lastEntryID = entry.id
     }
 
-    return !!lastTextEntryID && !!lastEntryID && lastEntryID !== lastTextEntryID
+    return !!lastEntryID && footerTextID(messageID) !== lastEntryID
   }
 
   const copyContentIDWithRelocation = (messageID: string) => {
-    return turnEndsOnNonText(messageID) ? null : copyContentID(messageID)
+    if (turnIsStreaming(messageID)) return null
+
+    return turnEndsOffText(messageID) ? null : footerTextID(messageID)
   }
 
   const padding = () => input.padding?.() ?? "px-4 md:px-6"
@@ -1122,12 +1146,47 @@ export function createSessionTimelineRowRenderer(input: {
       // Construct once per row key, not inside JSX that reruns when group refs change.
       const content = renderAssistant(current, onSizeChange)
 
+      // openshare fork: the footer of a turn that ends off its text sits under
+      // the turn's last assistant row. It speaks for the turn's first stamped
+      // message, copies its last text and shows the interrupt of its last
+      // message. The cheap row test comes first: `turnEndsOffText` walks the
+      // turn, and only the turn's last row gets the footer.
+      const footer = createMemo(() => {
+        const row = current()
+
+        if (input.projection.lastAssistantGroupKey().get(row.userMessageID) !== row.group.key || !turnEndsOffText(row.userMessageID)) return undefined
+
+        const messages = input.projection.assistantMessagesByParent().get(row.userMessageID) ?? emptyAssistantMessages
+        const info = messages.find((message) => (message.metadata as any)?.openshare?.req) ?? messages[0]
+        if (!info) return undefined
+
+        let text: string | undefined
+
+        for (const message of messages) {
+          for (const entry of Timeline.contentEntries(message)) {
+            if (entry.content.type === "text" && entry.content.text.trim()) text = entry.content.text
+          }
+        }
+
+        return { info, end: messages.at(-1)!, text, duration: duration(row.userMessageID) }
+      })
+
       return (
         <Frame row={current()}>
           <div data-slot="session-turn-message-container" class={`w-full ${padding()}`}>
             <div data-slot="session-turn-assistant-content" aria-hidden={workingTurn(current().userMessageID)}>
               {content}
             </div>
+            <Show when={footer()}>
+              {(footer) => (
+                <AssistantTurnFooter
+                  message={footer().info}
+                  end={footer().end}
+                  text={footer().text}
+                  turnDurationMs={footer().duration}
+                />
+              )}
+            </Show>
           </div>
         </Frame>
       )

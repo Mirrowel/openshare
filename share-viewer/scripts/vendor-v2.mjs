@@ -1756,12 +1756,19 @@ $2`,
     }
   }
 
-  // vendor fork (session-timeline-row): suppressed turn footer. An
-  // interrupted turn can end on a tool call AFTER its last text part;
-  // the kit parks the copy/model footer inside that text part, carving a
-  // gap between the completion and its tool call. The turn ends on tool
-  // output, so the reader loses nothing: the footer is suppressed
-  // entirely for that shape.
+  // vendor fork (session-timeline-row): the footer of a turn that ends
+  // off its last text part. An interrupted turn can end on a tool call
+  // AFTER its last text part; the kit parks the copy/model footer inside
+  // that text part, carving a gap between the completion and its tool
+  // call. `copyContentIDWithRelocation` suppresses the in-text footer for
+  // that shape (and for a turn with no text at all), and the turn's LAST
+  // assistant row renders `AssistantTurnFooter` under itself instead:
+  // time, copy and request info where the turn ends. The same helpers
+  // decide "still streaming" by the turn's last message (`turnIsStreaming`),
+  // not by the session: on a live share the last turn stays the active one
+  // until the next prompt, and the kit's `workingTurn` guard would leave a
+  // closed turn there with no footer; `footerTextID` is the kit's
+  // `copyContentID` without that guard.
   {
     const p = join(ROOT, "vendor/session-ui-v2/src/timeline/session-timeline-row.tsx")
     if (existsSync(p)) {
@@ -1769,9 +1776,28 @@ $2`,
       const has = s.includes("const copyContentIDWithRelocation")
       if (!has) {
         const must = (cond, what) => {
-          if (!cond) throw new Error("vendor-v2: suppressed-footer fork failed (" + what + ") - upstream drifted")
+          if (!cond) throw new Error("vendor-v2: turn-footer fork failed (" + what + ") - upstream drifted")
         }
         let before = s
+        s = s.replace(
+          [
+            "import {",
+            "  AssistantReasoningContent,",
+            "  SessionCompactionMessage,",
+            "  SessionCompactionQueued,",
+            "} from \"../message/message-content\"",
+          ].join("\n"),
+          [
+            "import {",
+            "  AssistantReasoningContent,",
+            "  AssistantTurnFooter,",
+            "  SessionCompactionMessage,",
+            "  SessionCompactionQueued,",
+            "} from \"../message/message-content\"",
+          ].join("\n"),
+        )
+        must(s !== before, "import")
+        before = s
         s = s.replace(
           '                showAssistantCopyPartID={copyContentID(row().userMessageID)}',
           '                showAssistantCopyPartID={copyContentIDWithRelocation(row().userMessageID)}',
@@ -1779,80 +1805,177 @@ $2`,
         must(s !== before, "callsite")
         before = s
         s = s.replace(
-          `  const copyContentID = (messageID: string) => {
-    if (workingTurn(messageID)) return null
-
-    const message = input.projection
-      .assistantMessagesByParent()
-      .get(messageID)
-      ?.findLast((message) => message.content.some((content) => content.type === "text" && !!content.text.trim()))
-
-    return message
-      ? Timeline.contentEntries(message).findLast(
-          (entry) => entry.content.type === "text" && !!entry.content.text.trim(),
-        )?.id
-      : undefined
-  }`,
-          `  const copyContentID = (messageID: string) => {
-    if (workingTurn(messageID)) return null
-
-    const message = input.projection
-      .assistantMessagesByParent()
-      .get(messageID)
-      ?.findLast((message) => message.content.some((content) => content.type === "text" && !!content.text.trim()))
-
-    return message
-      ? Timeline.contentEntries(message).findLast(
-          (entry) => entry.content.type === "text" && !!entry.content.text.trim(),
-        )?.id
-      : undefined
-  }
-
-  // openshare fork: an interrupted turn can end on a tool call AFTER its
-  // last text part. The in-text footer then renders in a carved gap
-  // between the completion and its tool call - worse than no footer. The
-  // turn carries tool output after its text, so the reader loses nothing
-  // by having no copy footer on it: suppress the footer entirely for
-  // that shape.
-  const turnEndsOnNonText = (messageID: string) => {
-    if (workingTurn(messageID)) return false
-
-    const messages = input.projection.assistantMessagesByParent().get(messageID) ?? emptyAssistantMessages
-
-    let lastTextEntryID: string | undefined
-    let lastEntryID: string | undefined
-
-    for (const message of messages) {
-      for (const entry of Timeline.contentEntries(message)) {
-        lastEntryID = entry.id
-
-        if (entry.content.type === "text" && !!(entry.content as { text?: string }).text?.trim()) {
-          lastTextEntryID = entry.id
-        }
-      }
-    }
-
-    return !!lastTextEntryID && !!lastEntryID && lastEntryID !== lastTextEntryID
-  }
-
-  const copyContentIDWithRelocation = (messageID: string) => {
-    return turnEndsOnNonText(messageID) ? null : copyContentID(messageID)
-  }`,
+          [
+            "  const copyContentID = (messageID: string) => {",
+            "    if (workingTurn(messageID)) return null",
+            "",
+            "    const message = input.projection",
+            "      .assistantMessagesByParent()",
+            "      .get(messageID)",
+            "      ?.findLast((message) => message.content.some((content) => content.type === \"text\" && !!content.text.trim()))",
+            "",
+            "    return message",
+            "      ? Timeline.contentEntries(message).findLast(",
+            "          (entry) => entry.content.type === \"text\" && !!entry.content.text.trim(),",
+            "        )?.id",
+            "      : undefined",
+            "  }",
+          ].join("\n"),
+          [
+            "  const copyContentID = (messageID: string) => {",
+            "    if (workingTurn(messageID)) return null",
+            "",
+            "    const message = input.projection",
+            "      .assistantMessagesByParent()",
+            "      .get(messageID)",
+            "      ?.findLast((message) => message.content.some((content) => content.type === \"text\" && !!content.text.trim()))",
+            "",
+            "    return message",
+            "      ? Timeline.contentEntries(message).findLast(",
+            "          (entry) => entry.content.type === \"text\" && !!entry.content.text.trim(),",
+            "        )?.id",
+            "      : undefined",
+            "  }",
+            "",
+            "  // openshare fork: the kit's copyContentID above without its `workingTurn`",
+            "  // guard: the text part that carries a closed turn's footer",
+            "  const footerTextID = (messageID: string) => {",
+            "    const message = input.projection",
+            "      .assistantMessagesByParent()",
+            "      .get(messageID)",
+            "      ?.findLast((message) => message.content.some((content) => content.type === \"text\" && !!content.text.trim()))",
+            "",
+            "    return message",
+            "      ? Timeline.contentEntries(message).findLast(",
+            "          (entry) => entry.content.type === \"text\" && !!entry.content.text.trim(),",
+            "        )?.id",
+            "      : undefined",
+            "  }",
+            "",
+            "  // openshare fork: a turn streams until its LAST message closes (completed,",
+            "  // errored or interrupted), not until the session idles: on a live share",
+            "  // the last turn stays the active, \"working\" one until the next prompt, so",
+            "  // a turn that just finished or was interrupted would show no footer there",
+            "  const turnIsStreaming = (messageID: string) => {",
+            "    if (!workingTurn(messageID)) return false",
+            "",
+            "    const last = input.projection.assistantMessagesByParent().get(messageID)?.at(-1)",
+            "",
+            "    return !last || (last.time.completed === undefined && !last.error && !(last as { finish?: unknown }).finish)",
+            "  }",
+            "",
+            "  // openshare fork: a turn can end on a tool call AFTER its last text part.",
+            "  // The in-text footer then renders in a carved gap between the completion",
+            "  // and its tool call - worse than no footer. So the footer moves: a turn",
+            "  // whose last entry is not the text part carrying it (a tool call or",
+            "  // reasoning after the text, or no text at all) shows nothing inside its",
+            "  // text, and the same footer under its LAST assistant row instead",
+            "  // (AssistantTurnFooter, below).",
+            "  const turnEndsOffText = (messageID: string) => {",
+            "    if (turnIsStreaming(messageID)) return false",
+            "",
+            "    const messages = input.projection.assistantMessagesByParent().get(messageID) ?? emptyAssistantMessages",
+            "",
+            "    let lastEntryID: string | undefined",
+            "",
+            "    for (const message of messages) {",
+            "      for (const entry of Timeline.contentEntries(message)) lastEntryID = entry.id",
+            "    }",
+            "",
+            "    return !!lastEntryID && footerTextID(messageID) !== lastEntryID",
+            "  }",
+            "",
+            "  const copyContentIDWithRelocation = (messageID: string) => {",
+            "    if (turnIsStreaming(messageID)) return null",
+            "",
+            "    return turnEndsOffText(messageID) ? null : footerTextID(messageID)",
+            "  }",
+          ].join("\n"),
         )
         must(s.includes("const copyContentIDWithRelocation"), "helper insert")
+        before = s
+        s = s.replace(
+          [
+            "      // Construct once per row key, not inside JSX that reruns when group refs change.",
+            "      const content = renderAssistant(current, onSizeChange)",
+            "",
+            "      return (",
+            "        <Frame row={current()}>",
+            "          <div data-slot=\"session-turn-message-container\" class={`w-full ${padding()}`}>",
+            "            <div data-slot=\"session-turn-assistant-content\" aria-hidden={workingTurn(current().userMessageID)}>",
+            "              {content}",
+            "            </div>",
+            "          </div>",
+            "        </Frame>",
+            "      )",
+          ].join("\n"),
+          [
+            "      // Construct once per row key, not inside JSX that reruns when group refs change.",
+            "      const content = renderAssistant(current, onSizeChange)",
+            "",
+            "      // openshare fork: the footer of a turn that ends off its text sits under",
+            "      // the turn's last assistant row. It speaks for the turn's first stamped",
+            "      // message, copies its last text and shows the interrupt of its last",
+            "      // message. The cheap row test comes first: `turnEndsOffText` walks the",
+            "      // turn, and only the turn's last row gets the footer.",
+            "      const footer = createMemo(() => {",
+            "        const row = current()",
+            "",
+            "        if (input.projection.lastAssistantGroupKey().get(row.userMessageID) !== row.group.key || !turnEndsOffText(row.userMessageID)) return undefined",
+            "",
+            "        const messages = input.projection.assistantMessagesByParent().get(row.userMessageID) ?? emptyAssistantMessages",
+            "        const info = messages.find((message) => (message.metadata as any)?.openshare?.req) ?? messages[0]",
+            "        if (!info) return undefined",
+            "",
+            "        let text: string | undefined",
+            "",
+            "        for (const message of messages) {",
+            "          for (const entry of Timeline.contentEntries(message)) {",
+            "            if (entry.content.type === \"text\" && entry.content.text.trim()) text = entry.content.text",
+            "          }",
+            "        }",
+            "",
+            "        return { info, end: messages.at(-1)!, text, duration: duration(row.userMessageID) }",
+            "      })",
+            "",
+            "      return (",
+            "        <Frame row={current()}>",
+            "          <div data-slot=\"session-turn-message-container\" class={`w-full ${padding()}`}>",
+            "            <div data-slot=\"session-turn-assistant-content\" aria-hidden={workingTurn(current().userMessageID)}>",
+            "              {content}",
+            "            </div>",
+            "            <Show when={footer()}>",
+            "              {(footer) => (",
+            "                <AssistantTurnFooter",
+            "                  message={footer().info}",
+            "                  end={footer().end}",
+            "                  text={footer().text}",
+            "                  turnDurationMs={footer().duration}",
+            "                />",
+            "              )}",
+            "            </Show>",
+            "          </div>",
+            "        </Frame>",
+            "      )",
+          ].join("\n"),
+        )
+        must(s !== before, "last-row footer")
         writeFileSync(p, s)
       }
     }
   }
 
-  // vendor fork (message-content): request-info button in the turn footer.
-  // A settled assistant message gets an info button after the copy/model
-  // footer, stamped by the plugin's request capture
-  // (metadata.openshare.req) or not: an unstamped one opens the same
-  // dialog on the message's own facts and says the request was not
-  // captured, marked by data-osh-turn-info="muted". The button opens the
-  // viewer's request-info dialog through the __oshTurnInfo bridge
-  // (vendored code must not import from src/).
+  // vendor fork (message-content): request info on a turn's footers.
+  // `TurnInfoButton` opens the viewer's request-info dialog through the
+  // __oshTurnInfo bridge (vendored code must not import from src/), for
+  // every footer that speaks for a message: the turn's text footer (a
+  // settled message gets the button whether or not the plugin captured the
+  // request: data-osh-turn-info="muted" when not), the PROMPT's own footer
+  // (the answering message comes from the __oshTurnMessage bridge, as
+  // __oshStamp) and `AssistantTurnFooter`, the footer a turn that ends off
+  // its text renders under its last assistant row. A prompt of only
+  // attachments has no footer upstream; the footer's own condition admits
+  // `turnAnswer()` so the button has a home there.
   {
     const p = join(ROOT, "vendor/session-ui-v2/src/message/message-content.tsx")
     if (existsSync(p)) {
@@ -1864,52 +1987,212 @@ $2`,
         }
         let before = s
         s = s.replace(
-          '    icon: "check" | "copy" | "reset" | "fork" | "arrow-down-to-line" | "outline-trash"',
-          '    icon: "check" | "copy" | "reset" | "fork" | "arrow-down-to-line" | "outline-trash" | "info"',
+          "    icon: \"check\" | \"copy\" | \"reset\" | \"fork\" | \"arrow-down-to-line\" | \"outline-trash\"",
+          "    icon: \"check\" | \"copy\" | \"reset\" | \"fork\" | \"arrow-down-to-line\" | \"outline-trash\" | \"info\"",
         )
         must(s !== before, "icon union")
         before = s
         s = s.replace(
           [
-            "        <Show when={meta().length > 0}>",
-            '          <span data-slot="text-part-meta">',
-            '            <MetaItems items={meta()} slot="text-part" />',
-            "          </span>",
             "        </Show>",
             "      </div>",
+            "    )",
+            "  }",
+            "}",
+            "",
+            "export function AssistantReasoningContent(props: {",
           ].join("\n"),
           [
-            "        <Show when={meta().length > 0}>",
-            '          <span data-slot="text-part-meta">',
-            '            <MetaItems items={meta()} slot="text-part" />',
-            "          </span>",
             "        </Show>",
-            "        {(() => {",
-            "          // a settled turn opens its request info whether or not the plugin captured the request",
-            "          const infoMessage = props.message as any",
-            "          const captured = !!infoMessage.metadata?.openshare?.req",
-            '          return !captured && !infoMessage.time?.completed && !infoMessage.finish && !infoMessage.error ? null : (',
-            '            <span data-osh-turn-info={captured ? "captured" : "muted"}>',
-            "              <MessageActionButton",
-            '                icon="info"',
-            '                size="small"',
-            '                label={captured ? "Request info" : "Request info (not captured)"}',
-            "                onMouseDown={(event) => event.preventDefault()}",
-            "                onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}",
-            '                aria-label={captured ? "Request info" : "Request info (not captured)"}',
-            "              />",
-            "            </span>",
-            "          )",
-            "        })()}",
+            "        <TurnInfoButton message={props.message} />",
             "      </div>",
+            "    )",
+            "  }",
+            "}",
+            "",
+            "export function AssistantReasoningContent(props: {",
           ].join("\n"),
         )
-        must(s.includes("data-osh-turn-info="), "footer button")
+        must(s !== before, "footer button")
+        before = s
+        s = s.replace(
+          [
+            "  return { running, done, stem, ending: { running: running.slice(stem.length), done: done.slice(stem.length) } }",
+            "}",
+            "",
+            "export function AssistantTextContent(props: {",
+          ].join("\n"),
+          [
+            "  return { running, done, stem, ending: { running: running.slice(stem.length), done: done.slice(stem.length) } }",
+            "}",
+            "",
+            "// openshare fork: a message's request-info button, for every footer that",
+            "// speaks for it. A settled message gets it whether or not the plugin",
+            "// captured the request (`data-osh-turn-info=\"muted\"` when not: the dialog",
+            "// then says so); one still running uncaptured has nothing to show. Opens",
+            "// the viewer's request-info dialog through the __oshTurnInfo bridge",
+            "// (vendored code must not import from src/).",
+            "function TurnInfoButton(props: { message: SessionMessageAssistant }) {",
+            "  const captured = () => !!(props.message.metadata as any)?.openshare?.req",
+            "  const settled = () =>",
+            "    captured() || props.message.time.completed !== undefined || !!props.message.finish || !!props.message.error",
+            "",
+            "  return (",
+            "    <Show when={settled()}>",
+            "      <span data-osh-turn-info={captured() ? \"captured\" : \"muted\"}>",
+            "        <MessageActionButton",
+            "          icon=\"info\"",
+            "          size=\"small\"",
+            "          label={captured() ? \"Request info\" : \"Request info (not captured)\"}",
+            "          onMouseDown={(event) => event.preventDefault()}",
+            "          onClick={() => (globalThis as any).__oshTurnInfo?.({ messageID: props.message.id })}",
+            "          aria-label={captured() ? \"Request info\" : \"Request info (not captured)\"}",
+            "        />",
+            "      </span>",
+            "    </Show>",
+            "  )",
+            "}",
+            "",
+            "// openshare fork: the footer of a turn that does not end on its last text",
+            "// part (a tool call or reasoning closes it, or it has no text at all). The",
+            "// kit parks the footer inside that text part, which carves a gap between the",
+            "// completion and the tool call after it; under the turn's LAST row the",
+            "// reader finds it where the turn ends. `message` opens the request info,",
+            "// `end` is the turn's last message (its interrupt), `text` is what the copy",
+            "// button takes.",
+            "export function AssistantTurnFooter(props: {",
+            "  message: SessionMessageAssistant",
+            "  end: SessionMessageAssistant",
+            "  text?: string",
+            "  turnDurationMs?: number | null",
+            "}) {",
+            "  const data = useData()",
+            "  const i18n = useI18n()",
+            "  const numfmt = createMemo(() => new Intl.NumberFormat(i18n.locale()))",
+            "  const mobile = createMediaQuery(\"(max-width: 767px)\")",
+            "",
+            "  const interrupted = () => {",
+            "    const type = props.end.error?.type.toLowerCase()",
+            "",
+            "    return !!type && (type.includes(\"abort\") || type.includes(\"interrupt\"))",
+            "  }",
+            "",
+            "  const labels = createMemo<MetaItem[]>(() => {",
+            "    const agent = agentLabel(props.message.agent, data.agents)",
+            "",
+            "    return [...(agent ? [{ label: agent }] : []), ...modelItems(data, props.message.model)]",
+            "  })",
+            "",
+            "  const duration = createMemo(() => {",
+            "    const completed = props.message.time.completed",
+            "",
+            "    const ms = props.turnDurationMs === null ? -1 : props.turnDurationMs !== undefined ? props.turnDurationMs : completed !== undefined ? completed - props.message.time.created : -1",
+            "",
+            "    if (!(ms >= 0)) return \"\"",
+            "    const total = Math.round(ms / 1000)",
+            "",
+            "    if (total < 60) return i18n.t(\"ui.message.duration.seconds\", { count: numfmt().format(total) })",
+            "",
+            "    return i18n.t(\"ui.message.duration.minutesSeconds\", {",
+            "      minutes: numfmt().format(Math.floor(total / 60)),",
+            "      seconds: numfmt().format(total % 60),",
+            "    })",
+            "  })",
+            "",
+            "  const meta = createMemo<MetaItem[]>(() => [",
+            "    ...(mobile() ? [] : labels()),",
+            "    ...[duration(), interrupted() ? i18n.t(\"ui.message.interrupted\") : \"\"].flatMap((label) =>",
+            "      label ? [{ label }] : [],",
+            "    ),",
+            "  ])",
+            "",
+            "  const [copied, setCopied] = createSignal(false)",
+            "",
+            "  const copy = async () => {",
+            "    if (!props.text || !(await writeClipboard(props.text))) return",
+            "    setCopied(true)",
+            "    setTimeout(() => setCopied(false), 2000)",
+            "  }",
+            "",
+            "  return (",
+            "    <div data-slot=\"text-part-copy-wrapper\" data-osh-turn-footer=\"\" data-interrupted={interrupted() ? \"\" : undefined}>",
+            "      <Show when={props.text}>",
+            "        <MessageActionButton",
+            "          icon={copied() ? \"check\" : \"copy\"}",
+            "          size=\"small\"",
+            "          label={copied() ? i18n.t(\"ui.message.copied\") : i18n.t(\"ui.message.copyResponse\")}",
+            "          onMouseDown={(event) => event.preventDefault()}",
+            "          onClick={copy}",
+            "          aria-label={copied() ? i18n.t(\"ui.message.copied\") : i18n.t(\"ui.message.copyResponse\")}",
+            "        />",
+            "      </Show>",
+            "      <Show when={meta().length > 0}>",
+            "        <span data-slot=\"text-part-meta\">",
+            "          <MetaItems items={meta()} slot=\"text-part\" />",
+            "        </span>",
+            "      </Show>",
+            "      <TurnInfoButton message={props.message} />",
+            "    </div>",
+            "  )",
+            "}",
+            "",
+            "export function AssistantTextContent(props: {",
+          ].join("\n"),
+        )
+        must(s !== before, "footer components")
+        before = s
+        s = s.replace(
+          "  const metaLabels = createMemo(() => (mobile() ? [] : labels()))",
+          [
+            "  const metaLabels = createMemo(() => (mobile() ? [] : labels()))",
+            "",
+            "  // openshare fork: the prompt opens the request info of the turn it made.",
+            "  // The host resolves the answering message (__oshTurnMessage bridge, as",
+            "  // __oshStamp: vendored code must not import from src/); a memo, so a data",
+            "  // refold that changes nothing here re-renders nothing.",
+            "  const turnAnswer = createMemo(() => (globalThis as any).__oshTurnMessage?.(props.sessionID, props.message.id))",
+          ].join("\n"),
+        )
+        must(s !== before, "prompt memo")
+        before = s
+        s = s.replace(
+          [
+            "          </Menu.Context.Portal>",
+            "        </Menu.Context>",
+            "      </Show>",
+            "    </span>",
+            "  )",
+            "",
+            "  const renderAttachments = () => (",
+          ].join("\n"),
+          [
+            "          </Menu.Context.Portal>",
+            "        </Menu.Context>",
+            "      </Show>",
+            "      <Show when={turnAnswer()}>{(message) => <TurnInfoButton message={message()} />}</Show>",
+            "    </span>",
+            "  )",
+            "",
+            "  const renderAttachments = () => (",
+          ].join("\n"),
+        )
+        must(s !== before, "prompt button")
+        before = s
+        s = s.replace(
+          [
+            "      {/* Like the TUI, a pending steer of only attachments still offers its actions. */}",
+            "      <Show when={props.text || comments().length > 0 || pending()}>",
+          ].join("\n"),
+          [
+            "      {/* Like the TUI, a pending steer of only attachments still offers its actions. A prompt of only attachments made its turn too, so its footer opens that turn's request info (openshare fork). */}",
+            "      <Show when={props.text || comments().length > 0 || pending() || turnAnswer()}>",
+          ].join("\n"),
+        )
+        must(s !== before, "attachment-only footer")
         writeFileSync(p, s)
       }
     }
   }
-
   // vendor fork (markdown.tsx): paragraph-SHAPED fallback. Upstream's
   // fallback() joined the whole text with <br>, so a paragraph break
   // rendered as a full blank LINE while ready markdown uses
