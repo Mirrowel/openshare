@@ -4311,8 +4311,9 @@ export function createEngine(deps: EngineDeps): Engine {
     if (changed) markDurable(sid)
   }
 
-  /** versions a live record or a kept stamp names: the caps never
-   *  tombstone one of those */
+  /** versions a live record or a kept stamp names: the caps evict an
+   *  unnamed version before one of those, and an all-named set loses its
+   *  oldest */
   const namedVersions = (sid: string) => {
     const named = new Set<string>()
     for (const rec of reqLog.get(sid) ?? []) for (const key of [rec.prompt, rec.tools]) if (key) named.add(key)
@@ -4322,10 +4323,11 @@ export function createEngine(deps: EngineDeps): Engine {
 
   /** Save one version of a session's system_prompt / tools item (keyed by
    *  content hash, so an unchanged version is neither re-stored nor
-   *  re-sent). The cap holds for every version, named by a stamp or not:
-   *  the oldest ones past it are tombstoned, and a stamp that named one
-   *  loses that reference (its turn then says the prompt is no longer
-   *  kept) - a long session must not grow the store without end. */
+   *  re-sent). The cap holds: past it the oldest version no stamp or live
+   *  record names is tombstoned first, and only an all-named set loses its
+   *  oldest. A stamp keeps naming a pruned version (its turn then says the
+   *  prompt is captured but no longer kept) - a long session must not grow
+   *  the store without end, and an eviction never rewrites a stamp. */
   const saveVersioned = (sid: string, type: "system_prompt" | "tools", cap: number, data: Record<string, unknown> & { id: string }): string => {
     loadDurable(sid)
     let byType = versioned.get(sid)
@@ -4336,20 +4338,28 @@ export function createEngine(deps: EngineDeps): Engine {
     if (state.data.has(key)) return key
     state.keys.push(key)
     state.data.set(key, data)
-    const field = type === "system_prompt" ? "prompt" : "tools"
-    let unstamped = false
-    for (const id of state.keys.splice(0, Math.max(0, state.keys.length - cap))) {
-      state.data.delete(id)
-      deliver(sid, { key: `${type}/${sid}/${id}`, item: itemTombstone(type, sid, id) })
-      for (const stamp of durable.get(sid)?.values() ?? []) {
-        if (stamp[field] !== id) continue
-        delete stamp[field]
-        unstamped = true
+    const excess = state.keys.length - cap
+    if (excess > 0) {
+      // the version being saved stays: its live record lands right after
+      const named = namedVersions(sid)
+      named.add(key)
+      const evict: string[] = []
+      for (const id of state.keys) {
+        if (evict.length >= excess) break
+        if (!named.has(id)) evict.push(id)
+      }
+      for (const id of state.keys) {
+        if (evict.length >= excess) break
+        if (named.has(id) && !evict.includes(id)) evict.push(id)
+      }
+      for (const id of evict) {
+        state.keys.splice(state.keys.indexOf(id), 1)
+        state.data.delete(id)
+        deliver(sid, { key: `${type}/${sid}/${id}`, item: itemTombstone(type, sid, id) })
       }
     }
     deliver(sid, itemFor(type, data, sid))
     markDurable(sid)
-    if (unstamped) restampSession(sid)
     return key
   }
 

@@ -9,6 +9,7 @@
 //   - redact: detectors, user rules, tildization, zero-copy
 //   - sync-frames / fit-item: the chunk budgets, and the item cap the
 //     plugin clips to before sending (a port of the servers' clip)
+//   - request-store: the version cap's eviction order and stamp preservation
 // Env vars are set and restored around the config block and XDG is
 // redirected there (dist/config.js reads the settings home on load).
 
@@ -1130,6 +1131,96 @@ process.exit(0)
 } catch (e) {
   console.log("FAIL images block:", String(e.stack || e.message || e))
   failures.push("images: block crashed")
+}
+
+// request store: the version cap evicts an unnamed version before one a
+// stamp names, and a forced eviction never rewrites the stamps
+try {
+  const { createEngine } = await import(pathToFileURL(join(here(".."), "dist", "core.js")).href)
+  const { createHash } = await import("node:crypto")
+  const hashId = (text) => createHash("sha256").update(text).digest("hex").slice(0, 12)
+  const check = (name, cond, detail) => {
+    console.log(`${cond ? "PASS" : "FAIL"} request-store: ${name}${!cond && detail ? ` - ${detail}` : ""}`)
+    if (!cond) failures.push(`request-store: ${name}`)
+  }
+  const base = mkdtempSync(join(tmpdir(), "osh-reqstore-"))
+  const savedXdg = process.env.XDG_CONFIG_HOME
+  process.env.XDG_CONFIG_HOME = join(base, "xdg")
+  mkdirSync(process.env.XDG_CONFIG_HOME, { recursive: true })
+  // 12 stored versions (the system_prompt cap) and a 13th save to force one
+  // eviction; prompts share no tokens, so each one is a new version
+  const texts = Array.from({ length: 13 }, (_, i) => `system prompt ${i}: ` + Array.from({ length: 40 }, (_, k) => `v${i}w${k}`).join(" "))
+  const keys = texts.map(hashId)
+  const seedStore = (sid, stamped) => {
+    const spool = join(base, sid)
+    mkdirSync(spool, { recursive: true })
+    const stamps = {}
+    stamped.forEach((on, i) => {
+      if (on) stamps[`msg_${i}`] = { prompt: keys[i] }
+    })
+    const data = {}
+    for (let i = 0; i < 12; i++) data[keys[i]] = { id: keys[i], text: texts[i], created: i + 1 }
+    writeFileSync(join(spool, `requests-${sid}.json`), JSON.stringify({ v: 1, stamps, versions: { system_prompt: { keys: keys.slice(0, 12), data } } }))
+    return spool
+  }
+  const engineFor = (spool) => createEngine({
+    pluginDir: join(base, "plugin"),
+    options: { workerUrl: "https://evict.invalid", spoolDir: spool, shareMode: "all", urlFile: "none", announceStderr: "off" },
+  })
+  const readStore = (spool, sid) => JSON.parse(readFileSync(join(spool, `requests-${sid}.json`), "utf8"))
+  const A = "ses_reqstore_a"
+  // A..K are named by stamps, L (the newest stored one) is not: the save
+  // of M must prune L and keep the stamped oldest A
+  const spoolA = seedStore(A, [true, true, true, true, true, true, true, true, true, true, true, false])
+  const engineA = engineFor(spoolA)
+  engineA.noteRequest(A, { system: texts[12] })
+  await engineA.hooks.dispose()
+  const storeA = readStore(spoolA, A)
+  const keysA = storeA.versions?.system_prompt?.keys ?? []
+  check(
+    "a save past the cap keeps the stamped oldest and prunes the unnamed newest instead",
+    keysA.length === 12 && keysA.includes(keys[0]) && keysA.includes(keys[12]) && !keysA.includes(keys[11]),
+    `${keysA.length} keys, A=${keysA.includes(keys[0])} M=${keysA.includes(keys[12])} L=${keysA.includes(keys[11])}`,
+  )
+  check("...and its stamp still names A", storeA.stamps?.msg_0?.prompt === keys[0], JSON.stringify(storeA.stamps?.msg_0))
+  const B = "ses_reqstore_b"
+  // every stored version is named: the forced eviction takes the oldest
+  // named one, and no stamp loses its reference
+  const spoolB = seedStore(B, Array(12).fill(true))
+  const seedB = readStore(spoolB, B)
+  const engineB = engineFor(spoolB)
+  engineB.noteRequest(B, { system: texts[12] })
+  await engineB.hooks.dispose()
+  const storeB = readStore(spoolB, B)
+  const keysB = storeB.versions?.system_prompt?.keys ?? []
+  check(
+    "an all-named set evicts its oldest member",
+    keysB.length === 12 && !keysB.includes(keys[0]) && keysB.slice(0, 11).join() === keys.slice(1, 12).join() && keysB.includes(keys[12]),
+    `${keysB.length} keys`,
+  )
+  check(
+    "every stamp still names its version after the forced eviction (no restamp)",
+    JSON.stringify(storeB.stamps) === JSON.stringify(seedB.stamps) && storeB.stamps?.msg_0?.prompt === keys[0],
+    JSON.stringify(storeB.stamps),
+  )
+  const C = "ses_reqstore_c"
+  // nothing is stamped: the oldest stored version is the one to go
+  const spoolC = seedStore(C, Array(12).fill(false))
+  const engineC = engineFor(spoolC)
+  engineC.noteRequest(C, { system: texts[12] })
+  await engineC.hooks.dispose()
+  const keysC = readStore(spoolC, C).versions?.system_prompt?.keys ?? []
+  check(
+    "with no stamp naming anything the oldest version goes",
+    keysC.length === 12 && !keysC.includes(keys[0]) && keysC.includes(keys[11]) && keysC.includes(keys[12]),
+    `${keysC.length} keys`,
+  )
+  if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME
+  else process.env.XDG_CONFIG_HOME = savedXdg
+  rmSync(base, { recursive: true, force: true })
+} catch (e) {
+  console.log("FAIL request-store block:", String(e.stack || e.message || e))
+  failures.push("request-store: block crashed")
 }
 
 if (checks === 0) failures.push("no checks ran")
