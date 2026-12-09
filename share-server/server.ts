@@ -1345,10 +1345,12 @@ function renderData(share: ShareRow): string {
   }
   return dataJson
 }
-/** Cached WS first-frame body (same slot, same rev). */
+/** Cached WS first-frame body (same slot, same rev, same private block:
+ * the frame is rewritten against the private facts, and those can change
+ * without the rev moving). */
 function renderFrame(share: ShareRow): string {
   const hit = dataCache.get(share.id)
-  if (hit && hit.rev === share.rev && hit.status === displayStatus(share)) {
+  if (hit && hit.rev === share.rev && hit.status === displayStatus(share) && hit.privJson === (share.private ?? "{}")) {
     dataCache.delete(share.id)
     dataCache.set(share.id, hit)
     return hit.frameJson
@@ -1357,7 +1359,7 @@ function renderFrame(share: ShareRow): string {
   renderData(share)
   const fresh = dataCache.get(share.id)
   const titleJson = share.title ? `"title":${JSON.stringify(share.title)},` : ""
-  return fresh ? fresh.frameJson : `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"items":${JSON.stringify(redactItems(shareData(share)))}}`
+  return fresh ? fresh.frameJson : `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"items":${JSON.stringify(redactItems(shareData(share), privateFacts(share)))}}`
 }
 
 function json(code: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -1448,7 +1450,7 @@ async function httpHandler(req: Request): Promise<Response> {
         break
       }
     }
-    const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
+    const priv = share.auth ? (JSON.parse(share.private || "{}") as Record<string, unknown>) : {}
     const island = snapshotIsland(share, body, sessionID, priv, snapshotAttachments(share.id, body))
     const dl = new URL(url.toString())
     dl.searchParams.set("download", "1")
@@ -1563,7 +1565,7 @@ async function httpHandler(req: Request): Promise<Response> {
         // stream rides the socket
         if (messageBytes(share) > MAX_CACHE_JSON) return json(413, { error: "share exceeds the single-response limit", paged: true })
         const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
-        return json(200, { v: 2, data: delta.map((r) => JSON.parse(r.item)), status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
+        return json(200, { v: 2, data: redactItems(delta.map((r) => JSON.parse(r.item)), privateFacts(share)), status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
       }
     }
     // paged read (worker parity): skeleton + message index whole, bodies
@@ -1664,7 +1666,7 @@ async function httpHandler(req: Request): Promise<Response> {
       const s = (items as Array<{ type: string; data?: { id?: string } }>).find((i) => i.type === "session")
       sessionID = s?.data?.id ?? ""
     }
-    const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
+    const priv = share.auth ? (JSON.parse(share.private || "{}") as Record<string, unknown>) : {}
     const island = snapshotIsland(share, body, sessionID, priv, snapshotAttachments(share.id, body))
     return serveSnapshot(url, id, island)
   }
@@ -2826,7 +2828,7 @@ const server = Bun.serve<WsData>({
             try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: [] })) } catch {}
           } else if (ws.data.delta === "1" && Number.isFinite(since) && since >= 0 && since < share.rev) {
             const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
-            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: delta.map((r) => JSON.parse(r.item)), kind: "delta" })) } catch {}
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: redactItems(delta.map((r) => JSON.parse(r.item)), privateFacts(share)), kind: "delta" })) } catch {}
           } else if (ws.data.paged === "1") {
             // paged first frame (worker parity): skeleton, message index
             // and the newest body page; older pages come over HTTP

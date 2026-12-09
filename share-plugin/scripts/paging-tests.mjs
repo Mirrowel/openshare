@@ -293,6 +293,33 @@ try {
     ok("P14 the prompt's machine paths are rewritten like tool paths", text.includes("Working directory: .") && text.includes("Home: ~") && !text.includes("/mock/project\n") && !text.includes("/home/mockuser\n"), JSON.stringify(text.slice(0, 120)))
     ok("P14 a path is rewritten only at a name boundary", text.includes("/mock/projects/other") && text.includes("/home/mockuser2/x"), JSON.stringify(text.match(/Also see[^\n]*/)?.[0]))
     ok("P14 a pmeta-only share's tool paths are rewritten too (no inline directory)", toolPath === "src/app.ts", JSON.stringify(toolPath))
+    // the delta paths apply the same rewrite: an HTTP since catch-up and a
+    // reconnect delta frame must not hand back raw absolute paths
+    const sinceRev = (seed.json?.rev ?? 1) - 1
+    const httpDelta = await req(W, "GET", `/api/share/${IDR}/data?since=${sinceRev}`)
+    const httpTool = (httpDelta.json?.data ?? []).find((i) => i.data?.id === "msg_pg_req_2")
+    ok("P14 an HTTP since delta rewrites tool paths like the first page", httpDelta.status === 200 && httpTool?.data?.content?.[0]?.state?.input?.path === "src/app.ts", JSON.stringify(httpTool?.data?.content?.[0]?.state?.input))
+    const wsDelta = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${IDR}/ws?since=${sinceRev}&delta=1`)
+      const timer = setTimeout(() => {
+        try { ws.close() } catch {}
+        resolve(null)
+      }, 8000)
+      ws.onmessage = (m) => {
+        let frame = null
+        try { frame = JSON.parse(m.data) } catch {}
+        if (frame?.kind !== "delta") return
+        clearTimeout(timer)
+        try { ws.close() } catch {}
+        resolve(frame)
+      }
+      ws.onerror = () => {
+        clearTimeout(timer)
+        resolve(null)
+      }
+    })
+    const wsTool = (wsDelta?.items ?? []).find((i) => i.data?.id === "msg_pg_req_2")
+    ok("P14 a reconnect delta frame rewrites tool paths too", wsDelta?.kind === "delta" && wsTool?.data?.content?.[0]?.state?.input?.path === "src/app.ts", JSON.stringify(wsTool?.data?.content?.[0]?.state?.input ?? wsDelta))
     ok("P14 the tool set passes through as given, its description's paths rewritten like the prompt", toolsItem?.data.tools?.[0]?.name === "bash" && toolsItem?.data.tools[0].input?.type === "object" && toolsItem?.data.source === "request" && toolsItem?.data.tools[0].description === "Run a shell command in .", JSON.stringify(toolsItem?.data.tools?.[0]?.description))
     const tomb = await syncR([{ type: "system_prompt", del: true, sessionID: R4, data: { id: "bbbbbbbbbbbb" } }])
     const after = await req(W, "GET", `/api/share/${IDR}/data?paged=1&budget=first`)

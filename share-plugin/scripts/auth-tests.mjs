@@ -342,6 +342,7 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
         secret: g38.json.secret,
         data: [
           { type: "session", sessionID: "ses_t38", data: { id: "ses_t38", title: "snapshot test" } },
+          { type: "pmeta", sessionID: "ses_t38", data: { directory: "/home/u/ungated" } },
           { type: "message", sessionID: "ses_t38", data: { id: "msg_t38", role: "user", content: [{ type: "text", text: "frozen hello" }] } },
         ],
       },
@@ -361,6 +362,7 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
         html38.includes("createObjectURL"),
     )
     ok("T38c data frozen in island", html38.includes("frozen hello") && html38.includes("snapshot test"))
+    ok("T38c2 an ungated snapshot carries no private block", !html38.includes('"private":') && !html38.includes("/home/u/ungated"), html38.slice(-200))
     ok("T38d download disposition", (await req(W1, "GET", `/api/share/${g38.json.id}/snapshot?download=1`)).res?.headers?.get?.("content-disposition")?.includes("attachment"))
 
     // gated share: unauthenticated snapshot 401s; the login cookie thaws it

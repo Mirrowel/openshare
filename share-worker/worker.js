@@ -2466,10 +2466,10 @@ export class ShareDO {
           sessionID = s?.data?.id ?? ""
         }
         // `<` is escaped so no string in the share data can terminate the
-        // host <script> element early. Gated shares reaching here are
-        // already authenticated, so the private block always rides the island.
+        // host <script> element early. Only a GATED share's snapshot (read by
+        // an authenticated viewer) carries the private block.
         const islandBody = JSON.stringify(items).replace(/</g, "\\u003c")
-        const privJson = meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
+        const privJson = meta.auth && meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
         const attsJson = Object.keys(attachments).length ? `,"attachments":${JSON.stringify(attachments).replace(/</g, "\\u003c")}` : ""
         const island = `{"items":${islandBody}${attsJson},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0},"sessionID":${JSON.stringify(sessionID)}${meta.title ? `,"title":${JSON.stringify(meta.title)}` : ""}${privJson},"branding":${JSON.stringify(resolveBrandingObj(this.env))}}`
         return json(200, { ok: true, island, status: displayStatus(meta), rev: meta.rev ?? 0, sessionID })
