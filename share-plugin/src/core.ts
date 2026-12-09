@@ -1463,11 +1463,17 @@ export function createEngine(deps: EngineDeps): Engine {
   let nextSeq = 0
 
   const wsSend = (r: RemoteState, obj: unknown) => {
-    if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send ${(obj as { op?: string })?.op} (ready=${r.wsReady})`)
-    try {
-      r.ws?.send(JSON.stringify(obj))
-    } catch {
-      return false
+    const op = (obj as { op?: string })?.op
+    if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send ${op} (ready=${r.wsReady})`)
+    if (!r.ws) {
+      if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send ${op}: NO SOCKET to send on`)
+    } else {
+      try {
+        r.ws.send(JSON.stringify(obj))
+      } catch (e) {
+        if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send ${op} failed: ${(e as Error)?.message} (readyState ${r.ws.readyState})`)
+        return false
+      }
     }
     return true
   }
@@ -1914,6 +1920,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // supersede any previous socket: its frames are dead to us now
     if (r.ws) {
       const old = r.ws
+      if (debugEvents) log(`ws ${r.url.slice(0, 24)}: superseding socket #${seq - 1} (readyState ${old.readyState})`)
       try {
         old.close(4000, "superseded")
       } catch {}
@@ -1967,7 +1974,10 @@ export function createEngine(deps: EngineDeps): Engine {
       ws.addEventListener("message", (ev) => {
         // stale sockets never touch live state (defense in depth: even a
         // superseded socket that still delivers frames is dropped here)
-        if (seq !== r.socketSeq) return
+        if (seq !== r.socketSeq) {
+          if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${seq} dropped a frame: socket superseded (now #${r.socketSeq})`)
+          return
+        }
         let frame
         try {
           frame = JSON.parse((ev as MessageEvent).data as string)
@@ -1976,7 +1986,8 @@ export function createEngine(deps: EngineDeps): Engine {
         }
         handleFrame(st, r, frame).catch((e) => logError("frame error", (e as Error)?.message || e))
       })
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (ev) => {
+        if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${seq} closed (${(ev as CloseEvent).code})${seq !== r.socketSeq ? " stale" : ""}`)
         if (seq !== r.socketSeq) return
         r.wsReady = false
         r.connecting = false
