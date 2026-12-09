@@ -141,6 +141,13 @@ const runSuite = (s) =>
     child.on("close", (code) => {
       const seconds = ((performance.now() - start) / 1000).toFixed(1)
       console.log(`[matrix] ${s.name} ${code === 0 ? "ok" : "FAILED"} (${seconds}s)`)
+      // a suite on the shared worker fails with the worker's own account of
+      // the run: a reload there silences every socket the wave holds, and
+      // wrangler reloads on any write in the assets directory
+      if (code !== 0 && s.reuse && worker) {
+        const lines = String(worker.output?.() ?? "").split("\n").filter(Boolean)
+        console.log(`[matrix] shared worker, last ${Math.min(lines.length, 30)} lines:\n${lines.slice(-30).join("\n")}`)
+      }
       resolve({ name: s.name, seconds, code })
     })
   })

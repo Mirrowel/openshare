@@ -285,13 +285,23 @@ function startMockLLM() {
 /** A tiny viewer-shaped stub both backends serve in suites: the snapshot
  * endpoint inlines whatever script/css index.html references, so the stub
  * must actually reference one of each for snapshot tests to be meaningful
- * (both the [assets] binding and VIEWER_DIR serve from the dir root, so
- * the files live in an assets/ subfolder exactly like the real dist). */
+ * (both the [assets] binding and VIEWER_DIR serve from the dir root, so the
+ * files live in an assets/ subfolder exactly like the real dist).
+ * Written only when a file's content differs: wrangler dev watches the
+ * assets dir, and a rewrite (even of identical bytes) reloads the worker
+ * under the sockets a running suite already holds, which go silent. */
+const STUB_INDEX =
+  '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n  <title>openshare suite stub</title>\n  <link rel="stylesheet" href="/assets/stub.css">\n  <script type="module" crossorigin src="/assets/stub.js"></script>\n</head>\n<body>\n  <div id="root"></div>\n</body>\n</html>\n'
 function writeViewerStub(dir) {
   mkdirSync(join(dir, "assets"), { recursive: true })
-  writeFileSync(join(dir, "index.html"), '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n  <title>openshare suite stub</title>\n  <link rel="stylesheet" href="/assets/stub.css">\n  <script type="module" crossorigin src="/assets/stub.js"></script>\n</head>\n<body>\n  <div id="root"></div>\n</body>\n</html>\n')
-  writeFileSync(join(dir, "assets", "stub.css"), "body{margin:0}\n")
-  writeFileSync(join(dir, "assets", "stub.js"), "console.log('stub viewer')\n")
+  for (const [file, content] of [
+    [join(dir, "index.html"), STUB_INDEX],
+    [join(dir, "assets", "stub.css"), "body{margin:0}\n"],
+    [join(dir, "assets", "stub.js"), "console.log('stub viewer')\n"],
+  ]) {
+    if (existsSync(file) && readFileSync(file, "utf8") === content) continue
+    writeFileSync(file, content)
+  }
   return dir
 }
 

@@ -447,7 +447,11 @@ try {
       check("F18a0: the dashboard's sync-state dir is the engine's (sandboxed) spool", file18.startsWith(sandbox), file18)
       mkdirSync(dirname(file18), { recursive: true })
       const srv18 = { url: WORKER_URL, status: "live", mode: "live", watched: true, viewers: 1, intervalMs: 10000, baseMs: 10000, lastFlushAt: Date.now() - 2000, queued: false, pending: 0, pace: 2.5, hintMs: 500, paused: false, quotaUntil: null, socket: "ws", error: null, frozen: false, rev: 5, gov: { rows: 1240, fair: 8000, n: 7, budget: 70000 } }
-      const publish18 = (gov) => writeFileSync(file18, JSON.stringify({ v: 1, sessionID: sid, status: "live", busy: true, at: Date.now(), servers: [{ ...srv18, gov }] }))
+      const publish18 = (gov) => {
+        const text = JSON.stringify({ v: 1, sessionID: sid, status: "live", busy: true, at: Date.now(), servers: [{ ...srv18, gov }] })
+        writeFileSync(file18, text)
+        return text
+      }
       publish18(srv18.gov)
       const h18 = mockHost(client)
       h18.state.menuAnswers.push("__back", "action:exit")
@@ -459,12 +463,21 @@ try {
       const govRow18 = dash18?.options.find((o) => o.value === "__gov")
       check("F18c: operator numbers on the state show the budget row with a help page", /1,240 \/ 8,000 rows today · 7 active · pace ×2\.5/.test(govRow18?.description ?? "") && /## Server write budget/.test(govRow18?.help ?? ""), `${govRow18?.description} | ${(govRow18?.help ?? "").slice(0, 40)}`)
       check("F18d: the Sync help page explains watched/unwatched", /Watched \(a viewer has the page open\): every 10s/.test(syncRow18?.help ?? "") && /Unwatched: every 4m/.test(syncRow18?.help ?? ""), (syncRow18?.help ?? "").slice(0, 80))
-      publish18(null)
-      const h18b = mockHost(client)
-      h18b.state.menuAnswers.push("__back", "action:exit")
-      await settings.settingsDialog(h18b.host, sid, "session")
-      const dash18b = h18b.state.menus.findLast((m) => /This session/.test(m.title))
-      check("F18e: without operator numbers there is no budget row", !dash18b?.options.some((o) => o.value === "__gov") && !!dash18b?.options.find((o) => o.value === "__sync"), JSON.stringify(dash18b?.options.map((o) => o.value)))
+      // the engine sharing this session republishes its OWN state into the
+      // same file (its acks carry the operator numbers). A dashboard that
+      // read that is not the one under test: publish and open again when
+      // the file changed under the dialog.
+      let dash18b
+      let text18b = ""
+      for (let attempt18 = 0; attempt18 < 5; attempt18++) {
+        text18b = publish18(null)
+        const h18b = mockHost(client)
+        h18b.state.menuAnswers.push("__back", "action:exit")
+        await settings.settingsDialog(h18b.host, sid, "session")
+        dash18b = h18b.state.menus.findLast((m) => /This session/.test(m.title))
+        if (!dash18b?.options.some((o) => o.value === "__gov") || readFileSync(file18, "utf8") !== text18b) break
+      }
+      check("F18e: without operator numbers there is no budget row", !dash18b?.options.some((o) => o.value === "__gov") && !!dash18b?.options.find((o) => o.value === "__sync"), JSON.stringify({ rows: dash18b?.options.map((o) => o.value), file: readFileSync(file18, "utf8").slice(0, 240) }))
       const h18c = mockHost(client)
       h18c.state.menuAnswers.push("group:config", "key:syncMode", "turn", "key:hints", "false", "__back", "__back", "action:exit")
       await settings.settingsDialog(h18c.host)
