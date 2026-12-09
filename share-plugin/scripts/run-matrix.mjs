@@ -145,8 +145,11 @@ const runSuite = (s) =>
       // the run: a reload there silences every socket the wave holds, and
       // wrangler reloads on any write in the assets directory
       if (code !== 0 && s.reuse && worker) {
-        const lines = String(worker.output?.() ?? "").split("\n").filter(Boolean)
-        console.log(`[matrix] shared worker, last ${Math.min(lines.length, 30)} lines:\n${lines.slice(-30).join("\n")}`)
+        // page reads are the suites' polling; everything else is the account
+        const lines = String(worker.output?.() ?? "")
+          .split("\n")
+          .filter((l) => l.trim() && !/GET \/api\/share\/[0-9a-f]+\/data 200 OK/.test(l))
+        console.log(`[matrix] shared worker, last ${Math.min(lines.length, 60)} lines:\n${lines.slice(-60).join("\n")}`)
       }
       resolve({ name: s.name, seconds, code })
     })

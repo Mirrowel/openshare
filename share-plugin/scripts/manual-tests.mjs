@@ -135,6 +135,7 @@ console.log(`suite dir: ${suiteDir}`)
 
 let worker
 let llm
+let serveTail = () => ""
 try {
   llm = await startMockLLM()
   worker = await startWorker(suiteDir)
@@ -158,6 +159,7 @@ try {
 
   const variant = { name: "manual", path: PKG }
   const serve = await startServe(variant, sandbox, projectDir, { OPENSHARE_DEBUG_FILE: join(sandbox, "debug.json"), OPENSHARE_DEBOUNCE_MS: "300" })
+  serveTail = () => serve.output()
 
   let sid
   let shareId
@@ -292,12 +294,22 @@ try {
     const REQUEST_ITEMS = ["system_prompt", "tools"]
     const parityOf = (body) => JSON.stringify(normalizeShare(body, sandbox))
     const a = parityOf(firstShareBody)
-    const secondBody = await waitFor(async () => {
-      const r = await httpGet(`${WORKER_URL}/api/share/${newShareId}/data`)
-      if (!r.ok) throw new Error(`data fetch ${r.status}`)
-      const parsed = await r.json()
-      return parsed.status === "completed" && parityOf(parsed) === a ? parsed : undefined
-    }, "S4: re-share backfilled (content == first share)")
+    let secondBody
+    try {
+      secondBody = await waitFor(async () => {
+        const r = await httpGet(`${WORKER_URL}/api/share/${newShareId}/data`)
+        if (!r.ok) throw new Error(`data fetch ${r.status}`)
+        const parsed = await r.json()
+        return parsed.status === "completed" && parityOf(parsed) === a ? parsed : undefined
+      }, "S4: re-share backfilled (content == first share)")
+    } catch (error) {
+      // what the re-share holds against the first one: a run that gave up
+      // says which way the two differ
+      const r = await httpGet(`${WORKER_URL}/api/share/${newShareId}/data`).catch(() => null)
+      const parsed = r?.ok ? await r.json().catch(() => null) : null
+      console.log(`    (S4 gave up: ${parsed ? `status ${parsed.status}; diff ${diffSummary(a, parityOf(parsed))}` : `data fetch ${r?.status ?? "failed"}`})`)
+      throw error
+    }
     const b = parityOf(secondBody)
     check("S4: re-share content == first share content", a === b, diffSummary(a, b))
     const stampsOf = (body) => JSON.stringify(body.data.filter((i) => i.type === "message" && i.data?.metadata?.openshare?.req).map((i) => [i.data.id, i.data.metadata.openshare.req]))
@@ -1311,6 +1323,12 @@ try {
   console.error("SUITE ERROR:", error.message)
   console.error(error.stack?.split("\n").slice(0, 6).join("\n"))
   failures.push(`suite-error: ${error.message}`)
+  // the engine's own account of the run (its error-class lines reach the
+  // serve's stderr in every mode)
+  try {
+    const lines = serveTail().split("\n").filter((l) => l.includes("[openshare]"))
+    if (lines.length) console.error(`--- serve [openshare] lines ---\n${lines.slice(-80).join("\n")}\n---`)
+  } catch {}
 } finally {
   try {
     worker?.kill()

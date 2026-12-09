@@ -18,6 +18,18 @@ import { sleep, waitFor, httpGet, killPortOwners, bindingUrlOf,
   killWranglerSuites, startWorker, startBunServer, CREATE_TOKEN, WORKER_URL, WORKER_PORT,
 } from "./suite-lib.mjs"
 
+// The engines run in this process. Their lines (info and error class) are
+// collected instead of printed, with debug events on, so a failed run ends
+// with its socket and frame trace and a passing one stays quiet.
+process.env.OPENSHARE_DEBUG_EVENTS = "1"
+const engineLines = []
+const printError = console.error
+console.error = (...args) => {
+  if (args[0] !== "[openshare]") return printError(...args)
+  engineLines.push(args.map(String).join(" "))
+  if (engineLines.length > 4000) engineLines.shift()
+}
+
 const distUrl = (name) => new URL(`../dist/${name}`, import.meta.url).href
 
 const WATCHDOG_MS = 6 * 60 * 1000
@@ -1309,6 +1321,7 @@ try {
 } catch (error) {
   console.error("SUITE ERROR:", error.message)
   failures.push(`suite-error: ${error.message}`)
+  console.error(`--- engine trace, last ${Math.min(engineLines.length, 200)} of ${engineLines.length} lines ---\n${engineLines.slice(-200).join("\n")}\n---`)
   // the worker's own account of a failed run (errors it swallowed answer
   // the plugin as "internal")
   try {
