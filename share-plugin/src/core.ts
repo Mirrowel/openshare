@@ -2787,6 +2787,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // (child prompts are created during the task call, well inside the
     // flush debounce), and any re-enqueued message lands in this frame
     stampsPass(st)
+    flushDurable()
     // token deltas only note their message; normalize them NOW, so a
     // flush that no hint tick ran for yet (a viewer's join in turn mode,
     // the first mid-turn persist) carries the text as written so far
@@ -4119,6 +4120,8 @@ export function createEngine(deps: EngineDeps): Engine {
   const durable = new Map<string, Map<string, Record<string, unknown>>>()
   const durableLoaded = new Set<string>()
   const durableTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** sessions whose store changed since it was last written */
+  const durableDirty = new Set<string>()
   /** v1 parks each request's prompt here until the request is known
    *  (from the wire, or else joined with its parameters hook) */
   const v1PendingSystem = new Map<string, Array<{ at: number; system: string[]; model?: unknown }>>()
@@ -4185,6 +4188,8 @@ export function createEngine(deps: EngineDeps): Engine {
    *  stamps too, so the next use reads the file back instead of writing
    *  it from a half-empty cache */
   const forgetDurable = (sid: string) => {
+    // a change not yet on disk goes out with the cache that holds it
+    if (durableDirty.has(sid)) writeDurable(sid)
     durable.delete(sid)
     durableLoaded.delete(sid)
   }
@@ -4206,6 +4211,7 @@ export function createEngine(deps: EngineDeps): Engine {
   const dropDurable = (sid: string) => {
     durable.delete(sid)
     durableLoaded.delete(sid)
+    durableDirty.delete(sid)
     const timer = durableTimers.get(sid)
     if (timer) clearTimeout(timer)
     durableTimers.delete(sid)
@@ -4262,18 +4268,32 @@ export function createEngine(deps: EngineDeps): Engine {
       mkdirSync(spoolRoot, { recursive: true })
       writeFileSync(`${path}.tmp`, JSON.stringify({ v: 1, stamps: Object.fromEntries(durable.get(sid) ?? []), versions }))
       renameSync(`${path}.tmp`, path)
+      durableDirty.delete(sid)
     } catch (e) {
+      // stays due: the next frame tries again
       logError("request store write failed", (e as Error)?.message || e)
     }
   }
 
-  /** the stamp file follows a change once the burst of it is over */
+  /** the stamp file follows a change once the burst of it is over, and at
+   *  once with the frame that carries what changed (flushDurable) */
   const markDurable = (sid: string) => {
     loadDurable(sid)
+    durableDirty.add(sid)
     if (durableTimers.has(sid)) return
     const timer = setTimeout(() => writeDurable(sid), DURABLE_FLUSH_MS)
     durableTimers.set(sid, timer)
     if (typeof timer === "object" && typeof timer.unref === "function") timer.unref()
+  }
+
+  /** Sessions whose store changed since it was written. A share that
+   *  received a stamped message must find that stamp on disk whatever
+   *  happens to the process next: a host killed inside the debounce (a
+   *  closed terminal, a crash) used to leave the share stamped and the
+   *  store without it, so a re-share or a server joining later showed
+   *  those turns as never captured. */
+  const flushDurable = () => {
+    for (const sid of durableDirty) writeDurable(sid)
   }
 
   /** drop stamps whose message the host no longer has (a backfill just

@@ -228,8 +228,8 @@ function resolveServer(cfg) {
   if (cfg.workerUrl)
     servers[cfg.workerUrl] = { token: cfg.createToken || "", adminToken: cfg.createToken || "", active: true };
   if (cfg.servers)
-    for (const [url, entry] of Object.entries(cfg.servers))
-      servers[url] = entry;
+    for (const [url2, entry] of Object.entries(cfg.servers))
+      servers[url2] = entry;
   const urls = Object.keys(servers);
   if (!urls.length)
     return;
@@ -894,7 +894,7 @@ function normalizeV1Message(info, parts) {
   if (info.role === "user") {
     const compaction = parts.find((p) => p?.type === "compaction");
     if (compaction) {
-      const message = {
+      const message2 = {
         id,
         type: "compaction",
         status: "completed",
@@ -903,7 +903,7 @@ function normalizeV1Message(info, parts) {
         recent: "",
         time: { created }
       };
-      return { message };
+      return { message: message2 };
     }
     const text = parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text).join(`
 `);
@@ -1052,7 +1052,7 @@ function isV2Page(res) {
   return !!res && typeof res === "object" && !Array.isArray(res) && Array.isArray(res.data);
 }
 async function walkMessagePages(input) {
-  const { fetchPage, pageSize, maxPages, isV2, cursorFor, onPage } = input;
+  const { fetchPage, pageSize, maxPages, isV2, cursorFor: cursorFor2, onPage } = input;
   const out = [];
   const seen = new Set;
   let before;
@@ -1076,9 +1076,9 @@ async function walkMessagePages(input) {
     }
     let fresh = 0;
     for (const raw of page.messages) {
-      const id = messageID(raw);
-      if (id && !seen.has(id)) {
-        seen.add(id);
+      const id2 = messageID(raw);
+      if (id2 && !seen.has(id2)) {
+        seen.add(id2);
         fresh++;
       }
     }
@@ -1099,7 +1099,7 @@ async function walkMessagePages(input) {
     const time = created(oldest);
     if (!id || time === undefined)
       break;
-    const next = cursorFor(id, time);
+    const next = cursorFor2(id, time);
     if (next === before)
       break;
     before = next;
@@ -1433,9 +1433,9 @@ function holdSecretTail(text) {
 function tildePath(p, home) {
   if (!p || !home || p.length <= home.length)
     return p;
-  const norm = (s) => s.replace(/[\\/]+/g, "/").replace(/\/$/, "");
-  const np = norm(p);
-  const nh = norm(home);
+  const norm2 = (s) => s.replace(/[\\/]+/g, "/").replace(/\/$/, "");
+  const np = norm2(p);
+  const nh = norm2(home);
   if (np === nh)
     return "~";
   if (np.startsWith(nh + "/"))
@@ -2074,7 +2074,7 @@ class ImageShrinker {
         const s = this.smaller(payloadKey(payload.b64));
         if (!s)
           continue;
-        swaps.push((places) => places[i].write(s));
+        swaps.push((places2) => places2[i].write(s));
       }
       if (!swaps.length)
         return it;
@@ -2450,19 +2450,19 @@ function createEngine(deps) {
     if (!raw || typeof raw !== "object")
       return;
     const p = raw;
-    const num = (v, d) => {
+    const num2 = (v, d) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 ? n : d;
     };
     const prev = policyOf(url);
     policyMap.set(url, {
       mode: p.mode === "turn" ? "turn" : "persistent",
-      turnGraceMs: num(p.turnGraceMs, prev.turnGraceMs),
-      idleDropMs: num(p.idleDropMs, prev.idleDropMs),
-      finalizeAfterMs: num(p.finalizeAfterMs, prev.finalizeAfterMs),
-      debounceMinMs: num(p.debounceMinMs, 0),
-      debounceMaxMs: Math.max(num(p.debounceMaxMs, Infinity), num(p.debounceMinMs, 0)),
-      completedDelayMaxMs: num(p.completedDelayMaxMs, Infinity),
+      turnGraceMs: num2(p.turnGraceMs, prev.turnGraceMs),
+      idleDropMs: num2(p.idleDropMs, prev.idleDropMs),
+      finalizeAfterMs: num2(p.finalizeAfterMs, prev.finalizeAfterMs),
+      debounceMinMs: num2(p.debounceMinMs, 0),
+      debounceMaxMs: Math.max(num2(p.debounceMaxMs, Infinity), num2(p.debounceMinMs, 0)),
+      completedDelayMaxMs: num2(p.completedDelayMaxMs, Infinity),
       pace: prev.pace
     });
     clampToPolicy();
@@ -2473,17 +2473,17 @@ function createEngine(deps) {
     if (!raw || typeof raw !== "object")
       return;
     const p = raw;
-    const num = (v, d) => {
+    const num2 = (v, d) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 ? n : d;
     };
     const prev = policyOf(r.url).pace;
     const next = {
-      factor: Math.max(1, num(p.factor, prev.factor)),
-      liveMaxMs: num(p.liveMaxMs, prev.liveMaxMs),
-      unwatchedMaxMs: num(p.unwatchedMaxMs, prev.unwatchedMaxMs),
-      hintMaxMs: num(p.hintMaxMs, prev.hintMaxMs),
-      hintMs: num(p.hintMs, 0)
+      factor: Math.max(1, num2(p.factor, prev.factor)),
+      liveMaxMs: num2(p.liveMaxMs, prev.liveMaxMs),
+      unwatchedMaxMs: num2(p.unwatchedMaxMs, prev.unwatchedMaxMs),
+      hintMaxMs: num2(p.hintMaxMs, prev.hintMaxMs),
+      hintMs: num2(p.hintMs, 0)
     };
     if (next.factor === prev.factor && next.liveMaxMs === prev.liveMaxMs && next.unwatchedMaxMs === prev.unwatchedMaxMs && next.hintMaxMs === prev.hintMaxMs && next.hintMs === prev.hintMs)
       return;
@@ -3333,11 +3333,11 @@ function createEngine(deps) {
       const shareId = r.initWasAttach ? r.shareId : r.pendingId ??= randomBytes(16).toString("hex");
       const ws = new WebSocket(`${wsUrl(r.url)}/api/share/${shareId}/ws?role=plugin${useFrameAuth ? "" : `&token=${encodeURIComponent(token ?? "")}`}`);
       r.ws = ws;
-      await new Promise((resolve, reject) => {
+      await new Promise((resolve2, reject) => {
         const t = setTimeout(() => reject(new Error("ws open timeout")), 15000);
         ws.addEventListener("open", () => {
           clearTimeout(t);
-          resolve(undefined);
+          resolve2(undefined);
         }, { once: true });
         ws.addEventListener("error", () => {
           clearTimeout(t);
@@ -3378,11 +3378,11 @@ function createEngine(deps) {
       });
       if (useFrameAuth) {
         wsSend(r, { op: "auth", token });
-        const authed = await new Promise((resolve) => {
-          const t = setTimeout(() => resolve(false), 3000);
+        const authed = await new Promise((resolve2) => {
+          const t = setTimeout(() => resolve2(false), 3000);
           r.authWaiter = () => {
             clearTimeout(t);
-            resolve(true);
+            resolve2(true);
           };
         });
         r.authWaiter = undefined;
@@ -3963,6 +3963,7 @@ function createEngine(deps) {
   };
   const frameFrom = (st) => {
     stampsPass(st);
+    flushDurable();
     rebuildHinted(st);
     const items = Array.from(st.queue.values());
     st.queue.clear();
@@ -4209,13 +4210,13 @@ function createEngine(deps) {
       }).catch(() => null);
       if (!res || !res.ok) {
         if (res?.status === 429) {
-          const body = await res.json().catch(() => ({}));
-          if (body.fair === true)
-            parkFair(st, r, Number(body.retryMs) || FAIR_RETRY_MS);
+          const body2 = await res.json().catch(() => ({}));
+          if (body2.fair === true)
+            parkFair(st, r, Number(body2.retryMs) || FAIR_RETRY_MS);
         }
         if (res && (res.status === 400 || res.status === 413)) {
-          const body = await res.json().catch(() => ({}));
-          if (body.fatal === true) {
+          const body2 = await res.json().catch(() => ({}));
+          if (body2.fatal === true) {
             const headers = { "content-type": "application/json", ...cred.credential ? { authorization: `Bearer ${cred.credential}` } : {} };
             for (const f of [...r.pending]) {
               if (!sentSeqs.has(f.seq))
@@ -4230,7 +4231,7 @@ function createEngine(deps) {
                 applyPace(st, r, answer.pace);
                 r.pending = r.pending.filter((p) => p !== f);
               } else if (one && (one.status === 400 || one.status === 413))
-                setAside(st, r, f, `server refused the frame: ${body.reason ?? one.status}`);
+                setAside(st, r, f, `server refused the frame: ${body2.reason ?? one.status}`);
             }
             scheduleSpoolSave(st, r);
             schedulePublish(st);
@@ -4429,24 +4430,24 @@ function createEngine(deps) {
       st.hintDirty.add(entry.key);
   };
   const ingestDelta = (st, sid, p) => {
-    const messageID = typeof p.messageID === "string" ? p.messageID : "";
+    const messageID2 = typeof p.messageID === "string" ? p.messageID : "";
     const partID = typeof p.partID === "string" ? p.partID : "";
-    const e = st.merged.get(messageID);
+    const e = st.merged.get(messageID2);
     const part = e?.parts.get(partID);
     const delta = typeof p.delta === "string" ? p.delta : "";
     if (!e?.info || !part || !delta || p.field !== "text" || typeof part.text !== "string")
       return;
     part.text += delta;
-    st.hintDelta.set(messageID, sid);
+    st.hintDelta.set(messageID2, sid);
   };
   const ingestV2Delta = (st, sid, p) => {
     if (!st.hintOn)
       return;
-    const messageID = typeof p.messageID === "string" ? p.messageID : "";
+    const messageID2 = typeof p.messageID === "string" ? p.messageID : "";
     const delta = typeof p.delta === "string" ? p.delta : "";
     const kind = p.kind === "reasoning" ? "reasoning" : "text";
     const ordinal = Number(p.ordinal);
-    const key = st.hintByMsg.get(messageID);
+    const key = st.hintByMsg.get(messageID2);
     const cur = key ? st.hintItems.get(key) : undefined;
     const content = cur?.data?.content;
     if (!key || !cur || !delta || !Number.isInteger(ordinal) || ordinal < 0 || !Array.isArray(content))
@@ -4567,12 +4568,12 @@ function createEngine(deps) {
         }
         entries.push(JSON.stringify({ i: cur }));
       } else {
-        const pack = [...diff.parts.map((p) => JSON.stringify({ p })), ...diff.appends.map((a) => JSON.stringify({ a }))];
-        if (pack.some((e) => e.length > HINT_ENTRY_MAX)) {
+        const pack2 = [...diff.parts.map((p) => JSON.stringify({ p })), ...diff.appends.map((a) => JSON.stringify({ a }))];
+        if (pack2.some((e) => e.length > HINT_ENTRY_MAX)) {
           tooBig = true;
           continue;
         }
-        entries.push(...pack);
+        entries.push(...pack2);
       }
       st.hintBase.set(key, json);
     }
@@ -5052,6 +5053,7 @@ function createEngine(deps) {
   const durable = new Map;
   const durableLoaded = new Set;
   const durableTimers = new Map;
+  const durableDirty = new Set;
   const v1PendingSystem = new Map;
   const v1ToolCache = new Map;
   const v1ByNonce = new Map;
@@ -5085,6 +5087,8 @@ function createEngine(deps) {
     }
   };
   const forgetDurable = (sid) => {
+    if (durableDirty.has(sid))
+      writeDurable(sid);
     durable.delete(sid);
     durableLoaded.delete(sid);
   };
@@ -5097,6 +5101,7 @@ function createEngine(deps) {
   const dropDurable = (sid) => {
     durable.delete(sid);
     durableLoaded.delete(sid);
+    durableDirty.delete(sid);
     const timer = durableTimers.get(sid);
     if (timer)
       clearTimeout(timer);
@@ -5160,18 +5165,24 @@ function createEngine(deps) {
       mkdirSync2(spoolRoot, { recursive: true });
       writeFileSync3(`${path}.tmp`, JSON.stringify({ v: 1, stamps: Object.fromEntries(durable.get(sid) ?? []), versions }));
       renameSync2(`${path}.tmp`, path);
+      durableDirty.delete(sid);
     } catch (e) {
       logError("request store write failed", e?.message || e);
     }
   };
   const markDurable = (sid) => {
     loadDurable(sid);
+    durableDirty.add(sid);
     if (durableTimers.has(sid))
       return;
     const timer = setTimeout(() => writeDurable(sid), DURABLE_FLUSH_MS);
     durableTimers.set(sid, timer);
     if (typeof timer === "object" && typeof timer.unref === "function")
       timer.unref();
+  };
+  const flushDurable = () => {
+    for (const sid of durableDirty)
+      writeDurable(sid);
   };
   const pruneStamps = (sid) => {
     loadDurable(sid);
@@ -5268,14 +5279,14 @@ function createEngine(deps) {
     };
     if (input.tools === undefined && input.model && input.toolsSource === undefined)
       rec.toolsPending = `${input.model.providerID}/${input.model.id}`;
-    const log = reqLog.get(sid);
-    if (!log)
+    const log2 = reqLog.get(sid);
+    if (!log2)
       reqLog.set(sid, [rec]);
     else {
-      let i = log.length;
-      while (i > 0 && log[i - 1].at > at)
+      let i = log2.length;
+      while (i > 0 && log2[i - 1].at > at)
         i--;
-      log.splice(i, 0, rec);
+      log2.splice(i, 0, rec);
     }
     const records = reqLog.get(sid);
     while (records.length > REQ_RECORDS || at - records[0].at > REQ_TTL_MS)
@@ -5443,12 +5454,12 @@ function createEngine(deps) {
     v1Complete(hit, scanWireRequest(body));
   });
   loadUtilityAgents();
-  const pairRequests = (log, list) => {
+  const pairRequests = (log2, list) => {
     const replies = list.filter((m) => m.role === "assistant");
     const pairs = [];
     replies.forEach((m, mi) => {
-      for (let j = 0;j < log.length; j++) {
-        const r = log[j];
+      for (let j = 0;j < log2.length; j++) {
+        const r = log2[j];
         if (!(r.agent === undefined || m.agent === undefined || r.agent === m.agent))
           continue;
         const dt = r.at - m.created;
@@ -5465,7 +5476,7 @@ function createEngine(deps) {
       if (claimed.has(r) || pick.has(id))
         continue;
       claimed.add(r);
-      pick.set(id, log[r]);
+      pick.set(id, log2[r]);
     }
     return pick;
   };
@@ -5473,14 +5484,14 @@ function createEngine(deps) {
     const say = log;
     for (const [sid, list] of bySession) {
       loadDurable(sid);
-      const log = reqLog.get(sid) ?? [];
+      const log2 = reqLog.get(sid) ?? [];
       const stamps = durable.get(sid) ?? new Map;
       durable.set(sid, stamps);
-      const picked = log.length ? pairRequests(log, list) : undefined;
-      if (debugEvents && log.length) {
+      const picked = log2.length ? pairRequests(log2, list) : undefined;
+      if (debugEvents && log2.length) {
         const misses = list.filter((m) => m.role === "assistant" && !picked?.get(String(m.data.id)));
         if (misses.length) {
-          const records = log.map((r) => `${r.at}${r.agent ? ` agent=${r.agent}` : ""}`).join(",");
+          const records = log2.map((r) => `${r.at}${r.agent ? ` agent=${r.agent}` : ""}`).join(",");
           const replies = misses.map((m) => `${String(m.data.id).slice(0, 14)} created ${m.created}${m.agent ? ` agent=${m.agent}` : ""}`).join(", ");
           say(`stamps ${sid.slice(0, 18)}: records ${records}; replies without one: ${replies}`);
         }
@@ -5579,16 +5590,16 @@ function createEngine(deps) {
     stampFileLanguages();
     stampRequests(bySession);
   };
-  const mergeEntry = (st, messageID) => {
-    let e = st.merged.get(messageID);
+  const mergeEntry = (st, messageID2) => {
+    let e = st.merged.get(messageID2);
     if (!e) {
       e = { parts: new Map };
-      st.merged.set(messageID, e);
+      st.merged.set(messageID2, e);
     }
     return e;
   };
-  const emitMerged = (st, sid, messageID) => {
-    const e = st.merged.get(messageID);
+  const emitMerged = (st, sid, messageID2) => {
+    const e = st.merged.get(messageID2);
     if (!e?.info)
       return;
     const res = normalizeV1Message(e.info, [...e.parts.values()]);
@@ -5626,19 +5637,19 @@ function createEngine(deps) {
     e.parts.set(part.id, part);
     emitMerged(st, sid, part.messageID);
   };
-  const dropMergedMessage = (st, messageID, evSid) => {
+  const dropMergedMessage = (st, messageID2, evSid) => {
     const sid = evSid ?? st.sid;
-    st.merged.delete(messageID);
-    msgIndex.delete(`${sid}:${messageID}`);
-    tombstoned.add(`${sid}:${messageID}`);
+    st.merged.delete(messageID2);
+    msgIndex.delete(`${sid}:${messageID2}`);
+    tombstoned.add(`${sid}:${messageID2}`);
   };
-  const dropMergedPart = (st, sid, messageID, partID) => {
-    const e = st.merged.get(messageID);
+  const dropMergedPart = (st, sid, messageID2, partID) => {
+    const e = st.merged.get(messageID2);
     if (!e)
       return;
     e.parts.delete(partID);
     if (e.info)
-      emitMerged(st, sid, messageID);
+      emitMerged(st, sid, messageID2);
   };
   const remove = (st, deleted = false) => {
     st.closed = true;
@@ -5807,8 +5818,8 @@ function createEngine(deps) {
     if (sessionInfoValue)
       enqueue(st, itemFor("session", stripLocalFacts(redact(sessionInfoValue)), sid));
     let modelSeen = false;
-    const consume = (messages) => {
-      for (const message of messages) {
+    const consume = (messages2) => {
+      for (const message of messages2) {
         const m = message.info ?? message;
         if (!m || typeof m.id !== "string")
           continue;
@@ -5927,33 +5938,33 @@ function createEngine(deps) {
       return;
     if (mode === "manual") {
       if (parent) {
-        const st = sessions.get(parent);
-        if (st?.activated && !st.closed) {
+        const st3 = sessions.get(parent);
+        if (st3?.activated && !st3.closed) {
           if (info)
-            enqueue(st, itemFor("session", stripLocalFacts(redact(info)), sid));
+            enqueue(st3, itemFor("session", stripLocalFacts(redact(info)), sid));
         }
         return;
       }
       const flag = shareFlag(info);
-      const st = sessions.get(sid);
+      const st2 = sessions.get(sid);
       if (flag.enabled) {
-        if (st?.activated && !st.closed) {
+        if (st2?.activated && !st2.closed) {
           if (flag.opts)
-            applyOpts(st, flag.opts);
+            applyOpts(st2, flag.opts);
           if (info)
-            enqueue(st, itemFor("session", stripLocalFacts(redact(info)), sid));
+            enqueue(st2, itemFor("session", stripLocalFacts(redact(info)), sid));
           if (t === "session.updated")
-            chain = chain.then(() => refreshOptOuts(st)).catch(() => {});
+            chain = chain.then(() => refreshOptOuts(st2)).catch(() => {});
           return;
         }
         activate(sid, flag.opts, info);
         return;
       }
-      if (st?.activated && !st.closed && t === "session.updated") {
+      if (st2?.activated && !st2.closed && t === "session.updated") {
         log(`share disabled for ${sid} - removing`);
-        st.closed = true;
-        st.activated = false;
-        chain = chain.then(() => remove(st)).catch((e) => logError("remove error", e?.message || e));
+        st2.closed = true;
+        st2.activated = false;
+        chain = chain.then(() => remove(st2)).catch((e) => logError("remove error", e?.message || e));
         return;
       }
       return;
@@ -5961,10 +5972,10 @@ function createEngine(deps) {
     const main = parent ?? sid;
     if (parent && parent !== sid && sessions.has(sid)) {
       if (!sessions.has(main)) {
-        const created = newSt(main);
-        created.activated = true;
-        sessions.set(main, created);
-        queueConnectAll(created);
+        const created2 = newSt(main);
+        created2.activated = true;
+        sessions.set(main, created2);
+        queueConnectAll(created2);
       }
       adoptStrayChild(sid, main);
     }
@@ -5985,11 +5996,11 @@ function createEngine(deps) {
         activate(main, flag.opts, info, { gated: true });
         st = sessions.get(main);
       } else {
-        const created = newSt(main);
-        created.activated = true;
-        sessions.set(main, created);
-        st = created;
-        queueConnectAll(created);
+        const created2 = newSt(main);
+        created2.activated = true;
+        sessions.set(main, created2);
+        st = created2;
+        queueConnectAll(created2);
       }
     }
     if (!st)
@@ -6091,54 +6102,54 @@ function createEngine(deps) {
           const st = stFor(sid);
           if (!st || !st.activated || st.closed)
             return;
-          const messageID = p.messageID;
-          if (!messageID)
+          const messageID2 = p.messageID;
+          if (!messageID2)
             return;
           if (t === "message.removed") {
-            dropMergedMessage(st, messageID, sid);
-            enqueue(st, { key: `message/${messageID}`, item: messageTombstone(sid, messageID) });
+            dropMergedMessage(st, messageID2, sid);
+            enqueue(st, { key: `message/${messageID2}`, item: messageTombstone(sid, messageID2) });
           } else {
             const partID = p.partID;
             if (!partID)
               return;
-            dropMergedPart(st, sid, messageID, partID);
+            dropMergedPart(st, sid, messageID2, partID);
           }
         } else if (t === "message.updated") {
           const main = childToParent.get(sid) ?? sid;
           let st = sessions.get(main);
           if (!st && mode === "all" && !preExistingRetired.has(main)) {
-            const created = newSt(main);
-            created.activated = true;
-            sessions.set(main, created);
-            st = created;
+            const created2 = newSt(main);
+            created2.activated = true;
+            sessions.set(main, created2);
+            st = created2;
             if (!verifying.has(main)) {
               verifying.add(main);
               chain = chain.then(async () => {
-                if (created.closed)
+                if (created2.closed)
                   return;
-                const info = await sessionInfo(created.client, main);
+                const info2 = await sessionInfo(created2.client, main);
                 verifying.delete(main);
-                if (created.closed)
+                if (created2.closed)
                   return;
-                const flag = shareFlag(info);
-                const hasBinding = !!info?.metadata?.[METADATA_KEY];
-                const createdMs = info?.time?.created;
+                const flag = shareFlag(info2);
+                const hasBinding = !!info2?.metadata?.[METADATA_KEY];
+                const createdMs = info2?.time?.created;
                 const isPreExisting = typeof createdMs === "number" && createdMs < bootTime;
                 if (debugEvents) {
-                  log(`verify ${main}: created=${createdMs} boot=${bootTime} pre=${isPreExisting} flag=${flag.enabled} binding=${hasBinding} infoMissing=${!info}`);
+                  log(`verify ${main}: created=${createdMs} boot=${bootTime} pre=${isPreExisting} flag=${flag.enabled} binding=${hasBinding} infoMissing=${!info2}`);
                 }
                 if (isPreExisting && !flag.enabled && !hasBinding) {
                   preExistingRetired.add(main);
                   log(`session ${main} predates plugin start - not shared (set the share flag to share it)`);
-                  remove(created);
+                  remove(created2);
                   return;
                 }
-                if (info?.parentID) {
+                if (info2?.parentID) {
                   preExistingRetired.add(main);
-                  remove(created);
+                  remove(created2);
                   return;
                 }
-                queueConnectAll(created);
+                queueConnectAll(created2);
               }).catch((e) => {
                 verifying.delete(main);
                 logError("verify error", e?.message || e);
@@ -6306,7 +6317,7 @@ function createEngine(deps) {
             await flushed.catch(() => {});
           const ackDeadline = Date.now() + 3000;
           while (Date.now() < ackDeadline && [...st.remotes.values()].some((r) => r.wsReady && r.pending.length)) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await new Promise((resolve2) => setTimeout(resolve2, 50));
           }
           for (const r of st.remotes.values()) {
             if (st.paused)
@@ -6702,7 +6713,7 @@ var server_default = {
   setup: createV2ServerSetup()
 };
 export {
-  OpenSharePlugin,
+  server_default as default,
   PLUGIN_ID,
-  server_default as default
+  OpenSharePlugin
 };
