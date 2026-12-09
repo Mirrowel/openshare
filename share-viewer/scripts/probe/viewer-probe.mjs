@@ -906,7 +906,7 @@ check("turninfo", async () => {
   ok("turninfo", clickInfoTab("Tools") === 1, "the tools are a secondary tab")
   await sleep(600)
   const tools = turnInfo()
-  ok("turninfo", tools.startsWith("tools|") && /3 tools/.test(tools) && /as posted · anthropic format/.test(tools) && /bash/.test(tools) && /Run a shell command/.test(tools), "the tools tab lists the saved tool set and where it came from", tools.slice(0, 200))
+  ok("turninfo", tools.startsWith("tools|") && /3 tools/.test(tools) && /as posted · anthropic format/.test(tools) && /bash/.test(tools) && /grep/.test(tools) && !/Run a shell command/.test(tools), "the tools tab lists the saved tool set, by name, and where it came from", tools.slice(0, 200))
   js(`(() => { const b = [...document.querySelectorAll('[data-component="osh-turn-info"] button')].find((x) => x.textContent.trim() === 'As posted'); if (b) b.click(); return b ? 1 : 0 })()`)
   const rawView = await waitFor(async () => {
     const text = turnInfo()
@@ -919,6 +919,42 @@ check("turninfo", async () => {
     return text.startsWith("tools|") && /"required"/.test(text) && /"command"/.test(text) ? text : false
   }, 8000, 250)
   ok("turninfo", !!schema, "a tool expands to its JSON schema", String(schema).slice(0, 160))
+  // a row shows the name alone; the expanded block carries the whole
+  // description above the schema as plain text with its line breaks, in
+  // the dialog's body color (the row used to cut it to two lines)
+  const descOf = (name) => js(`(() => {
+    const d = document.querySelector('[data-component="osh-turn-info"]')
+    const row = [...d.querySelectorAll('button[aria-expanded="true"]')].find((x) => x.textContent.trim() === ${JSON.stringify(name)})
+    const block = row?.parentElement.querySelector(':scope > div > [data-slot="osh-tool-description"]')
+    if (!row || !block) return row ? { row: row.textContent.trim(), text: null } : null
+    const cs = getComputedStyle(block)
+    return {
+      row: row.textContent.trim(),
+      text: block.textContent,
+      size: cs.fontSize,
+      ws: cs.whiteSpace,
+      color: cs.color,
+      base: getComputedStyle(d.querySelector('input[aria-label="Filter tools"]')).color,
+      weaker: getComputedStyle(d.querySelector('[data-slot="osh-tools-source"]')).color,
+      cut: block.scrollHeight - block.clientHeight,
+      lines: Math.round(block.getBoundingClientRect().height / parseFloat(cs.lineHeight)),
+    }
+  })()`)
+  const shortDesc = descOf("bash")
+  ok("turninfo", !!shortDesc && shortDesc.row === "bash" && shortDesc.text === "Run a shell command in the project directory" && shortDesc.cut === 0, "the row shows the name alone; the expanded block carries the description", JSON.stringify(shortDesc))
+  js(`(() => {
+    const rows = [...document.querySelectorAll('[data-component="osh-turn-info"] ul button[aria-expanded]')]
+    const bash = rows.find((x) => x.textContent.trim() === 'bash')
+    const grep = rows.find((x) => x.textContent.trim() === 'grep')
+    if (bash) bash.click()
+    if (grep) grep.click()
+    return 1
+  })()`)
+  await sleep(400)
+  const longDesc = descOf("grep")
+  ok("turninfo", !!longDesc && longDesc.text?.startsWith("Search the repository by pattern.\n\nA ripgrep search") && /\n\n- The pattern is a regular expression/.test(longDesc.text) && longDesc.text?.endsWith("are skipped.") && longDesc.lines >= 6 && longDesc.cut === 0, "a long description reads in full inside the expanded block, its paragraphs kept, not cut to two lines", JSON.stringify(longDesc))
+  ok("turninfo", !!longDesc && longDesc.size === "13px" && longDesc.ws === "pre-wrap" && longDesc.color === longDesc.base && longDesc.color !== longDesc.weaker, "it reads as body text, not as a muted caption", JSON.stringify(longDesc && { size: longDesc.size, color: longDesc.color, base: longDesc.base, weaker: longDesc.weaker }))
+
   // an item the plugin dropped for size says so instead of throwing
   await openInfo("msg_p43_as1")
   ok("turninfo", clickInfoTab("System prompt") === 1, "the dropped prompt's tab opens")

@@ -354,18 +354,20 @@ function TurnInfoDialog(props: { info: DialogInfo }) {
                               <Icon name={schema() === tool.name ? "chevron-down" : "chevron-right"} size="small" />
                               <span class="text-12-mono text-text-strong">{tool.name}</span>
                             </div>
-                            <Show when={tool.description}>
-                              <div class="text-12-regular text-text-weaker line-clamp-2 pl-5">{tool.description}</div>
-                            </Show>
                           </button>
                           <Show when={schema() === tool.name}>
-                            <div class="px-3 pb-3 pl-8 osh-turn-info-text">
-                              <Dynamic
-                                component={fileComponent}
-                                mode="text"
-                                file={{ name: "schema.json", contents: JSON.stringify(tool.input ?? {}, null, 2) }}
-                                overflow="wrap"
-                              />
+                            <div class="px-3 pb-3 pl-8 flex flex-col gap-2">
+                              <Show when={tool.description}>
+                                <p data-slot="osh-tool-description">{tool.description}</p>
+                              </Show>
+                              <div class="osh-turn-info-text">
+                                <Dynamic
+                                  component={fileComponent}
+                                  mode="text"
+                                  file={{ name: "schema.json", contents: JSON.stringify(tool.input ?? {}, null, 2) }}
+                                  overflow="wrap"
+                                />
+                              </div>
                             </div>
                           </Show>
                         </li>

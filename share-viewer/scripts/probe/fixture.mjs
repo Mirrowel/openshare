@@ -158,7 +158,8 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
       tools: [
         { name: "bash", description: "Run a shell command in the project directory", input: { type: "object", properties: { command: { type: "string", description: "the command" } }, required: ["command"] } },
         { name: "read", description: "Read a file from disk", input: { type: "object", properties: { path: { type: "string" }, offset: { type: "number" } } } },
-        { name: "grep", description: "Search the repository by pattern", input: { type: "object", properties: { pattern: { type: "string" } } } },
+        // one description long enough that a clamped row used to cut it
+        { name: "grep", description: "Search the repository by pattern.\n\nA ripgrep search over the working directory. Results come back as a list of matching lines, each with its file path and line number, capped at the first hundred matches; narrow the search with a path or a glob before paging through more of them.\n\n- The pattern is a regular expression, case-sensitive unless ignoreCase is set.\n- Binary files and the paths on the ignore list are skipped.", input: { type: "object", properties: { pattern: { type: "string" } } } },
       ],
       count: 3,
       created: 9_000,

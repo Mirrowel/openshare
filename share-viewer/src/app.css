@@ -2177,6 +2177,17 @@ html[data-osh-preview-hover] .osh-out-grip::after {
 [data-osh-turn-info="muted"]:hover {
   opacity: 1;
 }
+/* a tool's description in that dialog reads as body text, in full: the kit's
+   paragraph rule is unlayered and would mute and resize it (the same trap
+   as the dialog body above), so every property is set here */
+[data-component="osh-turn-info"] [data-slot="osh-tool-description"] {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-base);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* --- pictures carried by reference ---------------------------------------- */
 /* a prompt's pictures under its text (the classic timeline uses the kit's
