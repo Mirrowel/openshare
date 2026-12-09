@@ -136,6 +136,16 @@ console.log(`suite dir: ${suiteDir}`)
 let worker
 let llm
 let serveTail = () => ""
+/** a serve's engine log (OPENSHARE_DEBUG_LOG): the lines about requests,
+ *  stamps and frames, without the rest of a run's traffic */
+const engineTrace = (file, tail = 60) => {
+  try {
+    const lines = readFileSync(file, "utf8").split("\n").filter((l) => /request|stamps|frame:|share disabled|refused|nack|set aside|error|remov/i.test(l))
+    return lines.slice(-tail).join("\n") || "(no matching lines)"
+  } catch {
+    return "(no engine log)"
+  }
+}
 try {
   llm = await startMockLLM()
   worker = await startWorker(suiteDir)
@@ -158,7 +168,8 @@ try {
   const urlFile = join(sandbox, "share-url.txt")
 
   const variant = { name: "manual", path: PKG }
-  const serve = await startServe(variant, sandbox, projectDir, { OPENSHARE_DEBUG_FILE: join(sandbox, "debug.json"), OPENSHARE_DEBOUNCE_MS: "300" })
+  const serve1Log = join(sandbox, "serve1-engine.log")
+  const serve = await startServe(variant, sandbox, projectDir, { OPENSHARE_DEBUG_FILE: join(sandbox, "debug.json"), OPENSHARE_DEBOUNCE_MS: "300", OPENSHARE_DEBUG_LOG: serve1Log })
   serveTail = () => serve.output()
 
   let sid
@@ -244,18 +255,19 @@ try {
   // S5 + S3 + S4 on a fresh serve process (same project dir): the plugin
   // only knows sessions from EVENTS, so the flag is re-fired first
   // (attach to the same share), then removed (unshare), then set again.
-  // debug events on: this process's account of the re-share is what a
-  // failed S4 needs (S1's quiet-stderr check is about the first serve)
-  const serve2 = await startServe(variant, sandbox, projectDir, { OPENSHARE_DEBUG_EVENTS: "1" })
+  // both serves keep an engine log file (stderr keeps its own rules: S1
+  // reads the first serve's): a failed S4 shows what each engine did
+  const serve2Log = join(sandbox, "serve2-engine.log")
+  const serve2 = await startServe(variant, sandbox, projectDir, { OPENSHARE_DEBUG_LOG: serve2Log })
   serveTail = () => serve2.output()
-  // the engine's trace around the unshare that precedes the re-share
   const trace = () => {
-    const lines = serve2.output().split("\n").filter((l) => !/enqueue dedupe|send auth|policy http|pace http/.test(l))
     try {
-      if (process.env.S4_TRACE) writeFileSync(process.env.S4_TRACE, serve2.output())
-    } catch {}
-    const from = lines.lastIndexOf("[openshare] share disabled")
-    return from < 0 ? lines.slice(-120).join("\n") : lines.slice(Math.max(0, from - 8), from + 90).join("\n")
+      const lines = readFileSync(serve2Log, "utf8").split("\n").filter((l) => !/enqueue dedupe|send auth|policy http|pace http/.test(l))
+      const from = lines.lastIndexOf("[openshare] share disabled")
+      return from < 0 ? lines.slice(-120).join("\n") : lines.slice(Math.max(0, from - 8), from + 90).join("\n")
+    } catch {
+      return "(no engine log)"
+    }
   }
   try {
     // re-fire the flag so this process sees the session at all
@@ -311,6 +323,7 @@ try {
       const r = await httpGet(`${WORKER_URL}/api/share/${newShareId}/data`).catch(() => null)
       const parsed = r?.ok ? await r.json().catch(() => null) : null
       console.log(`    (S4 gave up: ${parsed ? `status ${parsed.status}; diff ${diffSummary(a, parityOf(parsed))}` : `data fetch ${r?.status ?? "failed"}`})`)
+      console.log(`    S4 first serve, requests:\n${engineTrace(serve1Log)}`)
       console.log(`    S4 engine trace:\n${trace()}`)
       throw error
     }
