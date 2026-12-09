@@ -244,7 +244,19 @@ try {
   // S5 + S3 + S4 on a fresh serve process (same project dir): the plugin
   // only knows sessions from EVENTS, so the flag is re-fired first
   // (attach to the same share), then removed (unshare), then set again.
-  const serve2 = await startServe(variant, sandbox, projectDir)
+  // debug events on: this process's account of the re-share is what a
+  // failed S4 needs (S1's quiet-stderr check is about the first serve)
+  const serve2 = await startServe(variant, sandbox, projectDir, { OPENSHARE_DEBUG_EVENTS: "1" })
+  serveTail = () => serve2.output()
+  // the engine's trace around the unshare that precedes the re-share
+  const trace = () => {
+    const lines = serve2.output().split("\n").filter((l) => !/enqueue dedupe|send auth|policy http|pace http/.test(l))
+    try {
+      if (process.env.S4_TRACE) writeFileSync(process.env.S4_TRACE, serve2.output())
+    } catch {}
+    const from = lines.lastIndexOf("[openshare] share disabled")
+    return from < 0 ? lines.slice(-120).join("\n") : lines.slice(Math.max(0, from - 8), from + 90).join("\n")
+  }
   try {
     // re-fire the flag so this process sees the session at all
     await patchMetadata(serve2, sid, { openshare: { enabled: true } })
@@ -272,15 +284,6 @@ try {
     }, "S4: re-share binding")
     const newShareId = bindingUrlOf(reactivated).split("/").pop()
     const reShared = newShareId !== shareId && !!newShareId
-    // on failure: the engine's own trace around the unshare that preceded it
-    const trace = () => {
-      const lines = serve2.output().split("\n").filter((l) => !/enqueue dedupe|send auth/.test(l))
-      try {
-        if (process.env.S4_TRACE) writeFileSync(process.env.S4_TRACE, serve2.output())
-      } catch {}
-      const from = lines.lastIndexOf("[openshare] share disabled")
-      return from < 0 ? lines.slice(-120).join("\n") : lines.slice(Math.max(0, from - 8), from + 90).join("\n")
-    }
     check("S4: re-share creates a NEW share", reShared, reShared ? "" : `${newShareId} vs ${shareId}; plugin log:\n${trace()}`)
 
     // backfill parity: the re-share carries the same content as the first
@@ -308,6 +311,7 @@ try {
       const r = await httpGet(`${WORKER_URL}/api/share/${newShareId}/data`).catch(() => null)
       const parsed = r?.ok ? await r.json().catch(() => null) : null
       console.log(`    (S4 gave up: ${parsed ? `status ${parsed.status}; diff ${diffSummary(a, parityOf(parsed))}` : `data fetch ${r?.status ?? "failed"}`})`)
+      console.log(`    S4 engine trace:\n${trace()}`)
       throw error
     }
     const b = parityOf(secondBody)
