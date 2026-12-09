@@ -1,0 +1,116 @@
+/* Footer style 10: the left rail.
+   A short color rail opens the line, then the facts run as plain text split
+   by short hairlines. The rail takes the agent's color when the line names
+   one and the accent when it does not, so a lone duration or time still
+   gets a mark. The request count stays a plain icon and figure. */
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 0;
+}
+
+/* The kit reserves a gap for the folded Pending label; this style sets no
+   gap of its own, so cancel the reservation that would clip the start. */
+:root[data-osh-footer="10"] body [data-slot="user-message-meta"] > [data-slot="user-message-transition"]:not([data-active="true"]) {
+  margin-inline-end: 0;
+}
+
+:root[data-osh-footer="10"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 14px;
+  padding: 0 8px;
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+/* the rail and the band edge supply the outer spacing */
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"]):first-child {
+  padding-left: 0;
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-tail"], [data-slot="text-part-meta-item"]:last-child) {
+  padding-right: 0;
+}
+
+/* short hairlines between the facts; a variant qualifies its model */
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"]):not(:first-child, [data-osh-seg="variant"]),
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-tail"] {
+  border-left: 1px solid var(--v2-border-border-muted);
+}
+
+/* a lone time has no model to divide from */
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta"]:not(:has([data-slot="user-message-meta-label"] > *)) [data-slot="user-message-meta-tail"] {
+  border-left: 0;
+  padding-left: 0;
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="variant"] {
+  padding-left: 5px;
+  color: var(--text-weak);
+  font-size: 11px;
+}
+
+/* the rail: the agent's color, or the accent when the line has no agent */
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"] {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"]::before {
+  content: "";
+  flex: none;
+  width: 3px;
+  height: 12px;
+  margin-right: 8px;
+  border-radius: 2px;
+  background: var(--osh-agent, var(--v2-text-text-accent));
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]):not(:has([data-osh-seg="agent"]))::before {
+  content: "";
+  flex: none;
+  width: 3px;
+  height: 12px;
+  margin-right: 8px;
+  border-radius: 2px;
+  background: var(--v2-text-text-accent);
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+:root[data-osh-footer="10"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+/* the request count is a bare icon and figure */
+:root[data-osh-footer="10"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  color: var(--text-base);
+  background: none;
+}
+
+:root[data-osh-footer="10"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+
+:root[data-osh-footer="10"] body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
+  color: var(--text-weak);
+  font-variant-numeric: tabular-nums;
+}

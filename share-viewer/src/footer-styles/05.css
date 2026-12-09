@@ -1,0 +1,80 @@
+/* Footer style 5: Soft pills.
+   Every fact is its own short, round pill in one neutral tone, three pixels
+   apart. Only the agent's pill is tinted, with a colored dot and the name in
+   ordinary ink. The count button borrows the same pill shape; no hairlines. */
+
+/* the bar holds the pills; the label opens so agent and model become pills */
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta"],
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) [data-slot="text-part-meta"] {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 3px;
+  background: none;
+  border-radius: 0;
+}
+
+:root[data-osh-footer="5"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+/* each fact a 17px pill */
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 17px;
+  padding: 0 8px;
+  border-radius: 9px;
+  overflow: hidden;
+  white-space: nowrap;
+  line-height: 1;
+  font-family: var(--v2-font-family-sans);
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+  background: var(--v2-background-bg-layer-02);
+}
+
+/* the gap replaces the middle dots */
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+/* the agent's pill is tinted, the name stays in base ink */
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"] {
+  background: color-mix(in oklab, var(--osh-agent, var(--v2-text-text-accent)) 12%, var(--v2-background-bg-layer-02));
+  color: var(--text-base);
+}
+
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"]::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: var(--osh-agent, var(--v2-text-text-accent));
+}
+
+:root[data-osh-footer="5"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+/* the count button is a pill of the same tone */
+:root[data-osh-footer="5"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  height: 17px;
+  color: var(--text-base);
+  border-radius: 9px;
+  background: var(--v2-background-bg-layer-02);
+}
+
+:root[data-osh-footer="5"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: color-mix(in oklab, var(--text-base) 10%, var(--v2-background-bg-layer-02));
+}

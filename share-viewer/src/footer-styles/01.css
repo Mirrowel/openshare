@@ -1,0 +1,91 @@
+/* Footer style 1: the ledger line.
+   No boxes. The facts stand on one baseline, divided by short hairlines,
+   each value in the base ink with its lead-ins weaker. The agent leads in
+   the strong ink; the clock and the duration are set in the code face, so
+   "when" and "how long" read as figures. */
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 0;
+  background: none;
+  border-radius: 0;
+}
+
+:root[data-osh-footer="1"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  height: 14px;
+  padding: 0 8px;
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"]):first-child {
+  padding-left: 0;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-tail"], [data-slot="text-part-meta-item"]:last-child) {
+  padding-right: 0;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-label"]:not(:has(> *)) ~ [data-slot="user-message-transition"] [data-slot="user-message-meta-tail"] {
+  padding-left: 0;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+/* short hairlines between the facts; a model variant qualifies its model */
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"]):not(:first-child, [data-osh-seg="variant"]),
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-label"]:has(> *) ~ [data-slot="user-message-transition"] [data-slot="user-message-meta-tail"] {
+  border-left: 1px solid var(--v2-border-border-muted);
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="variant"] {
+  padding-left: 6px;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"] {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+/* figures in the code face */
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-seg="time"], [data-osh-seg="duration"]),
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-tail"] time {
+  font-family: var(--v2-font-family-code);
+  font-size: 11px;
+}
+
+:root[data-osh-footer="1"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+/* the count rides the icon as a figure, no pill */
+:root[data-osh-footer="1"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  color: var(--text-base);
+  background: none;
+}
+
+:root[data-osh-footer="1"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+
+:root[data-osh-footer="1"] body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
+  font-family: var(--v2-font-family-code);
+}

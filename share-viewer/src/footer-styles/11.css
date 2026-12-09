@@ -1,0 +1,89 @@
+/* Footer style 11: outlined chips.
+   Every fact is its own hollow tag: a muted hairline, a small radius, three
+   pixels of air between tags. The line reads as a row of labels rather than
+   one bar, and the only color on it is the agent's dot. The request count
+   is the same tag with a stronger outline. */
+
+:root[data-osh-footer="11"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 3px;
+}
+
+/* The kit reserves a gap for the folded Pending label; match it to the chip
+   gap so the first tag stays flush when the label is folded away. */
+:root[data-osh-footer="11"] body [data-slot="user-message-meta"] > [data-slot="user-message-transition"]:not([data-active="true"]) {
+  margin-inline-end: -3px;
+}
+
+:root[data-osh-footer="11"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+:root[data-osh-footer="11"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 16px;
+  padding: 0 7px;
+  border: 1px solid var(--v2-border-border-muted);
+  border-radius: 5px;
+  background: transparent;
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+/* the agent's dot is the only color in the row */
+:root[data-osh-footer="11"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"]::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--osh-agent, var(--v2-text-text-accent));
+}
+
+/* a variant is a chip too, but a quieter one */
+:root[data-osh-footer="11"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="variant"] {
+  padding: 0 5px;
+  color: var(--text-weak);
+  font-size: 11px;
+}
+
+:root[data-osh-footer="11"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+:root[data-osh-footer="11"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+/* the counted request button is the same tag with a stronger edge */
+:root[data-osh-footer="11"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  box-sizing: border-box;
+  height: 16px;
+  border: 1px solid var(--v2-border-border-base);
+  border-radius: 5px;
+  color: var(--text-base);
+  background: transparent;
+}
+
+:root[data-osh-footer="11"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+
+:root[data-osh-footer="11"] body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
+  color: var(--text-weak);
+  font-variant-numeric: tabular-nums;
+}

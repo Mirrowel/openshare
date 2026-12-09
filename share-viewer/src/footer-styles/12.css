@@ -1,0 +1,116 @@
+/* Footer style 12: the two-tone plate.
+   The facts meet as one plate cut into two tones: the agent and model on
+   the raised layer, the time or the duration and state on the base layer,
+   with a hairline where the tones meet. Only the outer corners are rounded,
+   so the plate reads as a single block. The request count borrows the base
+   tone. */
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 0;
+  background: var(--v2-background-bg-layer-02);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+/* The kit reserves a gap for the folded Pending label; this style sets no
+   gap of its own, so cancel the reservation that would clip the start. */
+:root[data-osh-footer="12"] body [data-slot="user-message-meta"] > [data-slot="user-message-transition"]:not([data-active="true"]) {
+  margin-inline-end: 0;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+/* the prompt's left tone: agent, model, variant as one block */
+:root[data-osh-footer="12"] body [data-slot="user-message-meta-label"] {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 20px;
+  gap: 8px;
+  padding: 0 9px;
+}
+
+/* the prompt's right tone: the time block meets it on a hairline */
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-tail"] {
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  height: 20px;
+  padding: 0 9px;
+  border-left: 1px solid var(--v2-border-border-muted);
+  background: var(--v2-background-bg-layer-01);
+}
+
+/* a lone time is the whole plate, so it opens without a hairline */
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta"]:not(:has([data-slot="user-message-meta-label"] > *)) [data-slot="user-message-meta-tail"] {
+  border-left: 0;
+}
+
+/* the turn footer has no label wrapper: divide the plate by segment */
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-slot="text-part-meta-item"] {
+  padding: 0 8px 0 0;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-slot="text-part-meta-item"]:first-child {
+  padding-left: 9px;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-slot="text-part-meta-item"]:last-child {
+  padding-right: 9px;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-slot="text-part-meta-item"]:is([data-osh-seg="duration"], [data-osh-seg="state"]) {
+  background: var(--v2-background-bg-layer-01);
+}
+
+/* the hairline where the base tone begins; the state only starts it alone */
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="duration"]:not(:first-child),
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="state"]:not(:first-child, [data-osh-seg="duration"] ~ [data-osh-seg="state"]) {
+  border-left: 1px solid var(--v2-border-border-muted);
+  padding-left: 8px;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="variant"] {
+  color: var(--text-weak);
+  font-size: 11px;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+:root[data-osh-footer="12"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+/* the counted request button takes the base tone and the plate's radius */
+:root[data-osh-footer="12"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  border-radius: 6px;
+  color: var(--text-base);
+  background: var(--v2-background-bg-layer-01);
+}
+
+:root[data-osh-footer="12"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: color-mix(in oklab, var(--text-base) 9%, var(--v2-background-bg-layer-01));
+}
+
+:root[data-osh-footer="12"] body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
+  color: var(--text-weak);
+  font-variant-numeric: tabular-nums;
+}

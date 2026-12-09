@@ -1,12 +1,15 @@
 // @refresh reload
 import { render } from "solid-js/web"
 import { applySettings, readSettings } from "./settings"
+import { applyFooterStyle } from "./footer-style"
 // the console memory profiler is a dev tool: a static import ships its
 // sampling machinery in the production bundle for nothing
 if (import.meta.env.DEV) import("./mem-probe")
 // pre-paint: apply the settings cookie before anything renders (no theme flash)
 const __s = readSettings()
 applySettings(__s)
+// pre-paint: the URL's footer style, before a footer renders
+applyFooterStyle()
 import { MetaProvider } from "@solidjs/meta"
 import { DialogProvider } from "@opencode/ui/context/dialog"
 import { I18nProvider, pluralCategory, pluralKey, type UiI18nParams } from "@opencode/ui/context/i18n"
@@ -22,6 +25,7 @@ const Preview = import.meta.env.DEV ? lazy(() => import("./preview").then((m) =>
 import "./tool-overrides"
 
 import "./app.css"
+import "./footer-styles.css"
 import "./views/skins.css"
 // boot the pierre worker pools now: the kit creates them lazily on first
 // card open, which made the first expanded file card paint plain for a beat

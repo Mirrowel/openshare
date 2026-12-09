@@ -1,0 +1,80 @@
+/* Footer style 6: Keycaps.
+   Each fact is a small keycap with a cool fill and a shaded bottom lip, so
+   the line reads like a row of keys three pixels apart. The agent's keycap
+   carries a colored dot. The count button is a keycap of the same make. */
+
+/* the bar holds the keycaps; the label opens so agent and model join in */
+:root[data-osh-footer="6"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta"],
+:root[data-osh-footer="6"] body :is([data-timeline-row], [data-row-key]) [data-slot="text-part-meta"] {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 3px;
+  background: none;
+  border-radius: 0;
+}
+
+:root[data-osh-footer="6"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+/* keycap: 17px, muted outline, 2px strong bottom edge */
+:root[data-osh-footer="6"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid var(--v2-border-border-muted);
+  border-bottom: 2px solid var(--v2-border-border-strong);
+  border-radius: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  line-height: 1;
+  font-family: var(--v2-font-family-sans);
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+  background: var(--v2-background-bg-layer-01);
+}
+
+:root[data-osh-footer="6"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+/* the agent's keycap carries the dot, the name stays in base ink */
+:root[data-osh-footer="6"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"]::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  margin-right: 5px;
+  background: var(--osh-agent, var(--v2-text-text-accent));
+}
+
+:root[data-osh-footer="6"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+/* the count button is a keycap too */
+:root[data-osh-footer="6"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  box-sizing: border-box;
+  height: 17px;
+  color: var(--text-base);
+  background: var(--v2-background-bg-layer-01);
+  border: 1px solid var(--v2-border-border-muted);
+  border-bottom: 2px solid var(--v2-border-border-strong);
+  border-radius: 4px;
+}
+
+:root[data-osh-footer="6"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: color-mix(in oklab, var(--text-base) 10%, var(--v2-background-bg-layer-01));
+}

@@ -1,0 +1,95 @@
+/* Footer style 16: the small-caps stamp.
+   No fill: two thin rules above and below stamp the facts onto the page,
+   18px tall with the rules included. The agent stands in the strong ink
+   with a 2px underline in its own color, the model recedes into the weak
+   ink, and the date and the duration are set in small caps with a little
+   tracking. The clock keeps tabular digits and the request count stays a
+   plain icon. */
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 18px;
+  margin: 1px 0;
+  gap: 0;
+  background: none;
+  border-top: 1px solid var(--v2-border-border-muted);
+  border-bottom: 1px solid var(--v2-border-border-muted);
+  border-radius: 0;
+}
+
+:root[data-osh-footer="16"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  padding: 0 8px 3px;
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"]):first-child {
+  padding-left: 0;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-tail"], [data-slot="text-part-meta-item"]:last-child) {
+  padding-right: 0;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-label"]:not(:has(> *)) ~ [data-slot="user-message-transition"] [data-slot="user-message-meta-tail"] {
+  padding-left: 0;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="variant"] {
+  padding-left: 4px;
+}
+
+/* the agent in the strong ink, underlined in its own color; every segment
+   keeps the same 3px under its text so baselines stay on one line */
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"] {
+  padding-bottom: 1px;
+  border-bottom: 2px solid var(--osh-agent, var(--v2-text-text-accent));
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="model"] {
+  color: var(--text-weak);
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-seg="duration"], [data-osh-date]) {
+  font-variant-caps: all-small-caps;
+  letter-spacing: 0.04em;
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) [data-osh-date] {
+  color: var(--text-weak);
+}
+
+:root[data-osh-footer="16"] body :is([data-timeline-row], [data-row-key]) [data-osh-dim] {
+  color: var(--text-weaker);
+}
+
+/* the count stays plain */
+:root[data-osh-footer="16"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  color: var(--text-base);
+  background: none;
+}
+
+:root[data-osh-footer="16"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: var(--v2-overlay-simple-overlay-hover);
+}

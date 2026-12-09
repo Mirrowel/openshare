@@ -1,0 +1,82 @@
+/* Footer style 4: the tinted baseline.
+   Plain text on one line with a thin rule running under the whole footer.
+   The rule takes the agent's color under the agent's name and stays neutral
+   under the rest, so one glance at the underline says who ran the turn.
+   Segments are set apart by spacing only. */
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  padding: 0 0 2px;
+  gap: 0;
+  background: none;
+  border-radius: 0;
+}
+
+:root[data-osh-footer="4"] body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"], [data-slot="user-message-meta-tail"]) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  padding: 0 8px;
+  border-bottom: 2px solid var(--v2-border-border-muted);
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"]):first-child {
+  padding-left: 2px;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-tail"], [data-slot="text-part-meta-item"]:last-child) {
+  padding-right: 2px;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-label"]:not(:has(> *)) ~ [data-slot="user-message-transition"] [data-slot="user-message-meta-tail"] {
+  padding-left: 2px;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="variant"] {
+  padding-left: 5px;
+  border-bottom-color: transparent;
+}
+
+/* the rule takes the agent's color under its name */
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) [data-osh-seg="agent"] {
+  color: var(--text-strong);
+  border-bottom-color: var(--osh-agent, var(--v2-text-text-accent));
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-seg="time"], [data-osh-seg="duration"]),
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) [data-slot="user-message-meta-tail"] time {
+  font-family: var(--v2-font-family-code);
+  font-size: 11px;
+}
+
+:root[data-osh-footer="4"] body :is([data-timeline-row], [data-row-key]) :is([data-osh-dim], [data-osh-date]) {
+  color: var(--text-weak);
+}
+
+:root[data-osh-footer="4"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  color: var(--text-base);
+  background: none;
+}
+
+:root[data-osh-footer="4"] body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
