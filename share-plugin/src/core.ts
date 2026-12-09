@@ -473,7 +473,6 @@ type ItemEntry = { key: string; item: Record<string, unknown> }
 
 function itemFor(type: string, data: unknown, sessionID: string): ItemEntry | undefined {
   if (type === "model") return { key: `model/${sessionID}`, item: { type, sessionID, data } }
-  if (type === "prefs") return { key: "prefs", item: { type, data } }
   if (type === "session") return { key: `session/${(data as SessionInfo)?.id ?? ""}`, item: { type, sessionID, data } }
   // v2 messages carry no sessionID inside data (v1 infos did); the item
   // envelope stamps it so multi-session folds (parent + subagents) can
@@ -3046,7 +3045,6 @@ export function createEngine(deps: EngineDeps): Engine {
       case "message": return "message/" + (o.data?.id ?? "")
       case "part": return "part/" + (o.data?.messageID ?? "") + "/" + (o.data?.id ?? "")
       case "model": return "model/" + (o.sessionID ?? o.data?.sessionID ?? "")
-      case "prefs": return "prefs"
       // keyed, so the HTTP fallback (keyed items first) sends an
       // attachment ahead of the message that references it
       case "attachment": return "att/" + ((o.data as { hash?: string } | undefined)?.hash ?? "")
@@ -3815,7 +3813,8 @@ export function createEngine(deps: EngineDeps): Engine {
 
   /** segment agent for a user prompt: the prompt's own recorded agent (v1
    * hosts stamp it on every user message), else the first assistant
-   * response inside the segment (v2 hosts), else carry-forward. */
+   * response inside the segment (v2 hosts); undefined when neither names
+   * one. */
   const segmentAgent = (ordered: IndexedMessage[], at: number): string | undefined => {
     const own = ordered[at]?.agent
     if (own) return own
@@ -4732,7 +4731,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // index mutation rides a message item through the queue (inserts via
     // enqueue, deletes via tombstones — both are type "message"), so no
     // message in the queue means the stamps' inputs are unchanged. A
-    // status-only/model/prefs/diff flush costs zero stamp work.
+    // status-only/model/diff flush costs zero stamp work.
     let any = false
     for (const it of st.queue.values()) {
       if ((it as { type?: string }).type === "message") {
