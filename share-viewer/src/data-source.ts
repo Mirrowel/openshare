@@ -142,6 +142,22 @@ let brandingCache: Branding | null = null
 export function isEmbeddedShare(): boolean {
   return typeof window !== "undefined" && !!(window as any).__MIRROBOT_SNAPSHOT__
 }
+
+/** A page of share data, from the request the document's inline script
+ *  started for the first page (index.html): that one loads in parallel
+ *  with the bundle instead of after it, and is taken here once. Any other
+ *  URL, a request that failed, or a second ask fetches for itself. */
+async function firstPage(url: string): Promise<Response> {
+  const pre = (globalThis as any).__oshBootPage as { url: string; res: Promise<Response> } | undefined
+  const fresh = () => fetch(url, { cache: "no-store", signal: AbortSignal.timeout(30_000) })
+  if (pre?.url !== url) return fresh()
+  ;(globalThis as any).__oshBootPage = undefined
+  try {
+    return await pre.res
+  } catch {
+    return fresh()
+  }
+}
 async function fetchBranding(): Promise<Branding> {
   if (brandingCache) return brandingCache
   try {
@@ -803,7 +819,7 @@ function liveSource(ctx: any): Source {
       // a first load asks for the paged envelope; a reload at a rev keeps
       // the since handshake (older servers ignore `paged`)
       const since = Number.isFinite(r) && r > 0 ? `?since=${r}` : "?paged=1&budget=first"
-      const res = await fetch(`/api/share/${shareID}/data${since}`, { cache: "no-store", signal: AbortSignal.timeout(30_000) })
+      const res = await firstPage(`/api/share/${shareID}/data${since}`)
       if (res.status === 401) {
         const body = await res.json().catch(() => ({}))
         if (body.authRequired) {

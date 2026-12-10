@@ -5,6 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <title>session — openshare</title>
+  <script>
+    // A share's first page starts loading with the document, in parallel
+    // with the bundle; the viewer takes the request over when it boots
+    // (firstPage in src/data-source.ts).
+    ;(function () {
+      try {
+        var m = location.pathname.match(/^\/s\/([0-9a-f]{16,64})(?:\/|$)/i)
+        if (!m) return
+        var url = "/api/share/" + m[1] + "/data?paged=1&budget=first"
+        window.__oshBootPage = { url: url, res: fetch(url, { cache: "no-store", signal: AbortSignal.timeout(30000) }) }
+      } catch (e) {}
+    })()
+  </script>
 </head>
 <body>
   <div id="root"></div>
