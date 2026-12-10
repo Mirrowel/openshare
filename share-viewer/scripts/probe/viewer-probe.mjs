@@ -1229,22 +1229,29 @@ check("footer", async () => {
   const WRAP = `[data-row-key="user-message:msg_multi_user"] [data-slot="user-message-copy-wrapper"]`
   const mid = js(`(() => { const w = document.querySelector(${JSON.stringify(WRAP)}); const k = w?.firstElementChild; return w && k ? { op: getComputedStyle(w).opacity, name: getComputedStyle(k).animationName, moved: getComputedStyle(k).transform !== "none" } : null })()`)
   ok("footer", !!mid && mid.op !== "0" && mid.name === "osh-footer-drawer" && mid.moved, "a pointer arriving at a prompt slides its footer out of the message", JSON.stringify(mid))
-  js(`document.documentElement.setAttribute('data-osh-scrolling', '')`)
+  // A row arriving under a still pointer while the page scrolls only
+  // fades: the scroll arms a short window, the pointer's next arrival marks
+  // that footer's wrapper. The root is never marked: an attribute on <html>
+  // restyled the whole document on every scroll
+  const ROW = `[data-row-key="user-message:msg_multi_user"]`
+  const over = (target) => `(() => { document.querySelector(${JSON.stringify(target)})?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); return 1 })()`
+  js(`(() => { document.querySelector('[data-transcript-scroll]').dispatchEvent(new Event('scroll')); return ${over(ROW + ' [data-slot="user-message-text"]')} })()`)
   await sleep(120)
-  const fade = js(`(() => { const w = document.querySelector(${JSON.stringify(WRAP)}); return w ? getComputedStyle(w.firstElementChild).animationName : null })()`)
-  js(`document.documentElement.removeAttribute('data-osh-scrolling')`)
-  ok("footer", fade === "osh-footer-fade", "while the page scrolls under a still pointer the footer only fades", String(fade))
-  // the reader's own scroll marks the page; the next pointer move clears it
-  ab(["mouse", "move", "700", String(box.top + 14)])
-  await sleep(200)
-  const unmarkedBefore = js(`!document.documentElement.hasAttribute('data-osh-scrolling')`)
+  const fade = js(`(() => { const w = document.querySelector(${JSON.stringify(WRAP)}); return { marked: w?.hasAttribute('data-osh-fade') ?? null, name: w ? getComputedStyle(w.firstElementChild).animationName : null } })()`)
+  ok("footer", fade?.marked === true && fade.name === "osh-footer-fade", "a footer arriving under a still pointer while the page scrolls only fades", JSON.stringify(fade))
+  // the mark holds while the pointer stays in the row, and goes when the
+  // pointer arrives elsewhere: the next arrival slides again
+  js(over(ROW + ' [data-component="user-message"]'))
+  await sleep(550)
+  const held = js(`document.querySelector(${JSON.stringify(WRAP)}).hasAttribute('data-osh-fade')`)
+  js(over('[data-row-key]:not([data-row-key="user-message:msg_multi_user"])'))
+  await sleep(120)
+  const gone = js(`!document.querySelector(${JSON.stringify(WRAP)}).hasAttribute('data-osh-fade')`)
+  ok("footer", held && gone, "the mark holds while the pointer stays in the row and goes when it arrives elsewhere", JSON.stringify({ held, gone }))
+  // a real scroll leaves the root alone
   ab(["mouse", "wheel", "-240"])
   await sleep(150)
-  const marked = js(`document.documentElement.hasAttribute('data-osh-scrolling')`)
-  ab(["mouse", "move", "740", String(box.top + 20)])
-  await sleep(150)
-  const unmarked = js(`!document.documentElement.hasAttribute('data-osh-scrolling')`)
-  ok("footer", unmarkedBefore && marked && unmarked, "a scroll marks the page until the pointer moves", JSON.stringify({ unmarkedBefore, marked, unmarked }))
+  ok("footer", js(`!document.documentElement.hasAttribute('data-osh-scrolling')`) === true, "a scroll never marks the page root", "")
   js(`document.documentElement.dataset.motion = 'reduce'`)
   const calm = js(`(() => { const cs = getComputedStyle(document.querySelector(${JSON.stringify(WRAP)})); return { y: cs.getPropertyValue('--osh-reveal-y').trim(), from: cs.getPropertyValue('--osh-reveal-from').trim(), overflow: cs.overflow } })()`)
   js(`delete document.documentElement.dataset.motion`)

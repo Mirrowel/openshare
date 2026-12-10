@@ -21,33 +21,47 @@ export function applyFooterStyle() {
 
 // The drawer reveal plays for a pointer that arrives at a row. A row that
 // arrives under a still pointer (the page scrolling) gets a plain fade
-// instead: <html> is marked for a moment after every scroll event and
-// unmarked the moment the pointer moves. A move that changes no coordinate
-// is the browser re-stating the pointer after a scroll, not an arrival; a
-// pressed button is a drag.
+// instead: for a moment after a scroll, whatever comes under the pointer
+// has its footers marked, and a rule keyed on that mark fades them. The
+// mark sits on each footer's own wrapper, never on <html>: an attribute
+// toggled on the root restyled the whole document twice per scroll burst
+// (about 340ms on a full transcript). After a scroll the browser re-states
+// the pointer with a mouseover on whatever now sits under it: that is the
+// arrival heard here.
+const FOOTERS = '[data-slot="user-message-copy-wrapper"], [data-slot="text-part-copy-wrapper"], [data-osh-turn-footer]'
 function installRevealGuard() {
   if (!matchMedia("(hover: hover)").matches) return
-  const root = document.documentElement
-  let timer: number | undefined
-  let x = -1
-  let y = -1
+  let until = 0
+  const marked = new Set<Element>()
+  /** the footers of the message or row an element sits in */
+  const footersUnder = (el: Element | null) => [
+    ...(el?.closest('[data-component="user-message"], [data-component="text-part"]')?.querySelectorAll(FOOTERS) ??
+      el?.closest('[data-timeline-row], [data-row-key]')?.querySelectorAll("[data-osh-turn-footer]") ??
+      []),
+  ]
   document.addEventListener(
     "scroll",
     () => {
-      root.toggleAttribute("data-osh-scrolling", true)
-      clearTimeout(timer)
-      timer = window.setTimeout(() => root.removeAttribute("data-osh-scrolling"), 400)
+      until = performance.now() + 400
     },
     { capture: true, passive: true },
   )
   document.addEventListener(
-    "pointermove",
+    "mouseover",
     (event) => {
-      if (event.buttons || (event.clientX === x && event.clientY === y)) return
-      x = event.clientX
-      y = event.clientY
-      clearTimeout(timer)
-      root.removeAttribute("data-osh-scrolling")
+      const own = footersUnder(event.target instanceof Element ? event.target : null)
+      // a footer keeps its mark while the pointer stays in its row, so
+      // moving inside the row never swaps its finished fade for the drawer
+      for (const footer of marked) {
+        if (own.includes(footer)) continue
+        footer.removeAttribute("data-osh-fade")
+        marked.delete(footer)
+      }
+      if (performance.now() >= until) return
+      for (const footer of own) {
+        footer.setAttribute("data-osh-fade", "")
+        marked.add(footer)
+      }
     },
     { capture: true, passive: true },
   )

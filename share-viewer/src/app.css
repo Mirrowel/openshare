@@ -877,13 +877,12 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   display: contents;
 }
 
-/* Reveal: a footer slides out of the message it belongs to. Only the
-   children move, in an animation that plays when the row is hovered: the
-   band stays reserved, and an animated height would feed the virtualizer
-   intermediate sizes. A footer style retunes the motion through the
-   variables (src/footer-styles). A row arriving under a still pointer (the
-   page scrolling: html[data-osh-scrolling], set by src/footer-style.ts)
-   gets a plain fade. Reduced motion collapses both into nothing. */
+  /* Reveal: a footer slides out of the message it belongs to. Only the
+     children move, in an animation that plays when the row is hovered: the
+     band stays reserved, and an animated height would feed the virtualizer
+     intermediate sizes. A row arriving under a still pointer while the page
+     scrolls gets a plain fade instead (src/footer-style.ts marks that
+     footer's wrapper). Reduced motion collapses both into nothing. */
 :root body [data-slot="user-message-copy-wrapper"],
 :root body [data-slot="text-part-copy-wrapper"] {
   --osh-reveal-x: 0;
@@ -925,15 +924,17 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   :root body [data-timeline-row]:focus-within [data-osh-turn-footer] > * {
     animation: osh-footer-drawer var(--osh-reveal-ms, 180ms) var(--osh-reveal-ease, ease-out) both;
   }
-  :root[data-osh-scrolling] body [data-component="user-message"]:hover [data-slot="user-message-copy-wrapper"] > *,
-  :root[data-osh-scrolling] body [data-component="user-message"]:focus-within [data-slot="user-message-copy-wrapper"] > *,
-  :root[data-osh-scrolling] body [data-component="text-part"]:hover [data-slot="text-part-copy-wrapper"] > *,
-  :root[data-osh-scrolling] body [data-component="text-part"]:focus-within [data-slot="text-part-copy-wrapper"] > *,
-  :root[data-osh-scrolling] body [data-timeline-row]:hover [data-osh-turn-footer] > *,
-  :root[data-osh-scrolling] body [data-timeline-row]:focus-within [data-osh-turn-footer] > * {
-    animation-name: osh-footer-fade;
+    /* A footer that came under a still pointer while the page scrolled
+       fades instead of sliding (the mark is set on the wrapper itself by
+       src/footer-style.ts; the same specificity as the rules above, so
+       source order decides). Never key this on an attribute of <html>: the
+       root's attribute restyled the whole document twice per scroll. */
+    :root body [data-component="user-message"] [data-slot="user-message-copy-wrapper"][data-osh-fade] > *,
+    :root body [data-component="text-part"] [data-slot="text-part-copy-wrapper"][data-osh-fade] > *,
+    :root body [data-timeline-row] [data-osh-turn-footer][data-osh-fade] > * {
+      animation-name: osh-footer-fade;
+    }
   }
-}
 /* !important: a footer style sets the same variables later in the cascade */
 :root[data-motion="reduce"] body [data-slot="user-message-copy-wrapper"],
 :root[data-motion="reduce"] body [data-slot="text-part-copy-wrapper"] {
