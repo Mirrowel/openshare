@@ -2463,9 +2463,11 @@ async function staticOr404(req: Request, url: URL): Promise<Response> {
     if (await index.exists()) return await ogIndex(url)
   }
   const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1)
-  const file = Bun.file(join(VIEWER_DIR, rel))
-  if (await file.exists()) {
-    return new Response(file, { headers: { "cache-control": rel.startsWith("assets/") ? "public, max-age=86400" : "no-cache" } })
+  // `_headers` is the Workers asset config (dist/public/_headers), not a page
+  const file = rel === "_headers" ? null : Bun.file(join(VIEWER_DIR, rel))
+  if (file && (await file.exists())) {
+    // every file under assets/ carries a content hash in its name
+    return new Response(file, { headers: { "cache-control": rel.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-cache" } })
   }
   if (isSpa) {
     const index = Bun.file(join(VIEWER_DIR, "index.html"))
