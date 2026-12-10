@@ -231,6 +231,20 @@ function Row(props: { label: string; children: JSX.Element }) {
     // requests a page has not delivered yet: counted above, not readable here
     const unloaded = () => Math.max(0, requests() - captured().length)
     const use = createMemo(() => props.turn?.use)
+    // only a figure some request recorded is shown
+    const figures = createMemo(() => {
+      const u = use()
+      if (!u?.any) return []
+      const all = [
+        ["in", u.input],
+        ["out", u.output],
+        ["reasoning", u.reasoning],
+        ["cache read", u.cacheRead],
+        ["cache write", u.cacheWrite],
+      ]
+      return all.filter((_, i) => u.have[i]).map(([key, value]) => `${key} ${fmtCount(value)}`)
+    })
+    const costKnown = () => use()?.have[5] === true
     const rows = createMemo(() => mergedParams(captured()))
     // the versions the turn used: one each, unless its requests say otherwise
     const promptVersions = createMemo(() => uniq(captured().map((item) => item.prompt)))
@@ -318,19 +332,10 @@ function Row(props: { label: string; children: JSX.Element }) {
                   <Row label="Duration">{fmtDuration(props.turn!.duration!)}</Row>
                 </Show>
                 <Show when={use()?.any}>
-                  <Row label="Tokens">
-                    {[
-                      ["in", fmtCount(use()!.input)],
-                      ["out", fmtCount(use()!.output)],
-                      ["reasoning", fmtCount(use()!.reasoning)],
-                      ["cache read", fmtCount(use()!.cacheRead)],
-                      ["cache write", fmtCount(use()!.cacheWrite)],
-                    ]
-                      .filter(([, value]) => value !== undefined)
-                      .map(([key, value]) => `${key} ${value}`)
-                      .join(" · ")}
-                  </Row>
-                  <Show when={fmtCost(use()!.cost)}>
+                  <Show when={figures().length > 0}>
+                    <Row label="Tokens">{figures().join(" · ")}</Row>
+                  </Show>
+                  <Show when={costKnown() && fmtCost(use()!.cost)}>
                     {(cost) => <Row label="Cost">${cost()}</Row>}
                   </Show>
                 </Show>

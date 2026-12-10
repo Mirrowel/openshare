@@ -85,9 +85,12 @@ export function turnEndMessageID(index: ReadonlyArray<ReadonlyArray<unknown>>, p
   return undefined
 }
 
-/** What a turn's captured requests used, summed over every one of them. */
-export type TurnUse = { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number; cost: number; any: boolean }
-const NO_USE: TurnUse = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0, any: false }
+/** What a turn's captured requests used, summed over every one of them.
+ *  `have` says, per figure in that order (the cost last), whether any
+ *  request recorded it: a host that keeps no cost must not read as a
+ *  turn that cost nothing. */
+export type TurnUse = { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number; cost: number; any: boolean; have: boolean[] }
+const NO_USE: TurnUse = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0, any: false, have: [false, false, false, false, false, false] }
 
 /** What the footers of a turn and its info need to know about its requests. */
 export type TurnView = {
@@ -121,7 +124,7 @@ const recorded = (v: unknown): number | null => (typeof v === "number" && Number
 function useOf(values: Array<number | null>): TurnUse | undefined {
   if (!values.some((v) => v !== null)) return undefined
   const n = (v: number | null) => v ?? 0
-  return { input: n(values[0]!), output: n(values[1]!), reasoning: n(values[2]!), cacheRead: n(values[3]!), cacheWrite: n(values[4]!), cost: n(values[5]!), any: true }
+  return { input: n(values[0]!), output: n(values[1]!), reasoning: n(values[2]!), cacheRead: n(values[3]!), cacheWrite: n(values[4]!), cost: n(values[5]!), any: true, have: values.map((v) => v !== null) }
 }
 
 /** What one reply adds to its turn: read from its body or, when a page has
@@ -203,7 +206,19 @@ function viewOf(data: ShareData, sid: string, list: V2Message[], groups: TurnGro
       if (f.loaded) requests.push(m.id)
     }
     if (f.completed !== undefined) lastDone = lastDone === undefined ? f.completed : Math.max(lastDone, f.completed)
-    if (f.use) use = { input: use.input + f.use.input, output: use.output + f.use.output, reasoning: use.reasoning + f.use.reasoning, cacheRead: use.cacheRead + f.use.cacheRead, cacheWrite: use.cacheWrite + f.use.cacheWrite, cost: use.cost + f.use.cost, any: true }
+    if (f.use) {
+      const add = f.use
+      use = {
+        input: use.input + add.input,
+        output: use.output + add.output,
+        reasoning: use.reasoning + add.reasoning,
+        cacheRead: use.cacheRead + add.cacheRead,
+        cacheWrite: use.cacheWrite + add.cacheWrite,
+        cost: use.cost + add.cost,
+        any: true,
+        have: use.have.map((known, i) => known || add.have[i]),
+      }
+    }
   }
   // a later prompt ends its turn whatever its messages say; the last one
   // ends when the session is not busy or its last reply closed

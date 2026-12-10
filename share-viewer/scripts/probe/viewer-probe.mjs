@@ -893,6 +893,7 @@ check("turninfo", async () => {
   await openInfo("msg_p45_as1")
   const overview = turnInfo()
   ok("turninfo", overview.startsWith("overview|") && /probe\/probe-1/.test(overview) && /Variant/.test(overview) && /high/.test(overview) && /temperature/.test(overview) && /0\.7/.test(overview) && /reasoningEffort/.test(overview), "the dialog opens on the overview: model, variant, parameters", overview.slice(0, 200))
+  ok("turninfo", !/\bTokens\b/.test(overview) && !/\bCost\b/.test(overview), "a turn whose host recorded no usage shows no tokens and no cost, not zeros", overview.slice(0, 200))
   ok("turninfo", scrolled.muted >= 3 && scrolled.captured === 0, "a settled turn without a stamp gets a muted info button", JSON.stringify({ stamped, scrolledUp: scrolled }))
   ok("turninfo", clickInfoTab("System prompt") === 1, "the system prompt is a secondary tab")
   const prompt = await waitFor(async () => {
@@ -1104,7 +1105,7 @@ check("turnstraddle", async () => {
   // its info sums the requests a page has not delivered too
   js(`(() => { const b = ${textPart("STRADDLE TURN ANSWER")}?.querySelector('[data-slot="text-part-copy-wrapper"] [data-osh-turn-info] button'); b?.click(); return !!b })()`)
   const cutDialog = await waitFor(() => turnDialog(), 6000, 250)
-  ok("turnstraddle", !!cutDialog && cutDialog.requests === `Requests${total} requests · 1 not loaded yet` && /in 2,100/.test(cutDialog.tokens ?? "") && /cache read 21,000/.test(cutDialog.tokens ?? "") && /920 ms/.test(cutDialog.duration ?? ""), "its info sums every request of the turn, the one a page has not delivered included, and says that one is still unloaded", JSON.stringify(cutDialog))
+  ok("turnstraddle", !!cutDialog && cutDialog.requests === `Requests${total} requests · 1 not loaded yet` && /in 2,100/.test(cutDialog.tokens ?? "") && /cache read 21,000/.test(cutDialog.tokens ?? "") && /920 ms/.test(cutDialog.duration ?? "") && cutDialog.cost === null, "its info sums every request of the turn, the one a page has not delivered included, and says that one is still unloaded, and shows no cost the host never recorded", JSON.stringify(cutDialog))
   await closeInfo()
   await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=0`)
   // once the page before arrives the prompt's footer agrees

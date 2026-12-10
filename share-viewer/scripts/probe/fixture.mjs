@@ -291,7 +291,6 @@ export function buildFixture({ turns = 56, bigThinkingTurn = 20, bigChildTurn = 
       model: { id: "probe-1", providerID: "probe" },
       time: { created, completed: created + 900 },
       tokens: { input: 700, output: 70, reasoning: 7, cache: { read: 7000, write: 70 } },
-      cost: 0.0007,
       content,
       metadata: straddleReq,
     },
