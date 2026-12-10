@@ -81,7 +81,7 @@ const fmtSize = (text: string) => {
 }
 const fmtDuration = (ms: number) => (ms < 1000 ? `${ms} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)}m ${Math.round((ms % 60_000) / 1000)}s`)
 const fmtCount = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value.toLocaleString() : undefined)
-const fmtCost = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? (value < 0.01 ? value.toFixed(5) : value.toFixed(3)) : undefined)
+const fmtCost = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? (value === 0 ? "0" : value < 0.01 ? value.toFixed(5) : value.toFixed(3)) : undefined)
 
 /** generation parameters as display rows. The hooks report the common
  *  ones by name plus every provider option under `options`; a request read
