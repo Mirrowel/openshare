@@ -1,13 +1,15 @@
-// Turn info: the request behind a turn - its model and parameters, the
-// system prompt it ran with and the tools it carried. Everything comes from
-// the plugin's request capture: `system_prompt` / `tools` items per session
-// and each assistant message's `metadata.openshare.req` stamp naming them.
-// Every footer of a turn opens the same host dialog: the prompt's own and
-// the turn's end footer start at the turn's first request, a reply's text
-// footer at its own message; a turn that made several requests lists them.
-// A finished turn without a stamp still opens it: the message's own facts
-// (model, agent, time, tokens, cost) are on the page whatever the plugin
-// saw, and an explicit "not captured" beats a button that comes and goes.
+// Turn info: what a turn ran with - its models and parameters, the system
+// prompt and the tool set its requests carried, and what those requests
+// used, summed. Everything comes from the plugin's request capture:
+// `system_prompt` / `tools` items per session and each assistant message's
+// `metadata.openshare.req` stamp naming them. Every footer of a turn opens
+// the same dialog: it describes the turn, never one request of it.
+// The loaded requests are what can be read (models, parameters, the saved
+// versions); how many requests the turn made, how long it ran and what
+// they used come from the server's index, so they hold for a turn a page
+// has not delivered whole. A finished turn without a stamp still opens it:
+// the message's own facts (model, agent, time) are on the page whatever the
+// plugin saw, and an explicit "not captured" beats a button that comes and goes.
 import { createEffect, createMemo, createSignal, on, For, Show, type JSX } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { Dialog, DialogBody, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
@@ -18,13 +20,13 @@ import { Tooltip } from "@opencode/ui/tooltip"
 import { useFileComponent } from "@opencode/ui/context/file"
 import { Markdown } from "@opencode/session-ui/markdown"
 import type { RequestInfo, ShareData } from "./fold"
-import { turnOfMessage, turnRequestIDs } from "./turns"
+import { turnOfMessage, turnRequestIDs, type TurnView } from "./turns"
 
 export type TurnInfoRequest = { sessionID?: string; messageID: string }
 
 const [open, setOpen] = createSignal<TurnInfoRequest | undefined>(undefined)
 
-/** Open the request-info dialog for one assistant message. */
+/** Open the turn-info dialog for one assistant message's turn. */
 export function openTurnInfo(req: TurnInfoRequest) {
   setOpen({ ...req })
 }
@@ -67,7 +69,7 @@ type DialogInfo = RequestInfo & { sid?: string; message?: Record<string, any> }
 
 type Tab = "overview" | "prompt" | "tools"
 type PromptView = "formatted" | "source"
-const NOT_CAPTURED = "The request behind this turn was not captured. The plugin records it for turns that run while it is loaded."
+const NOT_CAPTURED = "The requests behind this turn were not captured. The plugin records them for turns that run while it is loaded."
 const DROPPED = "This item was too large to share and was left out."
 const PRUNED_PROMPT = "Captured when this turn ran. That system prompt is no longer kept on the share: a long session prunes its oldest saved versions."
 const PRUNED_TOOLS = "Captured when this turn ran. That tool set is no longer kept on the share: a long session prunes its oldest saved versions."
@@ -132,134 +134,152 @@ function Row(props: { label: string; children: JSX.Element }) {
   )
 }
 
-/** one host for every view; mounts inside the kit's DialogProvider and
- *  opens the dialog on the kit's dialog stack (the kit's `Dialog` renders
- *  kobalte's content, which only the stack provides a root for) */
-export function TurnInfoHost(props: { data: ShareData | undefined }) {
-  const dialog = useDialog()
-  // bridge for the vendored footers: the turn a message belongs to. Reads
-  // the data prop, so a caller's memo tracks it.
-  ;(globalThis as any).__oshTurn = (sessionID: string | undefined, messageID: string) =>
-    props.data ? turnOfMessage(props.data, sessionID, messageID) : undefined
-  createEffect(
-    on(
-      open,
-      (req) => {
-        const data = props.data
-        if (!req || !data) return
-        const base = requestInfo(data, req)
-        const sid = base.sid
-        if (!base.message || !sid) return
-        // the dialog opens on the message asked for, inside the list of the
-        // turn's captured requests; a reply that ran uncaptured opens on
-        // itself, after them
-        const ids = turnRequestIDs(data, sid, req.messageID)
-        const list = ids.includes(req.messageID) ? ids : [...ids, req.messageID]
-        dialog.show(
-          () => (
-            <TurnInfoDialog
-              list={list.map((messageID) => requestInfo(data, { sessionID: sid, messageID }))}
-              activeID={req.messageID}
-            />
-          ),
-          undefined,
-          "osh-turn-info",
-        )
-      },
-      { defer: true },
-    ),
-  )
-  return <></>
-}
+  /** the distinct values of a list, in order of first appearance */
+  const uniq = <T,>(xs: Array<T | undefined>): T[] => [...new Set(xs.filter((x): x is T => x !== undefined))]
+  const modelName = (m: { providerID?: string; id?: string } | undefined) => (m?.id ? `${m.providerID ? m.providerID + "/" : ""}${m.id}` : undefined)
 
-/** one line in the dialog's request picker: what that request did (a
- *  model request either calls tools or answers) */
-function requestLabel(item: DialogInfo) {
-  const content = item.message?.content
-  const tools = Array.isArray(content) ? content.filter((part: any) => part?.type === "tool").map((part: any) => part.tool ?? part.name) : []
-  if (tools.length) return tools.slice(0, 2).join(", ") + (tools.length > 2 ? ` +${tools.length - 2}` : "")
-  return "answer"
-}
+  /** The parameters of a turn's requests as one table: a key that every
+   *  request set alike shows that value, one that differed shows each. */
+  function mergedParams(infos: DialogInfo[]): Array<{ key: string; value: string }> {
+    const keys = new Map<string, string[]>()
+    for (const info of infos) {
+      for (const row of paramRows(info.stamp?.params)) {
+        const values = keys.get(row.key)
+        if (!values) keys.set(row.key, [row.value])
+        else if (!values.includes(row.value)) values.push(row.value)
+      }
+    }
+    return [...keys].map(([key, values]) => ({ key, value: values.join(" · ") }))
+  }
 
-function TurnInfoDialog(props: { list: DialogInfo[]; activeID: string }) {
-  const fileComponent = useFileComponent()
-  const [picked, setPicked] = createSignal(props.activeID)
-  const info = createMemo(() => props.list.find((item) => item.message?.id === picked()) ?? props.list[0]!)
-  const [tab, setTab] = createSignal<Tab>("overview")
-  const [view, setView] = createSignal<PromptView>("formatted")
-  const [filter, setFilter] = createSignal("")
-  const [schema, setSchema] = createSignal<string | undefined>(undefined)
-  const [raw, setRaw] = createSignal(false)
-  const message = () => info().message
-  const model = () => message()?.model as { providerID?: string; id?: string; variant?: string } | undefined
-  const rows = () => paramRows(info().stamp?.params)
-  // an item the plugin dropped for size keeps its id and nothing else
-  const promptText = () => (typeof info().prompt?.text === "string" ? (info().prompt!.text as string) : undefined)
-  const promptDropped = () => !!info().prompt && promptText() === undefined
-  // the stamp names a saved version the plugin has pruned since: captured, no longer kept
-  const promptPruned = () => !!info().stamp?.prompt && !info().prompt
-  const toolList = () => {
-    const list = Array.isArray(info().tools?.tools) ? info().tools!.tools : []
-    const q = filter().trim().toLowerCase()
-    return q ? list.filter((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) : list
+  /** one host for every view; mounts inside the kit's DialogProvider and
+   *  opens the dialog on the kit's dialog stack (the kit's `Dialog` renders
+   *  kobalte's content, which only the stack provides a root for) */
+  export function TurnInfoHost(props: { data: ShareData | undefined }) {
+    const dialog = useDialog()
+    // bridge for the vendored footers: the turn a message belongs to. Reads
+    // the data prop, so a caller's memo tracks it.
+    ;(globalThis as any).__oshTurn = (sessionID: string | undefined, messageID: string) =>
+      props.data ? turnOfMessage(props.data, sessionID, messageID) : undefined
+    createEffect(
+      on(
+        open,
+        (req) => {
+          const data = props.data
+          if (!req || !data) return
+          const base = requestInfo(data, req)
+          const sid = base.sid
+          if (!base.message || !sid) return
+          // the dialog speaks for the turn: its loaded captured requests are
+          // what can be read (models, parameters, the saved versions), a
+          // reply that ran uncaptured opens among them, and the turn itself
+          // says how many requests it made and what they used
+          const ids = turnRequestIDs(data, sid, req.messageID)
+          const list = ids.includes(req.messageID) ? ids : [...ids, req.messageID]
+          dialog.show(
+            () => <TurnInfoDialog list={list.map((messageID) => requestInfo(data, { sessionID: sid, messageID }))} turn={turnOfMessage(data, sid, req.messageID)} />,
+            undefined,
+            "osh-turn-info",
+          )
+        },
+        { defer: true },
+      ),
+    )
+    return <></>
   }
-  const toolsDropped = () => !!info().tools && !Array.isArray(info().tools?.tools)
-  const toolsPruned = () => !!info().stamp?.tools && !info().tools
-  const rawTools = () => (Array.isArray(info().tools?.raw) ? JSON.stringify(info().tools!.raw, null, 2) : undefined)
-  const toolsSource = () => {
-    const item = info().tools
-    if (!item) return undefined
-    if (item.source === "registry") return "the model's tool registry (the outgoing request was not observed)"
-    return `as posted${item.format && item.format !== "unknown" ? ` · ${item.format} format` : ""}`
+
+  const pickClass = (active: boolean) => `px-2 py-0.5 rounded text-12-regular cursor-pointer border-none ${active ? "bg-background-stronger text-text-strong" : "text-text-weaker hover:text-text-base bg-transparent"}`
+
+  /** The versions of one saved thing a turn used, when it used more than one */
+  function VersionPicker<T>(props: { list: T[]; pick: number; setPick: (n: number) => void; label: string }) {
+    return (
+      <Show when={props.list.length > 1}>
+        <div class="flex items-center gap-1 text-12-regular text-text-weaker" role="group" aria-label={`${props.label} versions`}>
+          <span>{props.list.length} versions used in this turn</span>
+          <For each={props.list}>
+            {(item, at) => (
+              <button class={pickClass(props.pick === at())} aria-pressed={props.pick === at()} onClick={() => props.setPick(at())}>
+                Version {at() + 1}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+    )
   }
-  const time = () => (message()?.time ?? {}) as { created?: number; completed?: number }
-  const created = () => time().created
-  const duration = () => {
-    const c = time().completed
-    return c !== undefined && created() !== undefined && c >= created()! ? c - created()! : undefined
-  }
-  const tokens = () => (message()?.tokens ?? {}) as Record<string, any>
-  const cache = () => (tokens().cache ?? {}) as Record<string, unknown>
-  const tabClass = (id: Tab, muted = false) =>
-    `px-2.5 py-1 rounded-md text-12-regular cursor-pointer border-none ${tab() === id ? "bg-background-stronger text-text-strong" : muted ? "text-text-weaker hover:text-text-base bg-transparent" : "text-text-base bg-transparent hover:bg-background-stronger"}`
-  const viewClass = (id: PromptView) =>
-    `px-2 py-0.5 rounded text-12-regular cursor-pointer border-none ${view() === id ? "bg-background-stronger text-text-strong" : "text-text-weaker hover:text-text-base bg-transparent"}`
-  const modelName = () => {
-    const m = model()
-    return m?.id ? `${m.providerID ? m.providerID + "/" : ""}${m.id}` : undefined
-  }
-  const title = () => modelName() ?? "Request info"
-  const requestClass = (id: string | undefined) =>
-    `max-w-[260px] truncate px-2 py-1 rounded-md text-12-regular cursor-pointer border-none ${info().message?.id === id ? "bg-background-stronger text-text-strong" : "text-text-weaker hover:text-text-base bg-transparent"}`
-  return (
-    <div data-component="osh-turn-info" data-tab={tab()} data-captured={info().stamp ? "true" : "false"}>
-      <Dialog fit containerClass="!w-[min(calc(100vw_-_32px),920px)] max-h-[calc(100vh_-_92px)]">
-        <DialogHeader>
-          <DialogTitle>
-            <span class="flex items-baseline gap-3">
-              <span>Request info</span>
-              <span class="text-12-mono text-text-weaker font-normal">{title()}</span>
-              <Show when={!info().stamp}>
-                <span class="text-12-regular text-text-weaker font-normal">· not captured</span>
-              </Show>
-            </span>
-          </DialogTitle>
-        </DialogHeader>
-        <DialogBody class="min-h-0 flex-none overflow-y-auto">
-          <div class="sticky top-0 z-10 flex flex-col gap-2 px-2 pt-1 pb-2 border-b border-border-weak-base" style="background: var(--v2-background-bg-layer-01)">
-            <Show when={props.list.length > 1}>
-              <div class="flex items-center gap-1 text-12-regular text-text-weaker" role="tablist" aria-label="Requests in this turn">
-                <span class="pr-1">{props.list.length} requests</span>
-                <For each={props.list}>
-                  {(item, at) => (
-                    <button role="tab" class={requestClass(item.message?.id)} aria-selected={info().message?.id === item.message?.id} onClick={() => setPicked(item.message!.id)}>
-                      {at() + 1} · {requestLabel(item)}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </Show>
-            <div class="flex items-center gap-1">
+
+  /** One turn's info. `list` holds the turn's loaded requests (what can be
+   *  read: models, parameters, the saved versions); `turn` is the host's
+   *  turn model, which counts every request, loaded or not, and sums what
+   *  they used. A turn that used more than one system prompt or tool set
+   *  picks between those versions; it never picks between requests. */
+  function TurnInfoDialog(props: { list: DialogInfo[]; turn?: TurnView }) {
+    const fileComponent = useFileComponent()
+    const [tab, setTab] = createSignal<Tab>("overview")
+    const [view, setView] = createSignal<PromptView>("formatted")
+    const [filter, setFilter] = createSignal("")
+    const [schema, setSchema] = createSignal<string | undefined>(undefined)
+    const [raw, setRaw] = createSignal(false)
+    const [promptPick, setPromptPick] = createSignal(0)
+    const [toolsPick, setToolsPick] = createSignal(0)
+    const captured = createMemo(() => props.list.filter((item) => item.stamp))
+    const models = createMemo(() => uniq(props.list.map((item) => modelName(item.message?.model))))
+    const variants = createMemo(() => uniq(props.list.map((item) => item.message?.model?.variant)))
+    const agents = createMemo(() => uniq(props.list.map((item) => item.message?.agent as string | undefined)))
+    const errors = createMemo(() => uniq(props.list.map((item) => (item.message?.error ? String(item.message.error.message ?? item.message.error.type) : undefined))))
+    const requests = () => props.turn?.count ?? captured().length
+    // requests a page has not delivered yet: counted above, not readable here
+    const unloaded = () => Math.max(0, requests() - captured().length)
+    const use = createMemo(() => props.turn?.use)
+    const rows = createMemo(() => mergedParams(captured()))
+    // the versions the turn used: one each, unless its requests say otherwise
+    const promptVersions = createMemo(() => uniq(captured().map((item) => item.prompt)))
+    const toolsVersions = createMemo(() => uniq(captured().map((item) => item.tools)))
+    const prompt = () => promptVersions()[Math.min(promptPick(), promptVersions().length - 1)]
+    const tools = () => toolsVersions()[Math.min(toolsPick(), toolsVersions().length - 1)]
+    // an item the plugin dropped for size keeps its id and nothing else
+    const promptText = () => (typeof prompt()?.text === "string" ? (prompt()!.text as string) : undefined)
+    const promptDropped = () => !!prompt() && promptText() === undefined
+    // a stamp names a saved version the plugin has pruned since: captured, no longer kept
+    const promptPruned = () => !promptVersions().length && captured().some((item) => !!item.stamp?.prompt)
+    const toolList = () => {
+      const list = Array.isArray(tools()?.tools) ? tools()!.tools : []
+      const q = filter().trim().toLowerCase()
+      return q ? list.filter((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) : list
+    }
+    const toolsDropped = () => !!tools() && !Array.isArray(tools()?.tools)
+    const toolsPruned = () => !toolsVersions().length && captured().some((item) => !!item.stamp?.tools)
+    const rawTools = () => (Array.isArray(tools()?.raw) ? JSON.stringify(tools()!.raw, null, 2) : undefined)
+    const sourceOf = (item: { source?: string; format?: string } | undefined) => {
+      if (!item) return undefined
+      if (item.source === "registry") return "the model's tool registry (the outgoing request was not observed)"
+      return `as posted${item.format && item.format !== "unknown" ? ` · ${item.format} format` : ""}`
+    }
+    const toolsSource = () => sourceOf(tools())
+    const tabClass = (id: Tab, muted = false) =>
+      `px-2.5 py-1 rounded-md text-12-regular cursor-pointer border-none ${tab() === id ? "bg-background-stronger text-text-strong" : muted ? "text-text-weaker hover:text-text-base bg-transparent" : "text-text-base bg-transparent hover:bg-background-stronger"}`
+    const viewClass = (id: PromptView) =>
+      `px-2 py-0.5 rounded text-12-regular cursor-pointer border-none ${view() === id ? "bg-background-stronger text-text-strong" : "text-text-weaker hover:text-text-base bg-transparent"}`
+    const title = () => {
+      const m = models()
+      return m.length ? (m.length > 2 ? `${m[0]} +${m.length - 1} more` : m.join(" · ")) : "Turn info"
+    }
+    return (
+      <div data-component="osh-turn-info" data-tab={tab()} data-captured={captured().length ? "true" : "false"}>
+        <Dialog fit containerClass="!w-[min(calc(100vw_-_32px),920px)] max-h-[calc(100vh_-_92px)]">
+          <DialogHeader>
+            <DialogTitle>
+              <span class="flex items-baseline gap-3">
+                <span>Turn info</span>
+                <span class="text-12-mono text-text-weaker font-normal">{title()}</span>
+                <Show when={!captured().length}>
+                  <span class="text-12-regular text-text-weaker font-normal">· not captured</span>
+                </Show>
+              </span>
+            </DialogTitle>
+          </DialogHeader>
+          <DialogBody class="min-h-0 flex-none overflow-y-auto">
+            <div class="sticky top-0 z-10 flex items-center gap-1 px-2 pt-1 pb-2 border-b border-border-weak-base" style="background: var(--v2-background-bg-layer-01)">
               <button class={tabClass("overview")} onClick={() => setTab("overview")}>
                 Overview
               </button>
@@ -271,174 +291,187 @@ function TurnInfoDialog(props: { list: DialogInfo[]; activeID: string }) {
                 Tools
               </button>
             </div>
-          </div>
 
-          <Show when={tab() === "overview"}>
-            <div class="px-2 py-3">
-              <Show when={modelName()}>
-                <Row label="Model">{title()}</Row>
-              </Show>
-              <Show when={model()?.variant}>
-                {(variant) => <Row label="Variant">{variant()}</Row>}
-              </Show>
-              <Show when={message()?.agent}>
-                {(agent) => <Row label="Agent">{agent()}</Row>}
-              </Show>
-              <Show when={created()}>
-                {(at) => <Row label="Created">{fmtDate(at())}</Row>}
-              </Show>
-              <Show when={duration()}>
-                {(ms) => <Row label="Duration">{fmtDuration(ms())}</Row>}
-              </Show>
-              <Show when={fmtCount(tokens().input) || fmtCount(tokens().output) || fmtCount(tokens().reasoning)}>
-                <Row label="Tokens">
-                  {[
-                    ["in", fmtCount(tokens().input)],
-                    ["out", fmtCount(tokens().output)],
-                    ["reasoning", fmtCount(tokens().reasoning)],
-                    ["cache read", fmtCount(cache().read)],
-                    ["cache write", fmtCount(cache().write)],
-                  ]
-                    .filter(([, value]) => value !== undefined)
-                    .map(([key, value]) => `${key} ${value}`)
-                    .join(" · ")}
-                </Row>
-              </Show>
-              <Show when={fmtCost(message()?.cost)}>
-                {(cost) => <Row label="Cost">${cost()}</Row>}
-              </Show>
-              <Show when={message()?.error}>
-                {(error) => <Row label="Error">{error().message ?? error().type}</Row>}
-              </Show>
-              <Show when={info().stamp} fallback={<p class="text-13-regular text-text-weaker mt-3">{NOT_CAPTURED}</p>}>
-                <Show when={info().prompt?.created && created()}>
-                  {(_) => <Row label="Prompt saved">{fmtDate(info().prompt!.created!)}</Row>}
+            <Show when={tab() === "overview"}>
+              <div class="px-2 py-3">
+                <Show when={requests() > 0}>
+                  <Row label="Requests">
+                    {`${requests()} request${requests() === 1 ? "" : "s"}`}
+                    <Show when={unloaded() > 0}>
+                      <span class="text-text-weaker"> · {unloaded()} not loaded yet</span>
+                    </Show>
+                  </Row>
                 </Show>
-                <Show when={toolsSource() || toolsPruned()}>
-                  {(source) => (
+                <Show when={models().length}>
+                  <Row label="Model">{models().join(" · ")}</Row>
+                </Show>
+                <Show when={variants().length}>
+                  <Row label="Variant">{variants().join(" · ")}</Row>
+                </Show>
+                <Show when={agents().length}>
+                  <Row label="Agent">{agents().join(" · ")}</Row>
+                </Show>
+                <Show when={props.turn?.from}>
+                  {(at) => <Row label="Started">{fmtDate(at())}</Row>}
+                </Show>
+                <Show when={props.turn?.duration !== undefined}>
+                  <Row label="Duration">{fmtDuration(props.turn!.duration!)}</Row>
+                </Show>
+                <Show when={use()?.any}>
+                  <Row label="Tokens">
+                    {[
+                      ["in", fmtCount(use()!.input)],
+                      ["out", fmtCount(use()!.output)],
+                      ["reasoning", fmtCount(use()!.reasoning)],
+                      ["cache read", fmtCount(use()!.cacheRead)],
+                      ["cache write", fmtCount(use()!.cacheWrite)],
+                    ]
+                      .filter(([, value]) => value !== undefined)
+                      .map(([key, value]) => `${key} ${value}`)
+                      .join(" · ")}
+                  </Row>
+                  <Show when={fmtCost(use()!.cost)}>
+                    {(cost) => <Row label="Cost">${cost()}</Row>}
+                  </Show>
+                </Show>
+                <For each={errors()}>{(error) => <Row label="Error">{error}</Row>}</For>
+                <Show when={captured().length} fallback={<p class="text-13-regular text-text-weaker mt-3">{NOT_CAPTURED}</p>}>
+                  <Show when={promptVersions().length || promptPruned()}>
+                    <Row label="Prompt saved">{promptVersions().map((item) => (item.created ? fmtDate(item.created) : "unknown date")).join(" · ") || "no longer kept"}</Row>
+                  </Show>
+                  <Show when={toolsVersions().length || toolsPruned()}>
                     <Row label="Tools">
-                      {toolsDropped() ? "tool set left out" : toolsPruned() ? "tool set no longer kept" : `${info().tools?.tools.length ?? 0} tools`}
-                      <Show when={toolsSource()}>
+                      {uniq(
+                        toolsVersions().map((item) => (!Array.isArray(item.tools) ? "tool set left out" : `${item.tools.length} tools`)),
+                      ).join(" · ") || "tool set no longer kept"}
+                      <Show when={uniq(toolsVersions().map(sourceOf)).length === 1 && toolsSource()}>
                         <span class="text-text-weaker"> · {toolsSource()}</span>
                       </Show>
                     </Row>
-                  )}
+                  </Show>
+                  <h3 class="text-12-medium text-text-strong mt-4 mb-1">Parameters</h3>
+                  <Show when={rows().length} fallback={<p class="text-12-regular text-text-weaker">No parameters recorded.</p>}>
+                    <For each={rows()}>{(row) => <Row label={row.key}>{row.value}</Row>}</For>
+                  </Show>
                 </Show>
-                <h3 class="text-12-medium text-text-strong mt-4 mb-1">Parameters</h3>
-                <Show when={rows().length} fallback={<p class="text-12-regular text-text-weaker">No parameters recorded.</p>}>
-                  <For each={rows()}>{(row) => <Row label={row.key}>{row.value}</Row>}</For>
-                </Show>
-              </Show>
-            </div>
-          </Show>
+              </div>
+            </Show>
 
-          <Show when={tab() === "prompt"}>
-            <Show when={promptText()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{promptDropped() ? DROPPED : promptPruned() ? PRUNED_PROMPT : NOT_CAPTURED}</p>}>
-              {(text) => (
-                <div class="px-2 py-3 flex flex-col gap-2">
-                  <div class="flex items-center gap-2 text-12-regular text-text-weaker">
-                    <Show when={info().prompt?.created} fallback={<span />}>
-                      {(at) => <span>saved {fmtDate(at())}</span>}
-                    </Show>
-                    <span>·</span>
-                    <span>{fmtSize(text())}</span>
-                    <CopyButton text={text()} label="Copy system prompt" />
-                    <span class="ml-auto flex items-center gap-0.5" role="group" aria-label="Prompt view">
-                      <button class={viewClass("formatted")} onClick={() => setView("formatted")}>
-                        Formatted
-                      </button>
-                      <button class={viewClass("source")} onClick={() => setView("source")}>
-                        Source
-                      </button>
-                    </span>
-                  </div>
-                  <Show
-                    when={view() === "formatted"}
-                    fallback={
-                      <div class="osh-turn-info-text rounded-md border border-border-weak-base">
-                        <Dynamic component={fileComponent} mode="text" file={{ name: "system-prompt.md", contents: text() }} overflow="wrap" />
-                      </div>
-                    }
-                  >
-                    <div class="osh-turn-info-formatted rounded-md border border-border-weak-base px-5 py-3 text-14-regular text-text-base" data-view="formatted">
-                      <Markdown text={text()} />
+            <Show when={tab() === "prompt"}>
+              <Show when={promptText()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{promptDropped() ? DROPPED : promptPruned() ? PRUNED_PROMPT : NOT_CAPTURED}</p>}>
+                {(text) => (
+                  <div class="px-2 py-3 flex flex-col gap-2">
+                    <div class="flex items-center gap-2 text-12-regular text-text-weaker">
+                      <VersionPicker list={promptVersions()} pick={promptPick()} setPick={setPromptPick} label="System prompt" />
+                      <Show when={promptVersions().length > 1}>
+                        <span>·</span>
+                      </Show>
+                      <Show when={prompt()?.created} fallback={<span />}>
+                        {(at) => <span>saved {fmtDate(at())}</span>}
+                      </Show>
+                      <span>·</span>
+                      <span>{fmtSize(text())}</span>
+                      <CopyButton text={text()} label="Copy system prompt" />
+                      <span class="ml-auto flex items-center gap-0.5" role="group" aria-label="Prompt view">
+                        <button class={viewClass("formatted")} onClick={() => setView("formatted")}>
+                          Formatted
+                        </button>
+                        <button class={viewClass("source")} onClick={() => setView("source")}>
+                          Source
+                        </button>
+                      </span>
                     </div>
-                  </Show>
-                </div>
-              )}
-            </Show>
-          </Show>
-
-          <Show when={tab() === "tools"}>
-            <Show when={info().tools && !toolsDropped()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{toolsDropped() ? DROPPED : toolsPruned() ? PRUNED_TOOLS : NOT_CAPTURED}</p>}>
-              {(_) => (
-                <div class="px-2 py-3 flex flex-col gap-2">
-                  <div class="flex items-center gap-3 text-12-regular text-text-weaker">
-                    <span data-slot="osh-tools-source">{info().tools!.tools.length} tools · {toolsSource()}</span>
-                    <Show when={rawTools()}>
-                      <button type="button" class="px-2 py-0.5 rounded-md cursor-pointer border border-border-weak-base bg-transparent text-text-base hover:bg-background-stronger" onClick={() => setRaw(!raw())} aria-expanded={raw()}>
-                        As posted
-                      </button>
-                    </Show>
-                    <Show when={info().tools!.created}>
-                      {(at) => <span>saved {fmtDate(at())}</span>}
-                    </Show>
-                    <input
-                      type="search"
-                      placeholder="Filter tools"
-                      value={filter()}
-                      onInput={(e) => setFilter(e.currentTarget.value)}
-                      aria-label="Filter tools"
-                      class="ml-auto w-48 px-2 py-1 rounded-md bg-background-stronger text-12-regular text-text-base border border-border-weak-base outline-none"
-                    />
-                  </div>
-                  <Show when={raw() && rawTools()}>
-                    {(json) => (
-                      <div class="osh-turn-info-text rounded-md border border-border-weak-base">
-                        <Dynamic component={fileComponent} mode="text" file={{ name: "tools-as-posted.json", contents: json() }} overflow="wrap" />
+                    <Show
+                      when={view() === "formatted"}
+                      fallback={
+                        <div class="osh-turn-info-text rounded-md border border-border-weak-base">
+                          <Dynamic component={fileComponent} mode="text" file={{ name: "system-prompt.md", contents: text() }} overflow="wrap" />
+                        </div>
+                      }
+                    >
+                      <div class="osh-turn-info-formatted rounded-md border border-border-weak-base px-5 py-3 text-14-regular text-text-base" data-view="formatted">
+                        <Markdown text={text()} />
                       </div>
-                    )}
-                  </Show>
-                  <ul class="flex flex-col rounded-md border border-border-weak-base divide-y divide-border-weak-base">
-                    <For each={toolList()} fallback={<li class="px-3 py-2 text-12-regular text-text-weaker">No tool matches.</li>}>
-                      {(tool) => (
-                        <li>
-                          <button
-                            type="button"
-                            class="w-full text-left px-3 py-2 bg-transparent border-none cursor-pointer hover:bg-background-stronger"
-                            aria-expanded={schema() === tool.name}
-                            onClick={() => setSchema(schema() === tool.name ? undefined : tool.name)}
-                          >
-                            <div class="flex items-center gap-2">
-                              <Icon name={schema() === tool.name ? "chevron-down" : "chevron-right"} size="small" />
-                              <span class="text-12-mono text-text-strong">{tool.name}</span>
-                            </div>
-                          </button>
-                          <Show when={schema() === tool.name}>
-                            <div class="px-3 pb-3 pl-8 flex flex-col gap-2">
-                              <Show when={tool.description}>
-                                <p data-slot="osh-tool-description">{tool.description}</p>
-                              </Show>
-                              <div class="osh-turn-info-text">
-                                <Dynamic
-                                  component={fileComponent}
-                                  mode="text"
-                                  file={{ name: "schema.json", contents: JSON.stringify(tool.input ?? {}, null, 2) }}
-                                  overflow="wrap"
-                                />
-                              </div>
-                            </div>
-                          </Show>
-                        </li>
-                      )}
-                    </For>
-                  </ul>
-                </div>
-              )}
+                    </Show>
+                  </div>
+                )}
+              </Show>
             </Show>
-          </Show>
-        </DialogBody>
-      </Dialog>
-    </div>
-  )
-}
+
+            <Show when={tab() === "tools"}>
+              <Show when={tools() && !toolsDropped()} fallback={<p class="px-2 py-3 text-13-regular text-text-weaker">{toolsDropped() ? DROPPED : toolsPruned() ? PRUNED_TOOLS : NOT_CAPTURED}</p>}>
+                {(_) => (
+                  <div class="px-2 py-3 flex flex-col gap-2">
+                    <div class="flex items-center gap-3 text-12-regular text-text-weaker">
+                      <VersionPicker list={toolsVersions()} pick={toolsPick()} setPick={setToolsPick} label="Tool set" />
+                      <Show when={toolsVersions().length > 1}>
+                        <span>·</span>
+                      </Show>
+                      <span data-slot="osh-tools-source">{tools()!.tools.length} tools · {toolsSource()}</span>
+                      <Show when={rawTools()}>
+                        <button type="button" class="px-2 py-0.5 rounded-md cursor-pointer border border-border-weak-base bg-transparent text-text-base hover:bg-background-stronger" onClick={() => setRaw(!raw())} aria-expanded={raw()}>
+                          As posted
+                        </button>
+                      </Show>
+                      <Show when={tools()!.created}>
+                        {(at) => <span>saved {fmtDate(at())}</span>}
+                      </Show>
+                      <input
+                        type="search"
+                        placeholder="Filter tools"
+                        value={filter()}
+                        onInput={(e) => setFilter(e.currentTarget.value)}
+                        aria-label="Filter tools"
+                        class="ml-auto w-48 px-2 py-1 rounded-md bg-background-stronger text-12-regular text-text-base border border-border-weak-base outline-none"
+                      />
+                    </div>
+                    <Show when={raw() && rawTools()}>
+                      {(json) => (
+                        <div class="osh-turn-info-text rounded-md border border-border-weak-base">
+                          <Dynamic component={fileComponent} mode="text" file={{ name: "tools-as-posted.json", contents: json() }} overflow="wrap" />
+                        </div>
+                      )}
+                    </Show>
+                    <ul class="flex flex-col rounded-md border border-border-weak-base divide-y divide-border-weak-base">
+                      <For each={toolList()} fallback={<li class="px-3 py-2 text-12-regular text-text-weaker">No tool matches.</li>}>
+                        {(tool) => (
+                          <li>
+                            <button
+                              type="button"
+                              class="w-full text-left px-3 py-2 bg-transparent border-none cursor-pointer hover:bg-background-stronger"
+                              aria-expanded={schema() === tool.name}
+                              onClick={() => setSchema(schema() === tool.name ? undefined : tool.name)}
+                            >
+                              <div class="flex items-center gap-2">
+                                <Icon name={schema() === tool.name ? "chevron-down" : "chevron-right"} size="small" />
+                                <span class="text-12-mono text-text-strong">{tool.name}</span>
+                              </div>
+                            </button>
+                            <Show when={schema() === tool.name}>
+                              <div class="px-3 pb-3 pl-8 flex flex-col gap-2">
+                                <Show when={tool.description}>
+                                  <p data-slot="osh-tool-description">{tool.description}</p>
+                                </Show>
+                                <div class="osh-turn-info-text">
+                                  <Dynamic
+                                    component={fileComponent}
+                                    mode="text"
+                                    file={{ name: "schema.json", contents: JSON.stringify(tool.input ?? {}, null, 2) }}
+                                    overflow="wrap"
+                                  />
+                                </div>
+                              </div>
+                            </Show>
+                          </li>
+                        )}
+                      </For>
+                    </ul>
+                  </div>
+                )}
+              </Show>
+            </Show>
+          </DialogBody>
+        </Dialog>
+      </div>
+    )
+  }

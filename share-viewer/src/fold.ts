@@ -283,15 +283,17 @@ function placeholdersFor(entries: MessageIndexEntry[]): V2Message[] {
   if (!list) {
     // only prompts and assistant messages become placeholders: any other
     // role (system, a custom role) would otherwise read as a phantom turn
-    list = entries.filter((t) => t[3] === "user" || t[3] === "assistant").map((t) => unloadedMessage(t[0], t[1], t[3], t[5], t[6]))
+    list = entries.filter((t) => t[3] === "user" || t[3] === "assistant").map((t) => unloadedMessage(t[0], t[1], t[3], t[5], t[6], t[7]))
     placeholderCache.set(entries, list)
   }
   return list
 }
 
 /** One message of a session's index: identity, size, role and tool count,
- *  then (user messages) the prompt preview and (assistant messages whose
- *  tool parts spawn children) those calls as `[partID, childSessionID]`. */
+ *  then (user messages) the prompt preview, (assistant messages whose tool
+ *  parts spawn children) those calls as `[partID, childSessionID]`, and
+ *  (assistant replies) what the reply was captured and used, as the server
+ *  keeps it (`usageOf` in tools/share-index.mjs). */
 export type MessageIndexEntry = [
   id: string,
   created: number,
@@ -300,19 +302,29 @@ export type MessageIndexEntry = [
   tools: number,
   preview?: string | null,
   tasks?: Array<[partID: string, childSessionID: string]> | null,
+  usage?: Array<number | null> | null,
 ]
 
-/** A prompt whose body is not loaded: enough identity for counting and
- * seeking, nothing to render. `preview` (the index's excerpt) rides a
- * private field: ONLY the turn nav titles may read it - the transcript
- * never renders it, and search, copy and export see no text (the body is
- * not loaded, and they page it in instead). `tasks` (the index's list of
- * calls that spawn children) rides one too: the parent link of a subagent
- * page reads it, nothing else. */
-export function unloadedMessage(id: string, created: number, role: string, preview?: string | null, tasks?: Array<[string, string]> | null): V2Message {
+/** A prompt or reply whose body is not loaded: enough identity for counting
+ *  and seeking, nothing to render. `preview` (the index's excerpt) rides a
+ *  private field: ONLY the turn nav titles may read it - the transcript
+ *  never renders it, and search, copy and export see no text (the body is
+ *  not loaded, and they page it in instead). `tasks` (the index's list of
+ *  calls that spawn children) rides one too: the parent link of a subagent
+ *  page reads it, nothing else. `usage` rides a third: the turn model reads
+ *  it for a reply a page has not delivered. */
+export function unloadedMessage(
+  id: string,
+  created: number,
+  role: string,
+  preview?: string | null,
+  tasks?: Array<[string, string]> | null,
+  usage?: Array<number> | null,
+): V2Message {
   const msg: Record<string, unknown> = { id, type: role === "assistant" ? "assistant" : "user", time: { created }, text: "", content: [], _oshUnloaded: true }
   if (role === "user" && typeof preview === "string" && preview) msg._oshPreview = preview
   if (Array.isArray(tasks) && tasks.length) msg._oshTasks = tasks
+  if (role === "assistant" && Array.isArray(usage)) msg._oshU = usage
   return msg as unknown as V2Message
 }
 

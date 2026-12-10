@@ -1246,17 +1246,19 @@ export function AssistantTextContent(props: {
     return [...(agent ? [{ label: agent, kind: "agent", agent: props.message.agent }] : []), ...modelItems(data, props.message.model)]
   })
 
+  // openshare fork: the host's view of the reply's turn
+  const turnView = turnViewOf((props.message as any).sessionID, props.message.id)
+
   const duration = createMemo(() => {
     const completed = props.message.time.completed
 
+    // openshare fork: the kit's turn duration needs the turn's prompt in
+    // its projection, which holds loaded messages only; for a turn the
+    // first page cut, the host's turn model knows the span
     const ms =
-      props.turnDurationMs === null
-        ? -1
-        : props.turnDurationMs !== undefined
-          ? props.turnDurationMs
-          : completed !== undefined
-            ? completed - props.message.time.created
-            : -1
+      props.turnDurationMs != null
+        ? props.turnDurationMs
+        : turnView()?.duration ?? (props.turnDurationMs === null ? -1 : completed !== undefined ? completed - props.message.time.created : -1)
 
     if (!(ms >= 0)) return ""
     const total = Math.round(ms / 1000)
@@ -1271,7 +1273,6 @@ export function AssistantTextContent(props: {
 
   // Mobile omits the per-response agent and model; see CurrentUserMessageDisplay.
   const mobile = createMediaQuery("(max-width: 767px)")
-  const turnView = turnViewOf((props.message as any).sessionID, props.message.id)
 
   const meta = createMemo<MetaItem[]>(() => [
     ...(mobile() ? [] : labels()),
@@ -1334,7 +1335,7 @@ export function AssistantTextContent(props: {
 }
 
 // openshare fork: what the host knows about a message's turn (__oshTurn bridge)
-type TurnView = { requests?: string[]; first?: string; finished?: boolean; pending?: boolean; key?: string }
+type TurnView = { requests?: string[]; count?: number; duration?: number; first?: string; finished?: boolean; pending?: boolean; key?: string }
 
 // openshare fork: a footer's view of its turn, read through the host's
 // bridge inside a memo: it changes when the view changes, not when a data
@@ -1364,7 +1365,7 @@ function TurnInfoButton(props: {
   const own = () =>
     props.message && !!((props.message.metadata as any)?.openshare?.req) ? props.message.id : undefined
   const requests = () => (props.turn ? (props.turn.requests ?? []) : own() ? [own()!] : [])
-  const count = () => requests().length
+  const count = () => props.turn?.count ?? requests().length
   const state = () => {
     if (props.turn?.pending) return undefined
     if (count() > 0) return "captured"
@@ -1372,10 +1373,10 @@ function TurnInfoButton(props: {
   }
   const label = () =>
     state() !== "captured"
-      ? "Request info (not captured)"
+      ? "Turn info (not captured)"
       : count() > 1
-        ? `Request info · ${count()} requests in this turn`
-        : "Request info"
+        ? `Turn info · ${count()} requests in this turn`
+        : "Turn info"
   const target = () =>
     props.open === "own" ? props.message?.id : (requests()[0] ?? props.turn?.first ?? props.message?.id)
 
@@ -1440,7 +1441,10 @@ export function AssistantTurnFooter(props: {
   const duration = createMemo(() => {
     const completed = props.message.time.completed
 
-    const ms = props.turnDurationMs === null ? -1 : props.turnDurationMs !== undefined ? props.turnDurationMs : completed !== undefined ? completed - props.message.time.created : -1
+    // openshare fork: the kit's turn duration needs the turn's prompt in
+    // its projection, which holds loaded messages only; for a turn the
+    // first page cut, the host's turn model knows the span
+    const ms = props.turnDurationMs != null ? props.turnDurationMs : (turnView()?.duration ?? (props.turnDurationMs === null ? -1 : completed !== undefined ? completed - props.message.time.created : -1))
 
     if (!(ms >= 0)) return ""
     const total = Math.round(ms / 1000)
