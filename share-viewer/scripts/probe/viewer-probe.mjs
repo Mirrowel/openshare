@@ -1087,7 +1087,7 @@ check("turnstraddle", async () => {
   await resetRig(LIVE)
   // slow pages hold the prefetch (the landing sits within its reach of the
   // loaded top) back for the first look
-  await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=3500`)
+  await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=6000`)
   await freshPage()
   // the turn's own prompt is unloaded (a link to it would fetch this very
   // page): land on the next newer prompt, two rows under the answer
@@ -1104,7 +1104,7 @@ check("turnstraddle", async () => {
   // its info sums the requests a page has not delivered too
   js(`(() => { const b = ${textPart("STRADDLE TURN ANSWER")}?.querySelector('[data-slot="text-part-copy-wrapper"] [data-osh-turn-info] button'); b?.click(); return !!b })()`)
   const cutDialog = await waitFor(() => turnDialog(), 6000, 250)
-  ok("turnstraddle", !!cutDialog && cutDialog.requests === `Requests${total} requests · 1 not loaded yet` && /in 2,100/.test(cutDialog.tokens ?? "") && /cache read 21,000/.test(cutDialog.tokens ?? "") && /920 ms/.test(cutDialog.duration ?? ""), "its info sums every request of the turn, the one a page has not delivered included", JSON.stringify(cutDialog))
+  ok("turnstraddle", !!cutDialog && cutDialog.requests === `Requests${total} requests · 1 not loaded yet` && /in 2,100/.test(cutDialog.tokens ?? "") && /cache read 21,000/.test(cutDialog.tokens ?? "") && /920 ms/.test(cutDialog.duration ?? ""), "its info sums every request of the turn, the one a page has not delivered included, and says that one is still unloaded", JSON.stringify(cutDialog))
   await closeInfo()
   await fetch(`http://127.0.0.1:${LIVE}/__latency?ms=0`)
   // once the page before arrives the prompt's footer agrees
@@ -1126,8 +1126,8 @@ check("turnstraddle", async () => {
 // every request of the turn, a reply that ran uncaptured opens on itself, a
 // running turn shows nothing on its open reply while the prompt's footer
 // already has the info, a prompt whose replies are not loaded says nothing,
-// a stamp whose version was pruned says so, `?footer=N` picks a footer
-// style, and the reveal slides out of the message.
+// a stamp whose version was pruned says so, the footer is one caption bar
+// with the info button joined on, and the reveal slides out of the message.
 // The footers of one turn: the prompt's and the turn's end speak for the
 // same requests, the request count rides the info button, the dialog
 // describes the whole turn (every request counted, tokens and cost summed),
@@ -1221,18 +1221,40 @@ check("footer", async () => {
     return v && v.state ? v : false
   }, 25_000, 400)
   ok("footer", later?.state === "muted" && later?.label === "Turn info (not captured)", "once its replies load, the finished turn's prompt says not captured", JSON.stringify(later ?? null))
-  // footer styles: `?footer=N`
-  // footer styles: `?footer=N`
-  const look = () => js(`(() => { const m = document.querySelector('[data-slot="user-message-meta"]'); return { attr: document.documentElement.dataset.oshFooter ?? null, bg: m ? getComputedStyle(m).backgroundColor : null, radius: m ? getComputedStyle(m).borderRadius : null } })()`)
+  // the footer: one caption bar holding the facts, the info button joined on
+  // as its last segment, the copy button bare outside it; no style switch
+  // remains on the page
+  const look = () =>
+    js(`(() => {
+      const row = document.querySelector('[data-row-key="user-message:msg_multi_user"]')
+      const bar = row?.querySelector('[data-slot="user-message-meta"]')
+      const agent = bar?.querySelector('[data-slot="user-message-meta-item"][data-osh-seg="agent"]')
+      const tail = bar?.querySelector('[data-slot="user-message-meta-tail"]')
+      const info = row?.querySelector('[data-osh-turn-info] [data-component="icon-button-v2"]')
+      const copy = [...(row?.querySelectorAll('[data-slot="user-message-actions"] button') ?? [])].find((b) => /copy/i.test(b.getAttribute('aria-label') || ''))
+      const cs = (el, pseudo) => (el ? getComputedStyle(el, pseudo) : null)
+      const b = cs(bar), i = cs(info), c = cs(copy), a = cs(agent), rail = cs(agent, '::before')
+      const mark = a?.getPropertyValue('--osh-agent').trim()
+      let markRgb = null
+      if (mark) { const p = document.createElement('span'); p.style.background = mark; document.body.append(p); markRgb = getComputedStyle(p).backgroundColor; p.remove() }
+      const rb = bar?.getBoundingClientRect(), ri = info?.getBoundingClientRect(), rc = copy?.getBoundingClientRect()
+      return {
+        attr: document.documentElement.dataset.oshFooter ?? null,
+        h: Math.round(rb?.height ?? 0), bg: b?.backgroundColor, radius: b?.borderRadius, rightRadius: b?.borderTopRightRadius,
+        joined: !!ri && !!rb && Math.abs(ri.left - rb.right) < 1, infoBg: i?.backgroundColor, infoRadius: i?.borderRadius,
+        copyBg: c?.backgroundColor, gapCopy: ri && rc ? Math.round(rc.left - ri.right) : null,
+        rail: rail ? { w: rail.width, h: rail.height, bg: rail.backgroundColor, markRgb } : null,
+        hairline: tail ? cs(tail).backgroundImage !== 'none' : null,
+      }
+    })()`)
   await freshPage()
-  await open(base(LIVE), "", 3000)
-  const s0 = look()
-  await open(base(LIVE), "?footer=2", 3000)
-  const s2 = look()
-  await open(base(LIVE), "?footer=99", 3000)
-  const s99 = look()
-  ok("footer", s0.attr === "0" && s2.attr === "2" && s99.attr === "0", "`?footer=N` stamps the page; an unknown number is the default", JSON.stringify([s0.attr, s2.attr, s99.attr]))
-  ok("footer", s0.bg !== s2.bg && s0.radius !== s2.radius, "two styles are two looks", JSON.stringify({ s0, s2 }))
+  await open(base(LIVE), "#msg_multi_user", 4000)
+  const s = look()
+  ok("footer", s.attr === null, "no footer style switch remains on the page", JSON.stringify(s.attr))
+  ok("footer", s.h === 20 && !!s.bg && s.bg !== "rgba(0, 0, 0, 0)" && s.radius === "6px 0px 0px 6px", "the footer is one 20px caption bar", JSON.stringify({ h: s.h, bg: s.bg, radius: s.radius }))
+  ok("footer", s.joined && s.rightRadius === "0px" && s.infoBg === s.bg && s.infoRadius === "0px 6px 6px 0px", "the info button joins the bar as its last segment", JSON.stringify({ joined: s.joined, rightRadius: s.rightRadius, infoBg: s.infoBg, barBg: s.bg, infoRadius: s.infoRadius }))
+  ok("footer", s.copyBg === "rgba(0, 0, 0, 0)" && s.gapCopy !== null && s.gapCopy >= 4, "the copy button stays bare, outside the bar", JSON.stringify({ copyBg: s.copyBg, gapCopy: s.gapCopy }))
+  ok("footer", !!s.rail && s.rail.w === "3px" && s.rail.h === "12px" && s.rail.bg !== "rgba(0, 0, 0, 0)" && s.rail.bg === s.rail.markRgb && s.hairline === true, "the agent's mark leads its name in the agent's color, and a hairline divides the clock", JSON.stringify({ rail: s.rail, hairline: s.hairline }))
   // the reveal: a pointer arriving slides the footer out of its message; the
   // page scrolling under a still pointer only fades it; reduced motion does neither
   await open(base(LIVE), "#msg_multi_user", 4000)

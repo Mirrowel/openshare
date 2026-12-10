@@ -32,8 +32,8 @@ export function MetaLine(props: { section: SessionSection; data: ShareData; clas
             type="button"
             data-osh-turn-info={props.section.request ? "captured" : "muted"}
             class="osh-meta-info ml-1 align-middle p-0 border-none bg-transparent text-text-weaker hover:text-text-base cursor-pointer"
-            aria-label={props.section.request ? "Request info" : "Request info (not captured)"}
-            title={props.section.request ? "Request info" : "Request info (not captured)"}
+            aria-label={props.section.request ? "Turn info" : "Turn info (not captured)"}
+            title={props.section.request ? "Turn info" : "Turn info (not captured)"}
             onClick={() => openTurnInfo({ messageID: props.section.assistantMessageID! })}
           >
             <Icon name="info" size="small" />

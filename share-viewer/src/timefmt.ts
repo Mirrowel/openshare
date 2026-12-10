@@ -74,7 +74,7 @@ export function timezoneHint(): string {
 // itself, so one cookie drives the whole session.
 ;(globalThis as any).__oshStamp = (ms: number) => compactStamp(ms)
 
-/** The stamp as two parts, for a footer style that sets the clock and the
+/** The stamp as two parts, for a footer that sets the clock and the
  *  day apart: the clock, and the date on any day other than today. */
 ;(globalThis as any).__oshStampParts = (ms: number, now = Date.now()) => {
   const text = compactStamp(ms, now)

@@ -1979,7 +1979,7 @@ $2`,
   // model's provider is a dim lead-in, an agent item carries its color
   // (--osh-agent, from tool-renderer's __oshAgentColor bridge) and the
   // prompt's stamp splits into clock and date: the hooks the viewer's
-  // footer styles (src/footer-styles) are built on.
+  // footer (src/app.css, "Footers") and a skin's own footer rules are built on.
   {
     const p = join(ROOT, "vendor/session-ui-v2/src/message/message-content.tsx")
     if (existsSync(p)) {
@@ -2178,7 +2178,7 @@ $2`,
         rep(
           "type MetaItem = { label: string; variant?: boolean }",
           [
-            "// openshare fork: `kind` names the fact for the footer styles (data-osh-seg),",
+            "// openshare fork: `kind` names the fact (data-osh-seg), for a skin to style,",
             "// `dim` is a lead-in set weaker than the label (a model's provider), `agent`",
             "// tints the item with its agent's color (--osh-agent)",
             "type MetaItem = { label: string; variant?: boolean; kind?: string; dim?: string; agent?: string }",
@@ -2249,7 +2249,7 @@ $2`,
           [
             "  const meta = createMemo<MetaItem[]>(() => [",
             "    ...(mobile() ? [] : labels()),",
-            "    // openshare fork: each fact names itself (data-osh-seg) for the footer styles",
+            "    // openshare fork: each fact names itself (data-osh-seg), for a skin to style",
             "    ...(duration() ? [{ label: duration(), kind: \"duration\" }] : []),",
             "    ...(interrupted() ? [{ label: i18n.t(\"ui.message.interrupted\"), kind: \"state\" }] : []),",
             "  ])",
@@ -2293,7 +2293,7 @@ $2`,
             "  const metaLabels = createMemo(() => (mobile() ? [] : labels()))",
             "",
             "  // openshare fork: the stamp as two parts, the clock and (on any other",
-            "  // day than today) the date, so a footer style can set them apart",
+            "  // day than today) the date, so a skin can set them apart",
             "  const stampParts = createMemo(",
             "    () => (globalThis as any).__oshStampParts?.(props.message.time.created) as { time?: string; date?: string } | undefined,",
             "  )",

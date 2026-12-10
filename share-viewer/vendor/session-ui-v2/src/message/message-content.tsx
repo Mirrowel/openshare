@@ -82,7 +82,7 @@ export async function writeClipboard(text: string): Promise<boolean> {
   )
 }
 
-// openshare fork: `kind` names the fact for the footer styles (data-osh-seg),
+// openshare fork: `kind` names the fact (data-osh-seg), for a skin to style,
 // `dim` is a lead-in set weaker than the label (a model's provider), `agent`
 // tints the item with its agent's color (--osh-agent)
 type MetaItem = { label: string; variant?: boolean; kind?: string; dim?: string; agent?: string }
@@ -383,7 +383,7 @@ export function CurrentUserMessageDisplay(props: {
   const metaLabels = createMemo(() => (mobile() ? [] : labels()))
 
   // openshare fork: the stamp as two parts, the clock and (on any other
-  // day than today) the date, so a footer style can set them apart
+  // day than today) the date, so a skin can set them apart
   const stampParts = createMemo(
     () => (globalThis as any).__oshStampParts?.(props.message.time.created) as { time?: string; date?: string } | undefined,
   )
@@ -1276,7 +1276,7 @@ export function AssistantTextContent(props: {
 
   const meta = createMemo<MetaItem[]>(() => [
     ...(mobile() ? [] : labels()),
-    // openshare fork: each fact names itself (data-osh-seg) for the footer styles
+    // openshare fork: each fact names itself (data-osh-seg), for a skin to style
     ...(duration() ? [{ label: duration(), kind: "duration" }] : []),
     ...(interrupted() ? [{ label: i18n.t("ui.message.interrupted"), kind: "state" }] : []),
   ])

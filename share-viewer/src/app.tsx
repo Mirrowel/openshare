@@ -53,7 +53,6 @@ import { findParentTurn, parentHash } from "./parent-link"
 import { createMediaQuery } from "@solid-primitives/media"
 import { InfoPanel } from "./views/info-panel"
 import { TurnInfoHost } from "./turn-info"
-import { footerStyleFrom } from "./footer-style"
 import { findView, resolveSessionID, resolveSubSession, applyCodeSurface } from "./views/registry"
 import { setVendoredData } from "./views/vendored-part"
 
@@ -1219,9 +1218,7 @@ function subHref(source: ReturnType<typeof useShareSource>, childSessionID: stri
     // own subagents only: a nested one has no number to address it by
     return hit ? `#n${hit.index}${anchor ? `:${anchor}${edge === "end" ? ":end" : ""}` : ""}` : undefined
   }
-  // a footer style chosen in the URL travels with the reader into a subagent page
-  const footer = footerStyleFrom(location.search)
-  return `/s/${source.shareID}/${childSessionID}${footer ? `?footer=${footer}` : ""}${anchor ? `#${anchor}${edge === "end" ? ":end" : ""}` : ""}`
+  return `/s/${source.shareID}/${childSessionID}${anchor ? `#${anchor}${edge === "end" ? ":end" : ""}` : ""}`
 }
 
 // serialize the visible session to markdown (clipboard)

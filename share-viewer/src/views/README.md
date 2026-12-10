@@ -123,6 +123,64 @@ themeable, settings-equipped, agent-labeled, subagent-navigable.
 - **Subagents**: task rows are clickable into sub-pages; agent labels
   come from the plugin's authoritative stamp. `view.back()` returns.
 
+## Footers
+
+In the kit's timeline (classic and conversation) every prompt and every
+finished turn carries a hover footer: the prompt's names the agent, the
+model, the clock and the date; a turn's end names the agent, the model
+and the duration. Both carry the turn-info button and a copy button. A
+skin does not build them, it restyles them: the shape is one caption bar,
+20px inside the band the kit already reserves, so nothing moves when it
+appears. Its segments name the turn's facts, split by short hairlines;
+the turn-info button joins the bar as its last segment; the copy button
+stays outside as the one bare icon.
+
+Set the variables on your view's root; they are defined with no
+specificity, so any rule of yours wins:
+
+| variable | what it sets | default |
+| --- | --- | --- |
+| `--osh-footer-bg` | the bar, and the info segment joined to it | `--v2-background-bg-layer-01` |
+| `--osh-footer-ink` | the facts | `--text-base` |
+| `--osh-footer-strong` | the agent's name | `--text-strong` |
+| `--osh-footer-weak` | a variant, a provider lead-in, the date, a muted info icon | `--text-weak` |
+| `--osh-footer-hairline` | the dividers | text color at 16% |
+| `--osh-footer-edge` | the bar's own outline | text color at 8% |
+| `--osh-footer-radius` | the bar's corners | `6px` |
+| `--osh-footer-font`, `--osh-footer-size` | the words | sans, `12px` |
+| `--osh-footer-figure`, `--osh-footer-figure-size` | the clock, a duration, a request count | code, `11px` |
+| `--osh-footer-pad` | a segment's side padding | `8px` |
+
+Beyond color, the hooks are stable attributes:
+
+- `[data-slot="user-message-copy-wrapper"]` (a prompt's) and
+  `[data-slot="text-part-copy-wrapper"]` (a reply's) are the band. Keep
+  its height: an animated height feeds the virtualizer intermediate sizes.
+- `[data-slot="user-message-meta"]` and `[data-slot="text-part-meta"]`
+  are the bar; `...-meta-item` a segment, naming its fact on
+  `data-osh-seg` (`agent`, `model`, `variant`, `duration`, `state`, and
+  `time` on the prompt's clock segment).
+- `[data-osh-dim]` is a lead-in (a model's provider) and
+  `[data-osh-date]` the date beside the clock; `--osh-agent` carries the
+  agent's color on the agent segment.
+- `[data-osh-turn-info]` wraps the info button (`captured` or `muted`),
+  with the turn's request count on `data-osh-requests` and its figure in
+  `[data-slot="osh-turn-info-count"]`.
+- `[data-osh-turn-footer]` is the same bar for a turn that ends off its
+  text, under its last row.
+
+The reveal stays the viewer's: the band's children slide out of the
+message when the pointer arrives (`--osh-reveal-x`, `-y`, `-from`, `-ms`
+and `-ease` retune it), and a footer that comes under a still pointer
+while the page scrolls only fades. Never key a footer rule on an
+attribute of `<html>` that changes while the reader scrolls: it restyles
+the whole document.
+
+A skin that draws its own prompt line (`MetaLine` in `meta-line.tsx`)
+owns that line's look; the info button still opens the shared turn-info
+dialog (`openTurnInfo` in `src/turn-info.tsx`, with a section's
+`assistantMessageID`).
+
 ## Rules that stay
 
 - **Theme**: use the design tokens (`bg-background-base`,

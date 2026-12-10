@@ -739,28 +739,45 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
 :root body [data-timeline-row] .osh-content [data-component="user-message"] [data-slot="user-message-text"] {
   background: var(--v2-background-bg-layer-01);
 }
-/* both footers keep the kit's hover reveal; only their type is pinned so the
-   prompt footer and the assistant-turn footer read as one family */
-:root body [data-timeline-row] [data-slot="text-part-copy-wrapper"],
-:root body [data-row-key] [data-slot="text-part-copy-wrapper"],
-:root body [data-slot="text-part-meta"] {
-  font-size: 13px;
-  color: var(--text-weak);
+/* --- footers --------------------------------------------------------------
+   A prompt's footer and a turn's footer share one shape: a caption bar,
+   20px inside the band the kit already reserves (nothing moves when it
+   appears), that names the turn's facts as segments split by short
+   hairlines. The turn-info button joins it as the last segment; the copy
+   button stays outside as the one bare icon, so facts and buttons never
+   look alike. The prompt's bar reads agent, model, time and date; a turn's
+   end reads agent, model and duration (the kit's in-text footer, or
+   AssistantTurnFooter under the turn's last row when it ends off its
+   text). Words are set in the sans face; figures (the clock, a duration,
+   a request count) in the code face, a step smaller. Color is spent on one
+   thing, the agent's mark. A skin restyles through the variables below
+   (views/README.md, "Footers"). */
+
+/* what a skin may change; :where keeps every default out of its way */
+:where([data-slot="user-message-copy-wrapper"], [data-slot="text-part-copy-wrapper"], [data-osh-turn-footer]) {
+  --osh-footer-bg: var(--v2-background-bg-layer-01);
+  --osh-footer-ink: var(--text-base);
+  --osh-footer-strong: var(--text-strong);
+  --osh-footer-weak: var(--text-weak);
+  --osh-footer-hairline: color-mix(in oklab, var(--text-base) 16%, transparent);
+  --osh-footer-edge: color-mix(in oklab, var(--text-base) 8%, transparent);
+  --osh-footer-radius: 6px;
+  --osh-footer-font: var(--v2-font-family-sans);
+  --osh-footer-size: 12px;
+  --osh-footer-figure: var(--v2-font-family-code);
+  --osh-footer-figure-size: 11px;
+  --osh-footer-pad: 8px;
 }
-/* The hover footer is a 20px box (kit) holding 13px text; at 13/16 the
-   descenders sit hard against the box edge and the last line reads as cut
-   off. Give the box its natural height and a hair of slack, and reserve 2px
-   under any text part that owns a footer so the hover line never touches
-   the next row. */
+
+/* The hover footer is a 20px box (kit) holding text; at 13/16 the descenders
+   sat hard against the box edge. Give the box its natural height and a hair
+   of slack, and reserve 2px under any message part that owns a footer so
+   the hover line never touches the next row. */
 :root body [data-slot="text-part-copy-wrapper"] {
   height: auto;
   min-height: 20px;
   padding-bottom: 2px;
 }
-/* Same slack for the PROMPT footer: the kit gives it a fixed 20px box
-   (scaled by --user-run-meta) holding 13px text, which clipped the line
-   under the prompt the same way. Natural height + 2px always, and the
-   meta/wrap take the 18px line box the assistant footer uses. */
 :root body [data-slot="user-message-copy-wrapper"] {
   height: auto;
   min-height: calc(20px * var(--user-run-meta, 1));
@@ -779,31 +796,206 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
 :root body [data-component="text-part"]:has([data-slot="text-part-copy-wrapper"]) {
   padding-bottom: 2px;
 }
-:root body [data-slot="text-part-meta"] :where(span, time) {
-  font-size: 13px;
-  color: var(--text-weak);
-}
-/* a footer style sets the size on the item; a lead-in inside it (a model's
-   provider, the date) follows the item */
-:root body [data-slot="text-part-meta"] [data-osh-dim],
-:root body [data-slot="text-part-meta"] [data-osh-date] {
-  font-size: inherit;
-}
 :root body [data-timeline-row] [data-slot="user-message-meta-wrap"],
 :root body [data-timeline-row] [data-slot="user-message-meta-tail"],
 :root body [data-timeline-row] [data-slot="user-message-meta"],
-:root body [data-timeline-row] [data-slot="user-message-meta-label"],
-:root body [data-timeline-row] [data-slot="user-message-meta-item"] {
-  font-size: 13px;
-  color: var(--text-weak);
+:root body [data-timeline-row] [data-slot="user-message-meta-label"] {
   opacity: 1;
+}
+
+/* the bar */
+:root body [data-timeline-row] [data-slot="user-message-meta"],
+:root body [data-timeline-row] [data-slot="text-part-meta"],
+:root body [data-osh-turn-footer] [data-slot="text-part-meta"] {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  gap: 0;
+  border-radius: var(--osh-footer-radius);
+  background: var(--osh-footer-bg);
+  box-shadow: inset 0 0 0 1px var(--osh-footer-edge);
+  color: var(--osh-footer-ink);
+  font-family: var(--osh-footer-font);
+  font-size: var(--osh-footer-size);
+  font-weight: 450;
+  line-height: 1;
+  letter-spacing: normal;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+/* the prompt's agent and model join the bar directly */
+:root body [data-slot="user-message-meta-label"] {
+  display: contents;
+}
+/* the kit's dot separators are gone: the hairlines divide */
+:root body [data-timeline-row] :is([data-slot="user-message-meta-separator"], [data-slot="text-part-meta-separator"]) {
+  display: none;
+}
+
+/* the segments */
+:root body [data-timeline-row] :is([data-slot="user-message-meta-item"], [data-slot="user-message-meta-tail"]),
+:root body [data-timeline-row] [data-slot="text-part-meta-item"],
+:root body [data-osh-turn-footer] [data-slot="text-part-meta-item"] {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  min-width: 0;
+  height: 20px;
+  padding: 0 var(--osh-footer-pad);
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  opacity: 1;
+}
+/* only the model may give way when the bar meets the edge of its row: a
+   name clipped at its end beats a fact pushed out at the start */
+:root body [data-timeline-row] :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"])[data-osh-seg="model"] {
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+/* short hairlines between the facts; a model variant qualifies the model it
+   follows, so none divides them */
+:root body [data-timeline-row] [data-slot="user-message-meta-item"]:not(:first-child, [data-osh-seg="variant"]),
+:root body [data-timeline-row] [data-slot="text-part-meta-item"]:not(:first-child, [data-osh-seg="variant"]),
+:root body [data-osh-turn-footer] [data-slot="text-part-meta-item"]:not(:first-child, [data-osh-seg="variant"]),
+:root body [data-timeline-row] [data-slot="user-message-meta-label"]:has(> *) ~ [data-slot="user-message-transition"] [data-slot="user-message-meta-tail"] {
+  background: linear-gradient(var(--osh-footer-hairline), var(--osh-footer-hairline)) left center / 1px 10px no-repeat;
+}
+:root body [data-timeline-row] [data-slot="user-message-meta-tail"] {
+  padding-right: 9px;
+}
+:root body [data-timeline-row] :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"])[data-osh-seg="variant"] {
+  padding-left: 5px;
+  color: var(--osh-footer-weak);
+  font-size: var(--osh-footer-figure-size);
+}
+/* the agent leads in the strong ink, behind its mark: the bar's one color */
+:root body [data-timeline-row] :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"])[data-osh-seg="agent"],
+:root body [data-osh-turn-footer] [data-slot="text-part-meta-item"][data-osh-seg="agent"] {
+  color: var(--osh-footer-strong);
+  font-weight: 500;
+}
+:root body [data-timeline-row] :is([data-slot="user-message-meta-item"], [data-slot="text-part-meta-item"])[data-osh-seg="agent"]::before,
+:root body [data-osh-turn-footer] [data-slot="text-part-meta-item"][data-osh-seg="agent"]::before {
+  content: "";
+  flex: none;
+  width: 3px;
+  height: 12px;
+  margin-right: 8px;
+  border-radius: 2px;
+  background: var(--osh-agent, var(--v2-text-text-accent));
+}
+/* a lead-in set weaker than what it leads into: the provider, the date */
+:root body [data-timeline-row] :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) :is([data-osh-dim], [data-osh-date]),
+:root body [data-osh-turn-footer] [data-slot="text-part-meta"] :is([data-osh-dim], [data-osh-date]) {
+  color: var(--osh-footer-weak);
+  font-size: inherit;
+}
+/* figures in the code face: the clock, a duration */
+:root body [data-timeline-row] :is([data-slot="user-message-meta"], [data-slot="text-part-meta"]) :is([data-osh-seg="time"], [data-osh-seg="duration"]),
+:root body [data-osh-turn-footer] [data-slot="text-part-meta"] :is([data-osh-seg="time"], [data-osh-seg="duration"]) {
+  font-family: var(--osh-footer-figure);
+  font-size: var(--osh-footer-figure-size);
+}
+
+/* The turn-info button joins the bar as its last segment: the bar gives up
+   its right corners, the button its left. The kit leaves a gap between
+   the two, and on the prompt the bar sits in its own box next to the
+   actions box; both gaps are closed here. JOINED names the copy wrapper
+   whose bar has the button right behind it. */
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  > [data-osh-turn-info],
+:root body [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  > [data-slot="user-message-actions"] {
+  margin-left: -8px;
+}
+:root body [data-slot="user-message-meta-wrap"]:has(+ [data-slot="user-message-actions"] > [data-osh-turn-info]) > [data-slot="user-message-meta"],
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  > [data-slot="text-part-meta"] {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  [data-osh-turn-info] {
+  opacity: 1;
+}
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  [data-osh-turn-info]
+  [data-component="icon-button-v2"] {
+  height: 20px;
+  padding: 0 8px 0 7px;
+  border-radius: 0 var(--osh-footer-radius) var(--osh-footer-radius) 0;
+  color: var(--osh-footer-ink);
+  background-color: var(--osh-footer-bg);
+  background-image: linear-gradient(var(--osh-footer-hairline), var(--osh-footer-hairline));
+  background-size: 1px 10px;
+  background-position: left center;
+  background-repeat: no-repeat;
+  box-shadow: inset 0 1px 0 var(--osh-footer-edge), inset 0 -1px 0 var(--osh-footer-edge), inset -1px 0 0 var(--osh-footer-edge);
+}
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  [data-osh-turn-info]
+  [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  background-color: color-mix(in oklab, var(--text-base) 9%, var(--osh-footer-bg));
+}
+/* a turn that was not captured joins as a full segment with its icon set
+   weak, not as a half-transparent one */
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  [data-osh-turn-info="muted"]
+  [data-component="icon-button-v2"] {
+  color: var(--osh-footer-weak);
+}
+:root body :is(
+    [data-slot="text-part-copy-wrapper"]:has(> [data-slot="text-part-meta"] + [data-osh-turn-info]),
+    [data-slot="user-message-copy-wrapper"]:has(> [data-slot="user-message-meta-wrap"] + [data-slot="user-message-actions"] > [data-osh-turn-info])
+  )
+  [data-osh-turn-info="muted"]
+  [data-component="icon-button-v2"]:is(:hover, [data-state="hover"]) {
+  color: var(--osh-footer-ink);
+}
+/* the request count rides the icon as a figure */
+:root body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
+  font-family: var(--osh-footer-figure);
+  font-size: var(--osh-footer-figure-size);
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+/* the kit's small icon button made wide enough for the number */
+:root body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
+  width: auto;
+  padding: 0 6px 0 5px;
+  gap: 3px;
 }
 
 /* A turn that ends on a tool call or reasoning carries the same footer
    under its last row (AssistantTurnFooter). The kit's footer rules are
-   scoped to the text part, so the layout it gives that one is restated
-   here; the type rules above already reach this one by slot. Revealed by
-   the ROW's hover, where the kit's answers to the text part's own. */
+   scoped to the text part, so its layout is restated here; the bar rules
+   above already reach this one by slot. Revealed by the ROW's hover, where
+   the kit's answers to the text part's own. */
 :root body [data-osh-turn-footer] {
   display: flex;
   align-items: center;
@@ -820,27 +1012,11 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   width: fit-content;
 }
 :root body [data-osh-turn-footer] [data-slot="text-part-meta"] {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
   overflow: hidden;
-  white-space: nowrap;
-  font-family: var(--v2-font-family-sans);
-  font-weight: 440;
-  letter-spacing: 0.05px;
-  cursor: default;
-  user-select: none;
-}
-:root body [data-osh-turn-footer] [data-slot="text-part-meta-item"] {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 :root body [data-osh-turn-footer] [data-slot="text-part-meta-item"][data-variant],
 :root body [data-osh-turn-footer] [data-slot="text-part-meta-separator"] {
   flex: none;
-  opacity: 0.66;
 }
 @media (hover: hover) {
   :root body [data-osh-turn-footer] {
@@ -854,20 +1030,6 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   }
 }
 
-/* The request-info button with a request count is the kit's small icon
-   button made wide enough for the number (a footer style gives it a look). */
-:root body [data-osh-turn-info] [data-slot="osh-turn-info-count"] {
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-:root body [data-osh-turn-info][data-osh-requests] [data-component="icon-button-v2"] {
-  width: auto;
-  padding: 0 6px 0 5px;
-  gap: 3px;
-}
-
 /* The prompt's time segment sits inside the kit's two transition wrappers.
    As boxes they would make a wrapper the bar's flex item and stand the
    segment off its line; opened, the segment is a direct child like the
@@ -877,12 +1039,12 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   display: contents;
 }
 
-  /* Reveal: a footer slides out of the message it belongs to. Only the
-     children move, in an animation that plays when the row is hovered: the
-     band stays reserved, and an animated height would feed the virtualizer
-     intermediate sizes. A row arriving under a still pointer while the page
-     scrolls gets a plain fade instead (src/footer-style.ts marks that
-     footer's wrapper). Reduced motion collapses both into nothing. */
+/* Reveal: a footer slides out of the message it belongs to. Only the
+   children move, in an animation that plays when the row is hovered: the
+   band stays reserved, and an animated height would feed the virtualizer
+   intermediate sizes. A row arriving under a still pointer while the page
+   scrolls gets a plain fade instead (src/footer-reveal.ts marks that
+   footer's wrapper). Reduced motion collapses both into nothing. */
 :root body [data-slot="user-message-copy-wrapper"],
 :root body [data-slot="text-part-copy-wrapper"] {
   --osh-reveal-x: 0;
@@ -924,18 +1086,18 @@ html[data-osh-overflow="wrap"] [data-slot="bash-scroll"] {
   :root body [data-timeline-row]:focus-within [data-osh-turn-footer] > * {
     animation: osh-footer-drawer var(--osh-reveal-ms, 180ms) var(--osh-reveal-ease, ease-out) both;
   }
-    /* A footer that came under a still pointer while the page scrolled
-       fades instead of sliding (the mark is set on the wrapper itself by
-       src/footer-style.ts; the same specificity as the rules above, so
-       source order decides). Never key this on an attribute of <html>: the
-       root's attribute restyled the whole document twice per scroll. */
-    :root body [data-component="user-message"] [data-slot="user-message-copy-wrapper"][data-osh-fade] > *,
-    :root body [data-component="text-part"] [data-slot="text-part-copy-wrapper"][data-osh-fade] > *,
-    :root body [data-timeline-row] [data-osh-turn-footer][data-osh-fade] > * {
-      animation-name: osh-footer-fade;
-    }
+  /* A footer that came under a still pointer while the page scrolled
+     fades instead of sliding (the mark is set on the wrapper itself by
+     src/footer-reveal.ts; the same specificity as the rules above, so
+     source order decides). Never key this on an attribute of <html>: the
+     root's attribute restyled the whole document twice per scroll. */
+  :root body [data-component="user-message"] [data-slot="user-message-copy-wrapper"][data-osh-fade] > *,
+  :root body [data-component="text-part"] [data-slot="text-part-copy-wrapper"][data-osh-fade] > *,
+  :root body [data-timeline-row] [data-osh-turn-footer][data-osh-fade] > * {
+    animation-name: osh-footer-fade;
   }
-/* !important: a footer style sets the same variables later in the cascade */
+}
+/* !important: a skin may set the same variables later in the cascade */
 :root[data-motion="reduce"] body [data-slot="user-message-copy-wrapper"],
 :root[data-motion="reduce"] body [data-slot="text-part-copy-wrapper"] {
   --osh-reveal-x: 0 !important;
