@@ -342,10 +342,11 @@ try { db.exec("ALTER TABLE items ADD COLUMN del INTEGER NOT NULL DEFAULT 0") } c
 // per-session message index (worker `idx:<sessionID>` parity): the
 // ordered id list a paged read walks, with each message's size so a page
 // is sized without loading it
-db.exec(`CREATE TABLE IF NOT EXISTS msg_index (shareId TEXT NOT NULL, sessionID TEXT NOT NULL, msgId TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT '', tools INTEGER NOT NULL DEFAULT 0, preview TEXT NOT NULL DEFAULT '', tasks TEXT NOT NULL DEFAULT '', PRIMARY KEY (shareId, sessionID, msgId))`)
+db.exec(`CREATE TABLE IF NOT EXISTS msg_index (shareId TEXT NOT NULL, sessionID TEXT NOT NULL, msgId TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT '', tools INTEGER NOT NULL DEFAULT 0, preview TEXT NOT NULL DEFAULT '', tasks TEXT NOT NULL DEFAULT '', usage TEXT NOT NULL DEFAULT '', PRIMARY KEY (shareId, sessionID, msgId))`)
 try { db.exec("CREATE INDEX IF NOT EXISTS msg_index_order ON msg_index (shareId, sessionID, created)") } catch {}
 try { db.exec("ALTER TABLE msg_index ADD COLUMN preview TEXT NOT NULL DEFAULT ''") } catch {}
 try { db.exec("ALTER TABLE msg_index ADD COLUMN tasks TEXT NOT NULL DEFAULT ''") } catch {}
+try { db.exec("ALTER TABLE msg_index ADD COLUMN usage TEXT NOT NULL DEFAULT ''") } catch {}
 // which shares had their message index (re)built from the item rows, and
 // under which index shape: an absent row means "never built" (a share
 // older than the index), so the first read rebuilds; an older shape (a
@@ -805,7 +806,7 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
         if (t && msid) {
           if (del) db.query("DELETE FROM msg_index WHERE shareId = ? AND sessionID = ? AND msgId = ?").run(shareId, msid, t[0])
           else {
-            db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools, preview, tasks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools, preview = excluded.preview, tasks = excluded.tasks").run(shareId, msid, t[0], t[1], t[2], t[3], t[4], previewCell(t as Array<unknown>), tasksCell(t as Array<unknown>))
+            db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools, preview, tasks, usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools, preview = excluded.preview, tasks = excluded.tasks, usage = excluded.usage").run(shareId, msid, t[0], t[1], t[2], t[3], t[4], previewCell(t as Array<unknown>), tasksCell(t as Array<unknown>), usageCell(t as Array<unknown>))
             indexed++
           }
         }
@@ -904,14 +905,23 @@ const previewCell = (t: Array<unknown>) => (t[3] === "user" ? JSON.stringify(t[5
  *  message that spawns none. */
 const tasksCell = (t: Array<unknown>) => (Array.isArray(t[6]) ? JSON.stringify(t[6]) : "")
 
-type IndexRow = { msgId: string; created: number; bytes: number; role: string; tools: number; preview: string; tasks: string }
+/** The usage cell holds the tuple's slot 7 JSON-encoded: what an
+ *  assistant reply was captured and used, '' for any other message. */
+const usageCell = (t: Array<unknown>) => (Array.isArray(t[7]) ? JSON.stringify(t[7]) : "")
+
+type IndexRow = { msgId: string; created: number; bytes: number; role: string; tools: number; preview: string; tasks: string; usage: string }
 /** One index row as its wire tuple: 5 slots, a 6th for a user's preview, a
- *  7th (after a null placeholder) for the calls that spawn children. */
+ *  7th (after a null placeholder) for the calls that spawn children, an
+ *  8th for what an assistant reply was captured and used. */
 const tupleOfRow = (r: IndexRow): Array<unknown> => {
   const t: Array<unknown> = r.preview ? [r.msgId, r.created, r.bytes, r.role, r.tools, JSON.parse(r.preview)] : [r.msgId, r.created, r.bytes, r.role, r.tools]
   if (r.tasks) {
     while (t.length < 6) t.push(null)
     t.push(JSON.parse(r.tasks))
+  }
+  if (r.usage) {
+    while (t.length < 7) t.push(null)
+    t.push(JSON.parse(r.usage))
   }
   return t
 }
@@ -921,7 +931,7 @@ const tupleOfRow = (r: IndexRow): Array<unknown> => {
  *  existed, and once more for every index shape added since (worker
  *  buildIndexChunked parity). */
 function messageIndex(share: ShareRow, sessionID: string): Array<Array<unknown>> {
-  const select = () => db.query("SELECT msgId, created, bytes, role, tools, preview, tasks FROM msg_index WHERE shareId = ? AND sessionID = ? ORDER BY created, msgId").all(share.id, sessionID) as IndexRow[]
+  const select = () => db.query("SELECT msgId, created, bytes, role, tools, preview, tasks, usage FROM msg_index WHERE shareId = ? AND sessionID = ? ORDER BY created, msgId").all(share.id, sessionID) as IndexRow[]
   const rows = select()
   // user rows written before the preview column carry no preview, and a
   // marker from an older index shape means a later slot is missing:
@@ -1178,7 +1188,7 @@ function pruneExternalSessions(share: ShareRow, dropped: Set<string>, pending: A
  *  rows no longer have (index drift) stops reading as a message that is
  *  listed but never loads. */
 function rebuildMessageIndex(share: ShareRow) {
-  const upsert = db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools, preview, tasks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools, preview = excluded.preview, tasks = excluded.tasks")
+  const upsert = db.query("INSERT INTO msg_index (shareId, sessionID, msgId, created, bytes, role, tools, preview, tasks, usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shareId, sessionID, msgId) DO UPDATE SET created = excluded.created, bytes = excluded.bytes, role = excluded.role, tools = excluded.tools, preview = excluded.preview, tasks = excluded.tasks, usage = excluded.usage")
   db.transaction(() => {
     db.query("DELETE FROM msg_index WHERE shareId = ?").run(share.id)
     let after = ""
@@ -1189,7 +1199,7 @@ function rebuildMessageIndex(share: ShareRow) {
         const t = tupleOf(it, r.item.length)
         if (!t) continue
         const sid = (it.sessionID ?? it.data?.sessionID ?? share.sessionID) as string
-        upsert.run(share.id, sid, t[0], t[1], t[2], t[3], t[4], previewCell(t as Array<unknown>), tasksCell(t as Array<unknown>))
+        upsert.run(share.id, sid, t[0], t[1], t[2], t[3], t[4], previewCell(t as Array<unknown>), tasksCell(t as Array<unknown>), usageCell(t as Array<unknown>))
         after = r.key
       }
       if (page.length < 200) break

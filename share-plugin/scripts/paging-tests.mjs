@@ -179,7 +179,7 @@ try {
   // placeholder, on the one assistant message that spawns the child
   const spawnTuple = idx[ROOT].find((t) => t[0] === idOf(7))
   ok("P8 a message that spawns a child carries the call as [partID, childID] in its tuple", Array.isArray(spawnTuple) && spawnTuple.length === 7 && spawnTuple[5] === null && JSON.stringify(spawnTuple[6]) === JSON.stringify([["prt_pg_spawn", CHILD]]), JSON.stringify(spawnTuple))
-  ok("P8 an assistant message without spawning calls has no task slot", idx[ROOT].filter((t) => t[3] === "assistant" && t[0] !== idOf(7)).every((t) => t[6] === undefined), `${idx[ROOT].filter((t) => t[3] === "assistant" && t[0] !== idOf(7)).length} assistant tuples`)
+  ok("P8 an assistant message without spawning calls has no task slot", idx[ROOT].filter((t) => t[3] === "assistant" && t[0] !== idOf(7)).every((t) => t[6] == null), `${idx[ROOT].filter((t) => t[3] === "assistant" && t[0] !== idOf(7)).length} assistant tuples`)
 
   // ---- P9 a tombstone reaches delta readers without an index ------------
   const victim = idOf(6)

@@ -81,6 +81,28 @@ export function previewOf(d) {
   return flat.length > PREVIEW_CHARS ? flat.slice(0, PREVIEW_CHARS) : flat
 }
 
+/** What the index keeps of an assistant reply for a reader that has not
+ *  loaded its body: whether the plugin captured the request behind it, how
+ *  long it ran, and what that request used. A turn's footers and its info
+ *  read it for replies a page has not delivered, so a request count, a
+ *  duration or a token total never depends on paging.
+ *  `[captured, ran, input, output, reasoning, cacheRead, cacheWrite, cost]`:
+ *  `ran` is the time from the reply's creation to its completion, -1 while
+ *  it has none; a figure the host did not record is null; the usage figures
+ *  ride a captured reply only. Null for a reply that was neither captured
+ *  nor completed. */
+export function usageOf(d) {
+  const created = d.time?.created
+  const done = d.time?.completed
+  const ran = typeof created === "number" && typeof done === "number" && done >= created ? done - created : -1
+  const stamp = d.metadata?.openshare?.req
+  if (!stamp && ran < 0) return null
+  const t = stamp && d.tokens && typeof d.tokens === "object" ? d.tokens : {}
+  const c = t.cache ?? {}
+  const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null)
+  return stamp ? [1, ran, n(t.input), n(t.output), n(t.reasoning), n(c.read), n(c.write), n(d.cost)] : [0, ran]
+}
+
 /** Summary tuple for one message item, or null when it is not one.
  * `bytes` is the item's serialized size: the page budget is computed from
  * the index alone, so a reader never has to load a message to size it.
@@ -90,7 +112,8 @@ export function previewOf(d) {
  * message whose tool parts spawn child sessions carries, at slot 6, the
  * calls as `[partID, childSessionID]`: the child's own back-link stamps
  * cannot be written for a child deleted on the client (its prompts are
- * gone from the host), so the parent side is where the link survives. */
+ * gone from the host), so the parent side is where the link survives. An
+ * assistant reply carries, at slot 7, what `usageOf` keeps of it. */
 export function tupleOf(it, bytes) {
   if (it?.type !== "message" || !it?.data?.id) return null
   const d = it.data
@@ -109,13 +132,18 @@ export function tupleOf(it, bytes) {
   const role = d.type === "user" || d.role === "user" ? "user" : String(d.type ?? d.role ?? "")
   const head = [d.id, d.time?.created ?? 0, bytes ?? 0, role, tools]
   if (role === "user") return [...head, previewOf(d)]
+  const usage = role === "assistant" ? usageOf(d) : null
+  // the slots grow only as far as the message fills them (both stores keep
+  // a tuple's length, so they must agree on where an array ends)
+  if (usage) return [...head, null, tasks.length ? tasks : null, usage]
   return tasks.length ? [...head, null, tasks] : head
 }
 
-/** The index shape this build writes (slot 6: task calls). A stored index
- * built under an older shape is rebuilt once on first read; a share
- * marked built at this version is never re-scanned. */
-export const INDEX_SCHEMA = 2
+/** The index shape this build writes (slot 6: task calls; slot 7: what an
+ * assistant reply used). A stored index built under an older shape is
+ * rebuilt once on first read; a share marked built at this version is never
+ * re-scanned. */
+export const INDEX_SCHEMA = 3
 
 /** The task calls of an index tuple: `[partID, childSessionID]` pairs, or
  * an empty array. */
@@ -190,9 +218,20 @@ export function indexApply(list, it, deleted, bytes) {
     return { list, sid, changed: true, sizeOnly: false }
   }
   const prev = list[i]
-  const sizeOnly = t[2] !== prev[2] && t[1] === prev[1] && t[3] === prev[3] && t[4] === prev[4] && t[5] === prev[5] && t[6] === prev[6]
-    && !(t[2] > prev[2] + SIZE_DRIFT_BYTES && t[2] > prev[2] * SIZE_DRIFT_RATIO)
-  const changed = sizeOnly || t[1] !== prev[1] || t[2] !== prev[2] || t[3] !== prev[3] || t[4] !== prev[4] || t[5] !== prev[5] || t[6] !== prev[6]
+  // slots 6 and 7 are arrays: compare what they say, not which array they
+  // are. In slot 7 the capture flag and the completion are structure; what
+  // the request used may drift while it streams and rides the size-only
+  // update a row-priced store skips until a later flush
+  const same = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && JSON.stringify(a) === JSON.stringify(b))
+  const u = t[7]
+  const v = prev[7]
+  const sameStructure = same(u, v) || (Array.isArray(u) && Array.isArray(v) && u[0] === v[0] && (u[1] >= 0) === (v[1] >= 0))
+  const structure = t[1] === prev[1] && t[3] === prev[3] && t[4] === prev[4] && t[5] === prev[5] && same(t[6], prev[6]) && sameStructure
+  // a drift is a small change a row-priced store may skip: the byte count,
+  // or what the request used
+  const drift = t[2] !== prev[2] || !same(u, v)
+  const sizeOnly = structure && drift && !(t[2] > prev[2] + SIZE_DRIFT_BYTES && t[2] > prev[2] * SIZE_DRIFT_RATIO)
+  const changed = !structure || drift
   if (prev[1] === t[1]) {
     list[i] = t
     return { list, sid, changed, sizeOnly }

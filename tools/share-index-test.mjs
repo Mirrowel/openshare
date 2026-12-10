@@ -194,6 +194,14 @@ const spawn = {
   data: { id: "sp1", type: "assistant", time: { created: 9 }, content: [{ type: "text", text: "go" }, { type: "tool", id: "prt_a", name: "subagent", state: { status: "completed", metadata: { sessionID: "childA" } } }, { type: "tool", id: "prt_b", name: "task", metadata: { sessionId: "childB" } }, { type: "tool", id: "prt_c", name: "bash", state: { status: "completed", metadata: {} } }] },
 }
 assert.deepEqual(tupleOf(spawn, 300), ["sp1", 9, 300, "assistant", 3, null, [["prt_a", "childA"], ["prt_b", "childB"]]])
+// slot 7: what an assistant reply was captured and used ([captured, ran,
+// input, output, reasoning, cacheRead, cacheWrite, cost]; a figure the host
+// did not record is null). A reply neither captured nor completed adds nothing
+const used = { type: "message", data: { id: "d1", type: "assistant", time: { created: 100, completed: 1500 }, tokens: { input: 20, output: 3, cache: { read: 500 } }, cost: 0.0005, metadata: { openshare: { req: { prompt: "p", tools: "t", params: {} } } } } }
+assert.deepEqual(tupleOf(used, 900)[7], [1, 1400, 20, 3, null, 500, null, 0.0005])
+assert.deepEqual(tupleOf({ type: "message", data: { id: "d2", type: "assistant", time: { created: 1, completed: 40 } } }, 10), ["d2", 1, 10, "assistant", 0, null, null, [0, 39]])
+assert.deepEqual(tupleOf({ type: "message", data: { ...used.data, tokens: undefined, cost: undefined, time: { created: 5 } } }, 10)[7], [1, -1, null, null, null, null, null, null])
+assert.equal(tupleOf(msg("open", 9, 300, "assistant", 1), 300)[7], undefined)
 assert.deepEqual(tasksOf(tupleOf(spawn, 300)), [["prt_a", "childA"], ["prt_b", "childB"]])
 assert.deepEqual(tupleOf(msg("plain", 9, 300, "assistant", 1), 300), ["plain", 9, 300, "assistant", 1])
 assert.deepEqual(tasksOf(["x", 1, 1, "assistant", 0]), [])
@@ -210,7 +218,7 @@ ok("tupleOf lists spawning calls as [partID, childID] at slot 6; tasksOf reads t
   indexApply(lateList, { type: "message", sessionID: "s1", data: { id: "late", type: "assistant", time: { created: 5 }, content: [{ type: "tool", id: "prt_l", name: "subagent", state: { metadata: { sessionID: "childL" } } }] } }, false, 160)
   assert.equal(lateList.length, 1)
   assert.deepEqual(lateList[0][6], [["prt_l", "childL"]])
-  assert.equal(INDEX_SCHEMA, 2)
+  assert.equal(INDEX_SCHEMA, 3)
 }
 ok("indexApply replaces a tuple when its spawn link arrives later")
 console.log(`\nall ${n} share-index checks passed`)

@@ -5,7 +5,7 @@
 import { serialize } from "node:v8"
 import { createHash } from "node:crypto"
 import { applyMessages, sealIfNeeded, drainDeferred, sessionIndex, bodiesFor, deltaSince, fullMessages, migrateLegacy, newLive, forkLive, hashJson, windowBytes, messageBytes, storedBytes, countingIo, segKey, ixKey, newIndexCache, newBudget, BLOCK_BUDGET, INDEX_CACHE_SESSIONS, INDEX_CACHE_TUPLES, WIN_BYTES, WIN_ITEMS, BLOCK_BYTES, ROW_MAX, ROW_FORMAT, IX_TUPLES, BUCKET_BYTES, LIVE_MAX_BYTES, convertRows, pruneSessions, takeBackSessions, rowEntries, mediaRefsOf, readAttix, BadAttachment, storeAttachments, gcAttachments, readAttachment, referencedHashes, ATT_BIN_BYTES } from "../../share-worker/store.mjs"
-import { pageBefore, pageKeys, indexKey as oldIndexKey, tupleOf, isExternalSession, namedChildren, PRUNE_VERSION } from "../../tools/share-index.mjs"
+import { pageBefore, pageKeys, indexKey as oldIndexKey, tupleOf, isExternalSession, namedChildren, PRUNE_VERSION, INDEX_SCHEMA } from "../../tools/share-index.mjs"
 import { unpackBlock } from "../../tools/block-codec.mjs"
 
 let passed = 0
@@ -411,7 +411,7 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   await s.put("i:message/msg_ses_root_0", { d: 1, r: 9, i: del(R, 0) })
   for (const i of [1, 2]) await s.put("i:message/" + msg(C, i).data.id, { r: 20 + i, i: msg(C, i) })
   await s.put(oldIndexKey(R), rootTuples)
-  await s.put("idxbuilt", 2)
+  await s.put("idxbuilt", INDEX_SCHEMA)
   await s.put("i:part/msg_ses_root_1/prt_1", { r: 1, i: { type: "part", data: { id: "prt_1", messageID: "msg_ses_root_1" } } })
   await s.put("i:session/" + R, { r: 1, i: { type: "session", sessionID: R, data: { id: R, title: "t" } } })
   const io = ioOf(s)
@@ -570,6 +570,24 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   const m2 = await migrateLegacy(s2, { sessionID: R }, { rev: 9, status: "live" }, ioOf(s2))
   const idx2 = await sessionIndex(s2, m2.live, R)
   ok("S23 an index under an older shape is rebuilt from the rows in display order", idx2.tuples.length === 3 && idx2.tuples.every((t, i) => t[1] === i + 1) && idx2.tuples.every((t) => t.length >= 5))
+}
+
+{
+  // an index stored before the usage slot existed (marked with the shape
+  // before it) is rebuilt on first read, and the rebuilt tuples say what
+  // each assistant reply was captured and used; a reply that was neither
+  // captured nor completed adds nothing
+  const s = new Fake()
+  const base = msg(R, 1).data
+  const captured = { ...msg(R, 1), data: { ...base, time: { created: 1, completed: 1500 }, tokens: { input: 20, output: 3 }, cost: 0.0005, metadata: { openshare: { req: { prompt: "p1", tools: "t1", params: {} } } } } }
+  await s.put("i:message/" + captured.data.id, { r: 1, i: captured })
+  await s.put("i:message/" + msg(R, 3).data.id, { r: 3, i: msg(R, 3) })
+  await s.put("i:message/" + msg(R, 2).data.id, { r: 2, i: msg(R, 2) })
+  await s.put(oldIndexKey(R), [[captured.data.id, 1, 10, "assistant", 0], [msg(R, 2).data.id, 2, 10, "user", 0], [msg(R, 3).data.id, 3, 10, "assistant", 0]])
+  await s.put("idxbuilt", INDEX_SCHEMA - 1)
+  const { live } = await migrateLegacy(s, { sessionID: R }, { rev: 9, status: "live" }, ioOf(s))
+  const idx = await sessionIndex(s, live, R)
+  ok("S44 an index from before the usage slot is rebuilt with it", idx.tuples.length === 3 && same(idx.tuples[0].slice(5), [null, null, [1, 1499, 20, 3, null, null, null, 0.0005]]) && idx.tuples[1][3] === "user" && idx.tuples[1][5] === "hello world 2" && idx.tuples[2].length === 5, JSON.stringify(idx.tuples))
 }
 
 {
@@ -745,7 +763,7 @@ const rowsOfLive = (live, sid) => live.rows[sid]
   await s.put("i:message/" + msg(R, 1).data.id, { r: 1, i: msg(R, 1) })
   await s.put("i:message/" + msg(C, 1).data.id, { r: 2, i: msg(C, 1) })
   await s.put(oldIndexKey(R), [[msg(R, 1).data.id, 1, 10, "user", 0], [msg(C, 1).data.id, 2, 10, "assistant", 0], ["msg_ghost", 3, 10, "user", 0]])
-  await s.put("idxbuilt", 2)
+  await s.put("idxbuilt", INDEX_SCHEMA)
   const { live } = await migrateLegacy(s, { sessionID: R }, { rev: 9, status: "live" }, ioOf(s))
   const r = await sessionIndex(s, live, R)
   const c = await sessionIndex(s, live, C)

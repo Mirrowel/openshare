@@ -78,6 +78,8 @@ try {
         // a file-only prompt: a user message with NO text at all
         { type: "message", sessionID: SID, data: { id: "msg_file", type: "user", time: { created: 2 }, content: [{ type: "file", url: "data:text/plain;base64,eA==" }] } },
         { type: "message", sessionID: SID, data: { id: "msg_asst", type: "assistant", time: { created: 3 }, content: [{ type: "text", text: "done" }] } },
+        // a captured reply that completed: its index tuple says what the request used
+        { type: "message", sessionID: SID, data: { id: "msg_used", type: "assistant", time: { created: 5, completed: 2500 }, tokens: { input: 20, output: 3 }, cost: 0.0005, metadata: { openshare: { req: { prompt: "p1", tools: "t1", params: {} } } }, content: [{ type: "text", text: "used" }] } },
         // an assistant message that spawns a child: its index tuple
         // carries the call, the link a child deleted on the client still
         // has (its own prompts cannot be stamped)
@@ -102,6 +104,9 @@ try {
     ok("text prompt carries its collapsed preview", t1.msg_text?.[5] === "Fix the scroll bug", JSON.stringify(t1.msg_text))
     ok("file-only prompt carries an EMPTY preview slot (slot present)", Array.isArray(t1.msg_file) && t1.msg_file.length === 6 && t1.msg_file[5] === "", JSON.stringify(t1.msg_file))
     ok("assistant tuple stays 5-slot", Array.isArray(t1.msg_asst) && t1.msg_asst.length === 5, JSON.stringify(t1.msg_asst))
+    const usageOfRow = (msgId) => db.prepare("SELECT usage FROM msg_index WHERE shareId = ? AND msgId = ?").get(id, msgId)?.usage ?? ""
+    ok("a captured reply's tuple carries what it used at slot 7", JSON.stringify(t1.msg_used?.slice(5)) === JSON.stringify([null, null, [1, 2495, 20, 3, null, null, null, 0.0005]]), JSON.stringify(t1.msg_used))
+    ok("DB: the row stores the usage cell; a reply with none stores none", usageOfRow("msg_used") === JSON.stringify([1, 2495, 20, 3, null, null, null, 0.0005]) && usageOfRow("msg_asst") === "", `${usageOfRow("msg_used")} / ${usageOfRow("msg_asst")}`)
     // the spawn link sits at slot 6 after a null placeholder
     ok("the spawning assistant tuple carries its calls as [partID, childID]", Array.isArray(t1.msg_spawn) && t1.msg_spawn.length === 7 && t1.msg_spawn[5] === null && JSON.stringify(t1.msg_spawn[6]) === JSON.stringify(SPAWN), JSON.stringify(t1.msg_spawn))
     ok("DB: the spawning row stores its calls; a childless one stores none", tasksOfRow("msg_spawn") === JSON.stringify(SPAWN) && tasksOfRow("msg_asst") === "", `${tasksOfRow("msg_spawn")} / ${tasksOfRow("msg_asst")}`)
@@ -117,9 +122,11 @@ try {
     // yet): one rebuild on read brings the slot back, then the marker holds
     db.prepare("UPDATE msg_index_meta SET schema = 0 WHERE shareId = ?").run(id)
     db.prepare("UPDATE msg_index SET tasks = '' WHERE shareId = ?").run(id)
+    db.prepare("UPDATE msg_index SET usage = '' WHERE shareId = ?").run(id)
     ok("DB: rows reset to the pre-slot shape", tasksOfRow("msg_spawn") === "", tasksOfRow("msg_spawn"))
     const t2 = tuplesOf(await read())
     ok("an older-shaped index rebuilds on read: the spawn link is back in the tuple", Array.isArray(t2.msg_spawn) && JSON.stringify(t2.msg_spawn?.[6]) === JSON.stringify(SPAWN), JSON.stringify(t2.msg_spawn))
+    ok("and so is what the captured reply used", JSON.stringify(t2.msg_used?.[7]) === JSON.stringify([1, 2495, 20, 3, null, null, null, 0.0005]), JSON.stringify(t2.msg_used))
     ok("DB: and the marker moves to the current shape", schema() >= INDEX_SCHEMA, `${schema()}`)
 
     // a share written before the preview column existed: every cell '' ->
