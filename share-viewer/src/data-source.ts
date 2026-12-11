@@ -12,7 +12,7 @@
 //             window.__MIRROBOT_SNAPSHOT__ carries {items, sessionID} inline.
 //   demo    — ?demo in vite dev renders the built-in fixture (src/demo.ts);
 //             viewer development with no worker, share or auth.
-import { createMemo, createSignal } from "solid-js"
+import { batch, createMemo, createSignal } from "solid-js"
 import { fold, type MessageIndexEntry, type ShareData } from "./fold"
 import { demoSnapshot } from "./demo"
 
@@ -158,13 +158,22 @@ async function firstPage(url: string): Promise<Response> {
     return fresh()
   }
 }
+/** The deployment's brand. The document's inline script (index.html)
+ *  already asked for it, to dress the waiting screen it shows; that
+ *  request is taken over here once. */
 async function fetchBranding(): Promise<Branding> {
   if (brandingCache) return brandingCache
   try {
     // no force-cache: a stale /branding can point at assets the new deploy
     // deleted, which 404s the logo invisibly
-    const r = await fetch("/branding", { cache: "no-store" })
-    if (r.ok) brandingCache = (await r.json()) as Branding
+    const pre = (globalThis as any).__oshBootBranding as Promise<Branding> | undefined
+    if (pre) {
+      ;(globalThis as any).__oshBootBranding = undefined
+      brandingCache = (await pre) ?? {}
+    } else {
+      const r = await fetch("/branding", { cache: "no-store" })
+      if (r.ok) brandingCache = (await r.json()) as Branding
+    }
   } catch {}
   brandingCache = brandingCache ?? {}
   return brandingCache
@@ -345,9 +354,41 @@ function liveSource(ctx: any): Source {
   // moment the index signal is written
   let booting = true
 
-  /** A paged envelope (first frame or first poll): adopt the index, the
-   * skeleton, and the page of bodies; record where older pages start. */
-  const applyPaged = (body: any) => {
+  /** Everything one envelope says, in TWO passes through the tree: what
+   * comes before its bodies (the index, the skeleton, the cursor), then
+   * the bodies with the facts that ride with them. A signal written on
+   * its own is a complete synchronous pass downstream (a fold, a
+   * projection, a layout): a first page wrote eight. Not one pass: the
+   * shell mounts in the first, and the timeline decides its restore on a
+   * mount with no rows. Mounted with the rows already there, a jump or a
+   * reload lands nowhere. `titleKnown`: the envelope says whether a title
+   * is set at all (see `writeFacts`). */
+  const adopt = (before: () => void, bodies: () => void, frame: any, titleKnown = false) => {
+    batch(before)
+    batch(() => {
+      bodies()
+      writeFacts(frame, titleKnown)
+    })
+  }
+
+  /** The facts that ride an envelope's tail. They are written even when
+   * the rev did not move: a pause and a title change bump no rev (the
+   * page hears of them through a status-only frame, which a viewer with
+   * no socket misses), so a catch-up at the same rev still carries them.
+   * A title is only cleared where the envelope is known to name it
+   * whenever one is set (an HTTP answer): a socket's status-only frame
+   * leaves the title out even when there is one. */
+  const writeFacts = (frame: any, titleKnown = false) => {
+    if (frame.private) ctx.setPriv?.(frame.private)
+    if (titleKnown || typeof frame.title === "string") ctx.setShareTitle?.(frame.title)
+    setRev(frame.rev ?? 0)
+    setStatus(frame.status ?? "live")
+  }
+
+  /** A paged envelope (first frame or first poll), in the two passes of
+   * `adopt`: adopt the index and the skeleton and record where older
+   * pages start, then merge the page of bodies. */
+  const applyPagedIndex = (body: any) => {
     if (body.index) {
       // MERGE per session: every session's index rides the first page,
       // and a later page (a child's own first page) must not wipe the
@@ -365,10 +406,10 @@ function liveSource(ctx: any): Source {
     // "indexed, never fetched" and fetched the same first page again
     const sid = ctx.sessionID()
     if (body.cursor !== undefined) setCursors((prev) => ({ ...prev, [sid]: body.cursor ?? null }))
-    // a paged envelope names its bodies `data`; the WebSocket first frame
-    // spells it `items`
-    merge(body.data ?? body.items ?? [])
   }
+  // a paged envelope names its bodies `data`; the WebSocket first frame
+  // spells it `items`
+  const applyPagedBodies = (body: any) => merge(body.data ?? body.items ?? [])
 
   /** Keep the index in step with live deltas: a new message appends to
    * its session's list, a tombstone removes one. Only when an index is
@@ -625,26 +666,19 @@ function liveSource(ctx: any): Source {
         return
       }
       if (isFirst && frame.kind === "paged") {
-        applyPaged(frame)
+        adopt(() => applyPagedIndex(frame), () => applyPagedBodies(frame), frame)
       } else if (isFirst && frame.kind !== "delta" && (frame.items ?? []).length > 0) {
-        replaceFull(frame.items)
+        adopt(() => {}, () => replaceFull(frame.items), frame)
       } else {
-        indexDelta(frame.items ?? [])
-        merge(frame.items ?? [])
+        adopt(() => indexDelta(frame.items ?? []), () => merge(frame.items ?? []), frame)
       }
-      if (frame.private) ctx.setPriv?.(frame.private)
-      if (typeof frame.title === "string") ctx.setShareTitle?.(frame.title)
-      setRev(frame.rev ?? 0)
       // the frame is the new truth: hints extend it from here
       hintsOpen = true
       lastHseq = undefined
       if (frame.status === "gone") {
-        setStatus("gone")
         stopped = true
         cleanup()
-        return
       }
-      setStatus(frame.status ?? "live")
     })
     ws.addEventListener("open", () => {
       wsEverOpened = true
@@ -844,33 +878,38 @@ function liveSource(ctx: any): Source {
         return
       }
       const body = await res.json()
-      // Two shapes by request: without `since` the answer is the FULL
-      // live set — replace, so items deleted while we were disconnected
-      // get pruned instead of resurrecting. With `since` and a changed
-      // rev the answer is a DELTA (only items touched since, tombstones
-      // included) — merge it; the merge path already deletes on
-      // tombstones. Same rev = nothing changed: keep the container
-      // identity (no refold, no traffic-shaped work)
+      // an answer that is not an envelope (a 500 carrying `{error}`, a
+      // proxy's page) must never be read as one: it stamped rev 0 and
+      // "live" over a real state. It is a failed catch-up: the ladder
+      // below retries it
+      if (!res.ok || !body || typeof body.rev !== "number") throw new Error(`data answered ${res.status}`)
       const curRev = typeof rev === "function" ? rev() : -1
-      if (typeof body.rev === "number" && body.rev === curRev) {
-        // unchanged
-      } else if (body.index) {
-        applyPaged(body)
-      } else if (since) {
+      // A paged envelope carries an index: it is adopted whatever the rev
+      // says (a share still at rev 0 answers the first page at the
+      // viewer's own 0, and "unchanged" swallowed it). Otherwise, with
+      // `since`: a changed rev is a DELTA (only items touched since,
+      // tombstones included) — merged, since the merge path already
+      // deletes on tombstones; the same rev is "nothing new in the items".
+      // Without `since` the answer is the FULL live set of a server that
+      // ignores `paged` — replaced, so items deleted while we were away
+      // get pruned instead of resurrecting. An HTTP answer names its
+      // title whenever one is set, so an absent one means "cleared".
+      const askedSince = r > 0
+      const same = body.rev === curRev
+      if (body.index) {
+        adopt(() => applyPagedIndex(body), () => applyPagedBodies(body), body, true)
+      } else if (same) {
+        batch(() => writeFacts(body, true))
+      } else if (askedSince) {
         // a delta moves index membership too (a new prompt, an undone
         // turn's tombstone): merging bodies alone left a deleted message
         // in the index forever, reading as an unloaded turn that no page
         // would ever bring
-        indexDelta(body.data ?? [])
-        merge(body.data ?? [])
+        adopt(() => indexDelta(body.data ?? []), () => merge(body.data ?? []), body, true)
       } else {
-        replaceFull(body.data ?? [])
+        adopt(() => {}, () => replaceFull(body.data ?? []), body, true)
       }
-      if (body.private) ctx.setPriv?.(body.private)
-      if (typeof body.title === "string") ctx.setShareTitle?.(body.title)
-      setRev(body.rev ?? 0)
-      setStatus(body.status ?? "live")
-      if (typeof body.rev === "number" && body.rev !== curRev) {
+      if (!same) {
         // the fetch re-based the page: hints extend a socket's own frames,
         // so none applies until the next attach brings a snapshot
         hintsOpen = false

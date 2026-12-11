@@ -76,3 +76,7 @@ render(
   ),
   document.getElementById("root")!,
 )
+// the document's copy of the waiting screen (index.html) is gone once the
+// viewer's own has rendered
+document.getElementById("osh-boot")?.remove()
+delete document.documentElement.dataset.oshWait

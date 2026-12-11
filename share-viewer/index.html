@@ -4,23 +4,92 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
+  <meta name="color-scheme" content="light dark" />
   <title>session — openshare</title>
+  <style>
+    #osh-boot {
+      display: none;
+    }
+    [data-osh-wait] #osh-boot {
+      display: flex;
+    }
+  </style>
   <script>
     // A share's first page starts loading with the document, in parallel
     // with the bundle; the viewer takes the request over when it boots
-    // (firstPage in src/data-source.ts).
+    // (firstPage in src/data-source.ts). A share page also marks the
+    // document as waiting, which shows the viewer's waiting screen from
+    // the document itself (the #osh-boot copy below the app's root): the
+    // bundle takes a few hundred ms to arrive and evaluate, and until then
+    // the page was blank. The theme the reader forced is applied the way
+    // src/settings.ts applies it, so the screen is not repainted when the
+    // viewer takes over; src/entry.tsx removes the copy once the viewer's
+    // own screen has rendered.
     ;(function () {
       try {
-        var m = location.pathname.match(/^\/s\/([0-9a-f]{16,64})(?:\/|$)/i)
+        // a share page or a subagent page of one; not the snapshot download
+        var m = location.pathname.match(/^\/s\/([0-9a-f]{16,64})(?:\/(?:ses_[^/]+|\d+))?\/?$/i)
         if (!m) return
+        var html = document.documentElement
+        html.dataset.oshWait = ""
+        try {
+          // each theme's base scheme; the build fills the premades in
+          /* premade-bases */ var base = { light: "light", dark: "dark" }
+          var theme
+          var parts = document.cookie.split(";")
+          for (var i = 0; i < parts.length; i++) {
+            var part = parts[i].trim()
+            // the first cookie of that name, as src/settings.ts reads it
+            if (part.indexOf("osh_settings=") !== 0) continue
+            theme = JSON.parse(decodeURIComponent(part.slice("osh_settings=".length))).theme
+            break
+          }
+          if (theme && theme !== "system") html.dataset.oshTheme = theme
+          var scheme = theme && theme !== "system" ? base[theme] || "light" : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+          html.dataset.colorScheme = scheme
+          html.dataset.ln = scheme
+        } catch (e) {}
         var url = "/api/share/" + m[1] + "/data?paged=1&budget=first"
         window.__oshBootPage = { url: url, res: fetch(url, { cache: "no-store", signal: AbortSignal.timeout(30000) }) }
+        // a deployment's brand (its logo and name) dresses the screen as
+        // soon as /branding answers; the viewer takes that request over
+        // (fetchBranding in src/data-source.ts)
+        window.__oshBootBranding = fetch("/branding", { cache: "no-store" }).then(function (r) {
+          return r.json()
+        })
+        window.__oshBootBranding.then(
+          function (b) {
+            var boot = document.getElementById("osh-boot")
+            if (!boot || !b) return
+            if (b.logoUrl) {
+              var img = document.createElement("img")
+              img.alt = ""
+              img.className = "w-14 rounded-xl opacity-90"
+              img.src = b.logoUrl
+              var mark = boot.querySelector("svg")
+              if (mark) boot.replaceChild(img, mark)
+            }
+            var tagline = boot.querySelectorAll("p")[1]
+            if (tagline && b.name) tagline.textContent = b.name + " — shared agent sessions, self-hosted"
+          },
+          function () {},
+        )
       } catch (e) {}
     })()
   </script>
 </head>
 <body>
   <div id="root"></div>
+  <!-- The viewer's waiting screen (NotFound in src/app.tsx with the status
+       "waiting"), shown while the document waits for the first page -->
+  <div id="osh-boot" class="min-h-screen w-full bg-background-base text-text-base flex flex-col items-center justify-center gap-4 p-6 text-center">
+    <svg data-component="logo-mark" class="w-16 opacity-40" viewBox="0 0 16 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M12 16H4V8H12V16Z" fill="var(--icon-weak-base)"></path>
+      <path d="M12 4H4V16H12V4ZM16 20H0V0H16V20Z" fill="var(--icon-strong-base)"></path>
+    </svg>
+    <p class="text-16-medium">waiting</p>
+    <p class="text-14-regular text-text-weaker">openshare — the encrypted artifact in the run summary is the permanent record.</p>
+  </div>
   <script type="module" src="/src/entry.tsx"></script>
 </body>
 </html>

@@ -219,3 +219,28 @@ for (const [name, def] of Object.entries(PREMADES)) {
 
 writeFileSync(join(assets, cssFile), css + out)
 console.log(`build-themes: emitted ${Object.keys(PREMADES).length + 2} forced themes into ${cssFile}`)
+
+// The page's own waiting screen (index.html) is on screen before the
+// viewer runs, so it needs what a forced theme resolves to: the same
+// bases, stamped into the built page's inline script.
+const bases = { light: "light", dark: "dark", ...Object.fromEntries(Object.entries(PREMADES).map(([name, def]) => [name, def.base])) }
+// src/settings.ts resolves a theme's scheme from its own copy of these
+// (PREMADE_BASE): the two must agree, or a theme runs its palette on the
+// other scheme's kit values
+const table = /const PREMADE_BASE[^=]*=\s*\{([^}]*)\}/.exec(readFileSync(new URL("../src/settings.ts", import.meta.url), "utf8"))?.[1]
+if (!table) throw new Error("build-themes: PREMADE_BASE not found in src/settings.ts")
+const theirs = Object.fromEntries([...table.matchAll(/"?([\w-]+)"?\s*:\s*"(light|dark)"/g)].map((m) => [m[1], m[2]]))
+const drift = Object.keys(bases).filter((name) => theirs[name] !== bases[name])
+if (drift.length) throw new Error(`build-themes: theme bases differ from src/settings.ts for ${drift.join(", ")}`)
+// the other way too: a theme settings.ts resolves and this script never
+// emitted has no palette, and the page's waiting screen guesses its scheme
+const unknown = Object.keys(theirs).filter((name) => !(name in bases))
+if (unknown.length) throw new Error(`build-themes: src/settings.ts lists themes that have no premade here: ${unknown.join(", ")}`)
+const htmlFile = join(dist, "index.html")
+const html = readFileSync(htmlFile, "utf8")
+const marker = /\/\* premade-bases \*\/ var base = \{[^\n]*\}/
+if (!marker.test(html)) {
+  console.error("build-themes: index.html no longer carries the /* premade-bases */ table")
+  process.exit(1)
+}
+writeFileSync(htmlFile, html.replace(marker, `/* premade-bases */ var base = ${JSON.stringify(bases)}`))

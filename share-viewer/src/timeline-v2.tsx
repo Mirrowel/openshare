@@ -63,7 +63,9 @@ export function estimateForKey(key: string): number {
 // side (a 360px wheel step outran it - the blank leading edge); these
 // values leave 430-1000px per side for ~20 more mounted collapsed rows.
 // The side being scrolled toward gets more. The row cap bounds a window
-// of many tiny rows.
+// of many tiny rows. The first paint mounts the visible range alone (the
+// core's own range with its overscan); the window opens in the frame
+// after it (see windowOpen).
 export const RENDER_WINDOW_VIEWPORTS = 1.5
 export const RENDER_WINDOW_LEAD_VIEWPORTS = 2
 export const RENDER_WINDOW_MAX_ROWS = 80
@@ -439,6 +441,43 @@ export function VirtualTimeline(props: {
   // height of everything that scrolls with the rows but is not a row (the
   // title block, the history banner); kept current by observers below
   const [topInset, setTopInset] = createSignal(0)
+  // the render window (RENDER_WINDOW_*): the core's range widened until ~a
+  // viewport of accumulated row size sits beyond each edge. The first
+  // paint mounts only what is on screen (the core's range with its small
+  // overscan); the reserve follows in the next frame, off the path to the
+  // first content. `virtualizer` is assigned by the time the window runs
+  // (the extractor is first called from the instance's own memo)
+  const [windowOpen, setWindowOpen] = createSignal(false)
+  const renderWindow = (range: Parameters<typeof defaultRangeExtractor>[0]) => {
+    const inst = virtualizer as unknown as { scrollDirection: "forward" | "backward" | null; scrollOffset: number; scrollRect?: { height: number }; measurementsCache?: Array<{ size: number }> } | undefined
+    if (!inst || range.count === 0 || range.startIndex == null || range.endIndex == null) return defaultRangeExtractor(range)
+    const measurements = inst.measurementsCache
+    if (!measurements || measurements.length !== range.count) return defaultRangeExtractor(range)
+    const vh = inst.scrollRect?.height || scrollElement?.clientHeight || 800
+    // the side being scrolled toward needs more lead than the trail
+    // ("forward" is the core's name for the offset growing, i.e. the
+    // reader moving DOWN into the rows below)
+    const ahead = inst.scrollDirection === "forward" ? RENDER_WINDOW_LEAD_VIEWPORTS : RENDER_WINDOW_VIEWPORTS
+    const behind = inst.scrollDirection === "backward" ? RENDER_WINDOW_LEAD_VIEWPORTS : RENDER_WINDOW_VIEWPORTS
+    let start = range.startIndex
+    let acc = 0
+    while (start > 0 && acc < vh * behind && range.endIndex - start < RENDER_WINDOW_MAX_ROWS) {
+      start--
+      acc += measurements[start]?.size ?? ESTIMATE
+    }
+    let end = range.endIndex
+    acc = 0
+    while (end < range.count - 1 && acc < vh * ahead && end - start < RENDER_WINDOW_MAX_ROWS) {
+      end++
+      acc += measurements[end]?.size ?? ESTIMATE
+    }
+    // the window always contains the visible range plus the core's
+    // overscan (a viewport of rows is far more than 4), so the plain
+    // contiguous range is the answer
+    const out: number[] = []
+    for (let i = start; i <= end; i++) out.push(i)
+    return out
+  }
   // the measurement batch (see the resizeItem wrapper): while one runs,
   // scroll corrections are held and paid once at its end
   let batchDepth = 0
@@ -481,39 +520,11 @@ export function VirtualTimeline(props: {
             ? Number.MAX_SAFE_INTEGER
             : 0,
     overscan: 4,
-    // the render window (see RENDER_WINDOW_*): the core's range widened
-    // until ~a viewport of accumulated row size sits beyond each edge.
-    // `virtualizer` is assigned by the time this runs (the extractor is
-    // first called from the instance's own memo)
-    rangeExtractor: (range) => {
-      const inst = virtualizer as unknown as { scrollDirection: "forward" | "backward" | null; scrollOffset: number; scrollRect?: { height: number }; measurementsCache?: Array<{ size: number }> } | undefined
-      if (!inst || range.count === 0 || range.startIndex == null || range.endIndex == null) return defaultRangeExtractor(range)
-      const measurements = inst.measurementsCache
-      if (!measurements || measurements.length !== range.count) return defaultRangeExtractor(range)
-      const vh = inst.scrollRect?.height || scrollElement?.clientHeight || 800
-      // the side being scrolled toward needs more lead than the trail
-      // ("forward" is the core's name for the offset growing, i.e. the
-      // reader moving DOWN into the rows below)
-      const ahead = inst.scrollDirection === "forward" ? RENDER_WINDOW_LEAD_VIEWPORTS : RENDER_WINDOW_VIEWPORTS
-      const behind = inst.scrollDirection === "backward" ? RENDER_WINDOW_LEAD_VIEWPORTS : RENDER_WINDOW_VIEWPORTS
-      let start = range.startIndex
-      let acc = 0
-      while (start > 0 && acc < vh * behind && range.endIndex - start < RENDER_WINDOW_MAX_ROWS) {
-        start--
-        acc += measurements[start]?.size ?? ESTIMATE
-      }
-      let end = range.endIndex
-      acc = 0
-      while (end < range.count - 1 && acc < vh * ahead && end - start < RENDER_WINDOW_MAX_ROWS) {
-        end++
-        acc += measurements[end]?.size ?? ESTIMATE
-      }
-      // the window always contains the visible range plus the core's
-      // overscan (a viewport of rows is far more than 4), so the plain
-      // contiguous range is the answer
-      const out: number[] = []
-      for (let i = start; i <= end; i++) out.push(i)
-      return out
+    // the first paint mounts the visible range; the render window opens
+    // in the next frame (onMount below). A getter: the core's memo takes
+    // the function itself as a dependency, so a new one re-runs the range
+    get rangeExtractor() {
+      return windowOpen() ? renderWindow : defaultRangeExtractor
     },
     getItemKey: (index: number) => rowKeys()[index] ?? `row:${index}`,
     initialMeasurementsCache,
@@ -1036,6 +1047,10 @@ export function VirtualTimeline(props: {
   // imperative controls for the parent (focus mode, hotkeys, rail)
   onMount(() => {
     props.onReady?.({ scrollToMessage: (id, edge) => scrollToMessage(id, undefined, false, edge), loadAll: loadAllHistory })
+    // in the frame AFTER the one that paints the first content (see
+    // renderWindow): a callback of this frame's own would still run before
+    // that paint
+    requestAnimationFrame(() => requestAnimationFrame(() => setWindowOpen(true)))
     const el = scrollElement
     if (!el) return
     // the offset is seeded at creation (initialOffset) and every scroll

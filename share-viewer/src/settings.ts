@@ -237,7 +237,7 @@ const PREMADE_BASE: Record<string, "light" | "dark"> = {
   mirrobot: "dark",
   midnight: "dark",
   sepia: "light",
-  nord: "light",
+  nord: "dark",
 }
 let systemHooked = false
 // diffMode as a standalone reactive signal: tool renderers (outside the
