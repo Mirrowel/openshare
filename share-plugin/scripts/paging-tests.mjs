@@ -799,6 +799,27 @@ try {
     await req(W, "DELETE", `/api/share/${PID}`, { body: { secret: PS } })
   }
 
+  // ---- P28 what a page read, on the wire (worker) ------------------------
+  // A paged /data answer says what it read (Server-Timing), so a slow page
+  // can be explained from outside: the storage layout, the rows the page
+  // opened, and on a FIRST page what the boot frame carried. The Bun
+  // server sends no such header.
+  if (BACKEND === "wrangler") {
+    const head = async (query) => {
+      const r = await fetch(`${W}/api/share/${ID}/data?${query}`, { signal: AbortSignal.timeout(30000) })
+      await r.text()
+      return { status: r.status, timing: r.headers.get("server-timing") ?? "" }
+    }
+    const first = await head("paged=1&budget=first")
+    // the answer reached the client through the outer worker: its
+    // forwarding is what carries the header
+    ok("P28 a paged answer describes what it read", first.status === 200 && /(?:^|, )page;desc="layout=content frozenRows=\d+ oldRows=\d+ readKB=\d+ windowBodies=\d+ keyRows=\d+ indexRebuilt=\d+"/.test(first.timing), first.timing)
+    ok("P28 a first page also describes the boot frame", /(?:^|, )boot;desc="skeleton=\d+ sessions=\d+ tuples=\d+"/.test(first.timing), first.timing)
+    // a seek page carries no index, so it names no boot counts
+    const seek = await head("paged=1&at=1")
+    ok("P28 a page that is not a first page carries no boot counts", seek.status === 200 && /page;desc=/.test(seek.timing) && !/boot;desc=/.test(seek.timing), seek.timing)
+  } else console.log("  ..  P28 skipped on Bun (it sends no Server-Timing)")
+
   // ---- P11 cleanup ------------------------------------------------------
   const del = await req(W, "DELETE", `/api/share/${ID}`, { body: { secret: SECRET } })
   ok("P11 share deleted", del.json?.ok === true || del.status === 200)

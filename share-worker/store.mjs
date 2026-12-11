@@ -441,11 +441,17 @@ export function rowEntries(row) {
 
 /** Some messages of a frozen row by id: `{out: id -> [rev, item],
  * missing}`. Of a block row only the blocks the asked ids sit in are
- * decompressed; a row from before the format reads its object. */
-async function rowSome(storage, sid, n, ids) {
+ * decompressed; a row from before the format reads its object. `stats`
+ * (optional) counts the row and its bytes. */
+async function rowSome(storage, sid, n, ids, stats) {
   const row = await storage.get(segKey(sid, n))
   const out = new Map()
   if (!row) return { out, missing: ids.length }
+  if (stats) {
+    stats.rows++
+    if (Array.isArray(row.blk)) for (const b of row.blk) stats.bytes += b.z?.byteLength ?? 0
+    else stats.old++
+  }
   if (!Array.isArray(row.blk)) {
     for (const id of ids) {
       const w = row.items?.[id]
@@ -1840,8 +1846,11 @@ export async function deltaSince(storage, live, since, maxBytes = Infinity) {
  * block it sits in; a sealed one its row, and of it only the blocks the
  * page needs. A body that is missing (its row rewritten by a seal that
  * committed after the reader loaded the hot row) is counted, never
- * skipped silently: the caller re-reads the hot row and retries. */
-export async function bodiesFor(storage, live, sid, tuples, index) {
+ * skipped silently: the caller re-reads the hot row and retries. `stats`
+ * (optional) counts what was read: `window` bodies, and per frozen row
+ * `rows` and `bytes` (block rows) or `old` (a row from before the block
+ * format, which carries no size to count). */
+export async function bodiesFor(storage, live, sid, tuples, index, stats) {
   const got = new Map() // id -> stored JSON
   const byRow = new Map()
   const open = live.open?.[sid]
@@ -1851,6 +1860,7 @@ export async function bodiesFor(storage, live, sid, tuples, index) {
     const id = t[0]
     const n = index.loc.get(id)
     if (n === undefined || n < 0) {
+      if (stats) stats.window++
       const w = live.win[id]
       const at = w?.at
       if (Array.isArray(at) && open?.blk[at[0]]) {
@@ -1867,7 +1877,7 @@ export async function bodiesFor(storage, live, sid, tuples, index) {
     }
   }
   for (const [n, ids] of byRow) {
-    const r = await rowSome(storage, sid, n, ids)
+    const r = await rowSome(storage, sid, n, ids, stats)
     for (const [id, [, it]] of r.out) got.set(id, JSON.stringify(it))
     missing += r.missing
   }

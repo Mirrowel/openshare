@@ -471,6 +471,16 @@ logic; `worker.js` the frame chain around it):
   once. A delta that would read more than the single-response ceiling is
   refused (413) or, on the socket, replaced by a paged boot the viewer
   restarts from.
+- **What a page read, on the wire.** A paged `/data` answer carries
+  `Server-Timing`: `page;desc="layout=content|legacy frozenRows=…
+  oldRows=… readKB=… windowBodies=… keyRows=… indexRebuilt=…"` and, on a
+  first page, `boot;desc="skeleton=… sessions=… tuples=…"`. The object's
+  clock does not advance while it executes, so the header counts what was
+  read instead of timing it. A slow page is explained by its counts (rows
+  from before the block format deserialize every item to answer for a
+  few) or, when they are small, by the trip to the object: a share's
+  object lives where it was created, and one created on another continent
+  answered every request about 115 ms later for a reader elsewhere.
 - **Refusals that are final.** A frame the server can never take (a
   400: an id that collides with `Object.prototype`, a delete naming no
   session, a payload whose bytes do not hash to its name) and a body

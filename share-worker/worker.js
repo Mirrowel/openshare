@@ -532,10 +532,11 @@ export default {
         doUrl.searchParams.set("token", token)
         for (const [k, v] of url.searchParams) if (k !== "token") doUrl.searchParams.set(k, v)
         const r = await shareStub(env, id).fetch(doUrl)
-        return new Response(r.body, {
-          status: r.status,
-          headers: { "content-type": "application/json", "cache-control": "no-store" },
-        })
+        const headers = { "content-type": "application/json", "cache-control": "no-store" }
+        // the object's phases of a paged answer ride through (Server-Timing)
+        const timing = r.headers.get("server-timing")
+        if (timing) headers["server-timing"] = timing
+        return new Response(r.body, { status: r.status, headers })
       }
 
       if (req.method === "GET" && op.startsWith("/attachment/")) {
@@ -1785,11 +1786,12 @@ export class ShareDO {
    * an anonymous `session=` for an unknown id costs one storage read. A
    * share marked under an older shape (a slot that did not exist yet) is
    * rebuilt exactly once. */
-  async indexFor(sid, live) {
+  async indexFor(sid, live, stats) {
     if (live) return (await sessionIndex(this.state.storage, live, sid, this.idxCache)).tuples
     const list = await this.state.storage.get(indexKey(sid))
     const built = await this.state.storage.get(INDEX_BUILT)
     if (built === INDEX_SCHEMA) return list ?? []
+    if (stats) stats.rebuilt++
     const fresh = await this.buildIndexChunked(sid)
     await this.state.storage.put(INDEX_BUILT, INDEX_SCHEMA)
     return fresh
@@ -1820,8 +1822,9 @@ export class ShareDO {
    * page runs toward newer messages (the gap a seek jumped over).
    * Bodies are fetched per page in bounded key batches. A body its
    * locator names but a concurrent seal has already moved is re-read
-   * once against the new content row, never dropped silently. */
-  async messagePage(meta, live, sid, cursor, forward = false, budget = pageBudget()) {
+   * once against the new content row, never dropped silently. `stats`
+   * (optional) counts what the page read, for the answer's Server-Timing. */
+  async messagePage(meta, live, sid, cursor, forward = false, budget = pageBudget(), stats) {
     let list
     if (live) {
       // the page is cut from ONE hot-row snapshot; a seal that moves a
@@ -1830,12 +1833,17 @@ export class ShareDO {
       // and total together, so the next page neither skips nor repeats a
       // row)
       let last = { items: [], cursor: null, total: 0 }
+      let before
       for (let attempt = 0; attempt < 3; attempt++) {
+        // a retry repeats the reads of the attempt before it: the answer
+        // counts its last attempt only
+        if (stats && before) Object.assign(stats, before)
         const idx = await sessionIndex(this.state.storage, live, sid, this.idxCache)
         list = idx.tuples
         const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
         if (!page) return { items: [], cursor: null, total: list.length }
-        const got = await bodiesFor(this.state.storage, live, sid, page.tuples, idx)
+        if (stats) before = { rows: stats.rows, old: stats.old, bytes: stats.bytes, window: stats.window }
+        const got = await bodiesFor(this.state.storage, live, sid, page.tuples, idx, stats)
         last = { items: redactItems(got.items, meta.private), cursor: page.cursor, total: list.length }
         if (!got.missing) return last
         const fresh = await this.state.storage.get("live")
@@ -1847,13 +1855,15 @@ export class ShareDO {
       return last
     }
     // an older layout: the bodies are the per-message rows the index names
-    list = await this.indexFor(sid)
+    // (an index still to be built is a whole-share scan: counted)
+    list = await this.indexFor(sid, undefined, stats)
     const page = forward ? pageAfter(list, cursor, budget) : pageBefore(list, cursor, budget)
     if (!page) return { items: [], cursor: null, total: list.length }
     const items = []
     const keys = pageKeys(page.tuples)
     for (let i = 0; i < keys.length; i += 128) {
       const batch = keys.slice(i, i + 128)
+      if (stats) stats.keys += batch.length
       const rows = await this.state.storage.get(batch)
       for (const k of batch) {
         const v = rows.get(k)
@@ -2321,7 +2331,7 @@ export class ShareDO {
       }
       // one transaction for the whole read (see readTransaction): the
       // answer is serialized outside it, so the lock covers the reads only
-      const [code, out] = await this.readTransaction(async () => {
+      const [code, out, reads] = await this.readTransaction(async () => {
         const { meta, live } = await this.load()
         if (!meta) return [404, { data: [], status: "gone", rev: 0 }]
         if (meta.auth && !(await this.validToken(token))) {
@@ -2354,9 +2364,15 @@ export class ShareDO {
         // viewer asks for `first` on a session's first page and `chunk`
         // while scrolling; bulk readers (search, copy, export) send nothing
         const budget = pageBudget(url.searchParams.get("budget"))
+        // what the answer had to load, on the wire as Server-Timing: the
+        // object's clock does not advance while it executes, so a slow
+        // page can only be explained by its reads. A row from before the
+        // block format deserializes every item in it to answer for a few
+        const stats = { rows: 0, old: 0, bytes: 0, window: 0, layout: live ? "content" : "legacy", keys: 0, rebuilt: 0 }
+        const boot = { skeleton: 0, sessions: 0, tuples: 0 }
         const body = at !== null && Number.isFinite(at)
-          ? await this.messagePage(meta, live, sid, Math.max(1, Math.min(at, (await this.indexFor(sid, live))?.length ?? 1)), false, budget)
-          : await this.messagePage(meta, live, sid, Number.isFinite(cursor) ? cursor : null, forward, budget)
+          ? await this.messagePage(meta, live, sid, Math.max(1, Math.min(at, (await this.indexFor(sid, live, stats))?.length ?? 1)), false, budget, stats)
+          : await this.messagePage(meta, live, sid, Number.isFinite(cursor) ? cursor : null, forward, budget, stats)
         const payload = {
           v: 2,
           data: body.items,
@@ -2374,10 +2390,11 @@ export class ShareDO {
           // "never fetched" viewer-side and fetches its own index with its
           // first page)
           const skeleton = await this.skeletonItems(meta)
+          boot.skeleton = skeleton.length
           const indexes = {}
           let tuples = 0
           if (sid && !unsafeId(sid)) {
-            indexes[sid] = (await this.indexFor(sid, live)) ?? []
+            indexes[sid] = (await this.indexFor(sid, live, stats)) ?? []
             tuples += indexes[sid].length
           }
           // the BOOT frame (no session named) carries every session's
@@ -2389,16 +2406,20 @@ export class ShareDO {
             for (const it of skeleton) {
               const s = it.type === "session" ? (it.data?.id ?? "") : ""
               if (!s || Object.hasOwn(indexes, s)) continue
-              const list = unsafeId(s) ? [] : (await this.indexFor(s, live)) ?? []
+              const list = unsafeId(s) ? [] : (await this.indexFor(s, live, stats)) ?? []
               indexes[s] = list
               tuples += list.length
               if (tuples > INDEX_TUPLE_CAP) break
             }
           }
+          boot.sessions = Object.keys(indexes).length
+          boot.tuples = tuples
           payload.index = { skeleton, messages: indexes }
           if (meta.auth) payload.private = meta.private ?? {}
         }
-        return [200, { page: payload }]
+        const described = [`page;desc="layout=${stats.layout} frozenRows=${stats.rows} oldRows=${stats.old} readKB=${Math.round(stats.bytes / 1024)} windowBodies=${stats.window} keyRows=${stats.keys} indexRebuilt=${stats.rebuilt}"`]
+        if (payload.index) described.push(`boot;desc="skeleton=${boot.skeleton} sessions=${boot.sessions} tuples=${boot.tuples}"`)
+        return [200, { page: payload }, described.join(", ")]
       }
       // Unpaged callers get the whole share in one response, as before. A
       // share past the single-response ceiling cannot be rendered that way
@@ -2413,7 +2434,11 @@ export class ShareDO {
       })
       // the keys are checked only on a 200: a refusal's own body has
       // fields of its own (the 413 says `paged: true`)
-      if (code === 200 && out?.page) return new Response(JSON.stringify(out.page), { status: 200, headers: { "content-type": "application/json" } })
+      if (code === 200 && out?.page) {
+        const headers = { "content-type": "application/json", "cache-control": "no-store" }
+        if (reads) headers["server-timing"] = reads
+        return new Response(JSON.stringify(out.page), { status: 200, headers })
+      }
       if (code === 200 && out?.whole) {
         const { items, meta } = out.whole
         const title = meta.title ? `"title":${JSON.stringify(meta.title)},` : ""
