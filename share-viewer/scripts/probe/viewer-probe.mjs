@@ -18,7 +18,9 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { buildFixture, ROOT as FIXTURE_ROOT } from "./fixture.mjs"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const dist = path.resolve(here, "../../dist")
+// the built viewer under test; PROBE_DIST points the battery at another
+// build (an A/B against an older one)
+const dist = path.resolve(process.env.PROBE_DIST ?? path.join(here, "../../dist"))
 const SHARE = "aaaaaaaabbbbbbbbccccccccdddddddd"
 // prompts in the fixture's root session, in time order (the nav lists them
 // so): their count is what the nav must list, their place is where a click lands
@@ -235,6 +237,70 @@ check("boot", async () => {
   ok("boot", firsts.length === 1, "the first page is fetched exactly once", `${firsts.length}x`)
   ok("boot", /earlier messages/.test(await banner()), "banner names the unloaded count", await banner())
   ok("boot", g.st + g.ch >= g.sh - 4, "opens at the end", `st=${g.st} sh=${g.sh}`)
+  // the first paint mounts the rows on screen; the render window (about a
+  // screen and a half of reserve per edge) opens in the frame after
+  await sleep(1500)
+  const off = js(`[...document.querySelectorAll('[data-row-key]')].filter((r) => { const b = r.getBoundingClientRect(); return b.bottom < 0 || b.top > innerHeight }).length`)
+  ok("boot", off >= 6, "the render window is mounted beyond the screen once the first paint is over", `${off} rows off screen`)
+})
+
+// A share created but not yet synced into sits at rev 0, the same number a
+// fresh page holds. Its first page must still be adopted: read as
+// "unchanged", the page waited forever.
+check("boot-rev0", async () => {
+  await resetRig(NOWS)
+  await rigPost(NOWS, "/__rev?n=0")
+  await freshPage()
+  await open(base(NOWS))
+  const g = await geom()
+  ok("boot-rev0", g && g.n > 3, "a share at rev 0 renders its first page", `${g?.n} rows`)
+}, [NOWS])
+
+// While the bundle is still on its way, a share page shows the viewer's
+// waiting screen from the document itself (index.html): not a blank page.
+// It comes with the theme the reader forced and a deployment's brand, and
+// the viewer removes that copy once its own screen has rendered.
+check("bootscreen", async () => {
+  const screen = `(() => { const b = document.getElementById('osh-boot'); if (!b) return null; const s = getComputedStyle(b); const d = document.documentElement.dataset; const img = b.querySelector('img'); return { display: s.display, bg: s.backgroundColor, words: [...b.querySelectorAll('p')].map((x) => x.textContent.trim()).join('|'), mark: !!b.querySelector('svg[data-component="logo-mark"]'), logo: img ? img.getAttribute('src') : null, theme: d.oshTheme ?? null, scheme: d.colorScheme ?? null, ln: d.ln ?? null, app: document.getElementById('root').childElementCount } })()`
+  // the share page with the bundle held back; the settings cookie is set
+  // first from a page of the same origin (the rig's /__state: JSON, no
+  // script, and nothing the rig's log counts)
+  const show = async () => {
+    await freshPage()
+    ab(["open", `${base(LIVE)}/__state`])
+    await waitFor(() => js("location.pathname") === "/__state", 10_000, 150)
+    js(`document.cookie = ${JSON.stringify(`osh_settings=${encodeURIComponent(JSON.stringify({ theme: "nord" }))}; Path=/; Max-Age=3600; SameSite=Lax`)}; 1`)
+    // not `open`: that waits for the load, and the load is what is held
+    js(`location.href = ${JSON.stringify(`${base(LIVE)}/s/${SHARE}`)}; 1`)
+    return waitFor(() => js(screen), 8000, 100)
+  }
+  await resetRig(LIVE)
+  await fetch(`http://127.0.0.1:${LIVE}/__holdjs?ms=4000`)
+  const early = await show()
+  const rows = await waitFor(() => rowsNow() > 3, 25_000)
+  await sleep(500)
+  const firsts = (await rigLog(LIVE)).filter((l) => /budget=first/.test(l.q) && !/session=/.test(l.q))
+  // resource timing: the first page was asked for while the bundle was held
+  const order = js(`(() => { const all = performance.getEntriesByType('resource'); const page = all.find((e) => /\\/data\\?/.test(e.name)); const bundle = all.find((e) => /\\/assets\\/index-.*\\.js$/.test(e.name)); return page && bundle ? { pageAt: Math.round(page.startTime), bundleAt: Math.round(bundle.responseEnd) } : null })()`)
+  // the document asked for the brand and the viewer took that request over
+  const brands = (await rigLog(LIVE)).filter((l) => l.q === "/branding").length
+  ok("bootscreen", !!early && early.display === "flex" && early.mark && /^waiting\|openshare/.test(early.words), "the document shows the waiting screen while the bundle is on its way", JSON.stringify(early))
+  ok("bootscreen", !!early && early.app === 0 && !!early.bg && early.bg !== "rgba(0, 0, 0, 0)", "on the page's background, before the viewer has rendered anything", JSON.stringify(early))
+  ok("bootscreen", !!early && early.theme === "nord" && early.scheme === "dark" && early.ln === "dark", "in the theme the reader forced (nord is a dark premade)", JSON.stringify(early))
+  ok("bootscreen", !!order && order.pageAt < order.bundleAt && firsts.length === 1, "the first page was asked for by the document and taken over, once", JSON.stringify({ ...order, firsts: firsts.length }))
+  ok("bootscreen", brands === 1, "the brand was asked for once", `${brands}x`)
+  const after = js(`(() => ({ boot: !!document.getElementById('osh-boot'), wait: document.documentElement.dataset.oshWait ?? null, root: document.getElementById('root').childElementCount }))()`)
+  ok("bootscreen", !!rows && after.boot === false && after.wait === null && after.root > 0, "the viewer removes it once its own screen has rendered", JSON.stringify(after))
+  // a branded deployment: its logo and name dress the screen as soon as
+  // /branding answers
+  await fetch(`http://127.0.0.1:${LIVE}/__brand?name=Acme&logo=/branding/acme.svg`)
+  await show()
+  const branded = await waitFor(() => { const s = js(screen); return s && s.logo ? s : null }, 8000, 100)
+  ok("bootscreen", !!branded && branded.logo === "/branding/acme.svg" && !branded.mark && /^waiting\|Acme — shared agent sessions, self-hosted$/.test(branded.words), "a deployment's brand is on it before the bundle", JSON.stringify(branded))
+  await waitFor(() => rowsNow() > 3, 25_000)
+  await forgetOrigin()
+  await fetch(`http://127.0.0.1:${LIVE}/__brand`)
+  await fetch(`http://127.0.0.1:${LIVE}/__holdjs?ms=0`)
 })
 
 // A nav click to a LOADED turn lands on its prompt and stays there.
@@ -554,6 +620,32 @@ check("catchup-live", async () => {
   const clicked = !!js(`(() => { const b = ${refreshBtn}; if (!b) return false; b.click(); return true })()`)
   const gone = await waitFor(async () => (await navCount()) === TURNS, 6000, 200)
   ok("catchup-live", clicked && !!gone, "the refresh button catches up", `${await navCount()}`)
+  // a pause bumps no rev: with no socket the page never hears the
+  // status-only frame, and a catch-up at the SAME rev must still show it
+  await rigPost(NOWS, "/__status?s=paused")
+  js(`(() => { const b = ${refreshBtn}; if (b) b.click(); return 1 })()`)
+  const paused = await waitFor(async () => /paused/.test(await status()), 6000, 200)
+  ok("catchup-live", !!paused, "a catch-up at an unchanged rev shows a status that moved", await status())
+  // a title moves no rev either: set, then cleared (the answer stops
+  // naming it), both reach the page through a catch-up at the same rev.
+  // The page's title block is what shows it (the browser tab's own title
+  // is written once per load)
+  const namesIt = () => js(`/Renamed share/.test(document.body.innerText || '')`)
+  const clickRefresh = () => js(`(() => { const b = ${refreshBtn}; if (b) b.click(); return 1 })()`)
+  await rigPost(NOWS, "/__title?text=Renamed share")
+  clickRefresh()
+  const renamed = await waitFor(async () => (await namesIt()) === true, 6000, 200)
+  ok("catchup-live", !!renamed, "a title set without a rev bump is shown after a catch-up")
+  await rigPost(NOWS, "/__title")
+  clickRefresh()
+  const cleared = await waitFor(async () => (await namesIt()) === false, 6000, 200)
+  ok("catchup-live", !!cleared, "a title cleared without a rev bump is cleared after a catch-up")
+  // an answer that is not an envelope is a failed catch-up, never a
+  // state: a 500 `{error}` used to stamp rev 0 and "live" over the page
+  await rigPost(NOWS, "/__faildata?n=1")
+  clickRefresh()
+  await sleep(700)
+  ok("catchup-live", /paused/.test(await status()), "a failed catch-up leaves the page's state alone", await status())
 }, [NOWS])
 
 // Live hints: ephemeral frames extend the persisted rev without a write.
@@ -1355,7 +1447,7 @@ check("attachments", async () => {
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "turnfooter", "turnstraddle", "footer", "attachments"]
+const order = ["boot", "boot-rev0", "bootscreen", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "turnfooter", "turnstraddle", "footer", "attachments"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

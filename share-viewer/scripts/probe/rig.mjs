@@ -9,7 +9,8 @@
 // PROBE_TURNS, PROBE_BIG_THINKING, PROBE_BIG_CHILD (fixture shape).
 //
 // Control routes (probe only): /__reset, /__state, /__log, /__append,
-// /__close, /__tombstone, /__status, /__latency.
+// /__close, /__tombstone, /__status, /__latency, /__holdjs (the bundle
+// answers late by ?ms, so a check can see what the document shows alone).
 import http from "node:http"
 import os from "node:os"
 import { createHash } from "node:crypto"
@@ -37,7 +38,7 @@ function fresh() {
     bigThinkingTurn: Number(process.env.PROBE_BIG_THINKING) || undefined,
     bigChildTurn: process.env.PROBE_BIG_CHILD === "none" ? -1 : Number(process.env.PROBE_BIG_CHILD) || undefined,
   })
-  const st = { items: [], byId: new Map(), indexes: {}, skeleton: [], rev: 1, live: 0, log: [], delay: Number(process.env.PROBE_DELAY_MS) || 0, status: process.env.PROBE_STATUS || "live", touched: [] }
+  const st = { items: [], byId: new Map(), indexes: {}, skeleton: [], rev: 1, live: 0, log: [], delay: Number(process.env.PROBE_DELAY_MS) || 0, status: process.env.PROBE_STATUS || "live", touched: [], brand: {}, title: undefined, failData: 0 }
   for (const it of fx.items) put(st, it)
   indexFinish(st.indexes)
   st.skeleton = st.items.filter((it) => it.type !== "message")
@@ -120,8 +121,9 @@ function bootFrame(query) {
   }
 }
 function deltaFrame(since, key = "items") {
-  if (since != null && Number(since) >= st.rev) return { op: "frame", [key]: [], status: st.status, rev: st.rev }
-  return { op: "frame", kind: "delta", [key]: st.touched ?? [], status: st.status, rev: st.rev }
+  const title = st.title ? { title: st.title } : {}
+  if (since != null && Number(since) >= st.rev) return { op: "frame", [key]: [], status: st.status, rev: st.rev, ...title }
+  return { op: "frame", kind: "delta", [key]: st.touched ?? [], status: st.status, rev: st.rev, ...title }
 }
 function pagedBody(query) {
   const sid = query.get("session") || ROOT
@@ -142,9 +144,11 @@ function pagedBody(query) {
   const first = cursor == null
   return envelope(page, sid, first, isRoot)
   function envelope(page, sid, withIndex, all = false) {
-    if (!page) return { v: 2, status: st.status, rev: st.rev, ...(withIndex ? { index: { skeleton: st.skeleton, messages: all ? Object.fromEntries(Object.entries(st.indexes).map(([s, l]) => [s, l.slice(0, INDEX_TUPLE_CAP)])) : { [sid]: [] } } } : {}), data: [], cursor: null, total: list.length }
+    // the title rides an answer only while one is set, as on both backends
+    const title = st.title ? { title: st.title } : {}
+    if (!page) return { v: 2, status: st.status, rev: st.rev, ...title, ...(withIndex ? { index: { skeleton: st.skeleton, messages: all ? Object.fromEntries(Object.entries(st.indexes).map(([s, l]) => [s, l.slice(0, INDEX_TUPLE_CAP)])) : { [sid]: [] } } } : {}), data: [], cursor: null, total: list.length }
     const data = page.tuples.map((t) => st.byId.get(t[0])).filter(Boolean)
-    const out = { v: 2, status: st.status, rev: st.rev, data, cursor: page.cursor, total: list.length }
+    const out = { v: 2, status: st.status, rev: st.rev, ...title, data, cursor: page.cursor, total: list.length }
     if (withIndex) {
       out.index = { skeleton: st.skeleton, messages: {} }
       if (all) out.index.messages = cappedIndexes(st.indexes)
@@ -180,7 +184,12 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname
   const api = p.match(/^\/api\/share\/([0-9a-f]+)\/(data|meta|auth|snapshot)$/)
   try {
-    if (p === "/branding") return json(res, 200, {})
+    // a deployment's brand: `{}` unless /__brand set one (logged: a load
+    // asks for it once)
+    if (p === "/branding") {
+      st.log.push({ t: Date.now(), q: "/branding" })
+      return json(res, 200, st.brand ?? {})
+    }
     // one stored payload, as the backends serve it (tools/attachment-type.mjs)
     const att = p.match(/^\/api\/share\/[0-9a-f]+\/attachment\/([0-9a-f]{64})$/)
     if (att) {
@@ -193,9 +202,14 @@ const server = http.createServer(async (req, res) => {
     if (api && api[2] === "data") {
       st.log.push({ t: Date.now(), q: url.search })
       if (st.delay) await sleep(st.delay)
+      // the next n reads fail the way a backend does (a 500 with `{error}`)
+      if (st.failData > 0) {
+        st.failData--
+        return json(res, 500, { error: "internal" })
+      }
       if (url.searchParams.get("paged")) return json(res, 200, pagedBody(url.searchParams))
       if (url.searchParams.get("since") != null) return json(res, 200, deltaFrame(url.searchParams.get("since"), "data"))
-      return json(res, 200, { v: 2, status: st.status, rev: st.rev, title: "viewer probe fixture", items: st.items })
+      return json(res, 200, { v: 2, status: st.status, rev: st.rev, title: st.title ?? "viewer probe fixture", items: st.items })
     }
     if (api && api[2] === "meta") return json(res, 200, { id: SHARE, status: st.status, rev: st.rev, title: "viewer probe fixture", items: st.items.length })
     if (p === "/__reset") {
@@ -213,6 +227,30 @@ const server = http.createServer(async (req, res) => {
     if (p === "/__latency") {
       st.delay = Number(url.searchParams.get("ms")) || 0
       return json(res, 200, { ok: true, delay: st.delay })
+    }
+    if (p === "/__brand") {
+      st.brand = { ...(url.searchParams.has("name") ? { name: url.searchParams.get("name") } : {}), ...(url.searchParams.has("logo") ? { logoUrl: url.searchParams.get("logo") } : {}) }
+      return json(res, 200, { ok: true, brand: st.brand })
+    }
+    // the owner's sticky title: set while `text` is given, cleared without
+    // it. No rev moves, as on the backends
+    if (p === "/__title") {
+      st.title = url.searchParams.get("text") || undefined
+      return json(res, 200, { ok: true, title: st.title ?? null })
+    }
+    if (p === "/__faildata") {
+      st.failData = Number(url.searchParams.get("n")) || 1
+      return json(res, 200, { ok: true, failData: st.failData })
+    }
+    // the share's rev, set by hand: 0 is a share created but not yet
+    // synced into
+    if (p === "/__rev") {
+      st.rev = Math.max(0, Number(url.searchParams.get("n")) || 0)
+      return json(res, 200, { ok: true, rev: st.rev })
+    }
+    if (p === "/__holdjs") {
+      st.holdJs = Number(url.searchParams.get("ms")) || 0
+      return json(res, 200, { ok: true, holdJs: st.holdJs })
     }
     if (p === "/__append") {
       const sid = url.searchParams.get("session") || ROOT
@@ -272,6 +310,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, bytes: body.length })
     }
     if (p.startsWith("/s/")) return serveStatic(res, "/index.html")
+    // the bundle held back for a while: what the document shows on its own
+    if (st.holdJs && /\/assets\/index-[^/]+\.js$/.test(p)) await sleep(st.holdJs)
     if (p === "/" || p === "/index.html" || p.startsWith("/assets/") || p.startsWith("/branding/")) return serveStatic(res, p)
     return serveStatic(res, p)
   } catch (e) {
