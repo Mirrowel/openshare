@@ -54,13 +54,19 @@ for (const file of files) {
   try {
     // no redirects followed: a login page in the asset's place would be
     // cached as the asset
-    const res = await fetch(base + file, { signal: AbortSignal.timeout(60_000), redirect: "manual" })
-    const type = res.headers.get("content-type") ?? ""
-    const bytes = (await res.arrayBuffer()).byteLength
-    // warmed only when the edge answered with the file itself
-    const good = res.ok && type.includes(file.endsWith(".css") ? "text/css" : "javascript")
+    let res, type, bytes, good, tries = 0
+    do {
+      if (tries) await new Promise((r) => setTimeout(r, 1500))
+      res = await fetch(base + file, { signal: AbortSignal.timeout(60_000), redirect: "manual" })
+      type = res.headers.get("content-type") ?? ""
+      bytes = (await res.arrayBuffer()).byteLength
+      // warmed only when the edge answered with the file itself. An asset
+      // uploaded a moment ago can still answer as the page at an edge
+      // that has not heard of it: ask again
+      good = res.ok && type.includes(file.endsWith(".css") ? "text/css" : "javascript")
+    } while (!good && res.ok && type.includes("text/html") && ++tries < 4)
     if (!good) missed++
-    report(`${file} ${res.status} ${res.headers.get("cf-cache-status") ?? "-"} ${(bytes / 1024).toFixed(0)} KB ${Date.now() - started} ms${good ? "" : ` NOT warmed (${type || "no content type"})`}`)
+    report(`${file} ${res.status} ${res.headers.get("cf-cache-status") ?? "-"} ${(bytes / 1024).toFixed(0)} KB ${Date.now() - started} ms${good ? "" : ` NOT warmed (${type || "no content type"})`}${tries ? ` after ${tries + 1} tries` : ""}`)
   } catch (e) {
     missed++
     report(`${file} NOT warmed: ${String(e?.cause?.code ?? e?.message ?? e)}`)
