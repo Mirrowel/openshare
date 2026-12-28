@@ -108,6 +108,10 @@ export type ShareData = {
   tools: { [sessionID: string]: ToolsItem[] }
   provider: ProviderCatalog
   status: string
+  /** The share's working set as the server stated it: `{sessionID: 1}`
+   *  for every session the plugin's host reports working, `{}` when none
+   *  does. Absent where the server never stated one. */
+  busy?: Record<string, 1>
 }
 
 export type SubSession = {
@@ -334,14 +338,19 @@ export function sessionStatus(shareStatus: string): SessionStatus {
   return shareStatus === "live" ? { type: "busy" } : { type: "idle" }
 }
 
-/** Per-session status: the ROOT follows the share; a child session is
- * busy only while the share is live AND its own last assistant message
- * is incomplete (genuinely mid-run). The share status never fans out to
- * children — a live root said nothing about a subagent that finished
- * hours ago, and every card on an interrupted share span forever. */
+/** Per-session status. While the server states the share's working set
+ * (`ShareData.busy`, what the plugin's host reports) it is exact and the
+ * only source: the root works between two replies of one turn too, when
+ * its last message is closed. Without it: the ROOT follows the share; a
+ * child session is busy only while the share is live AND its own last
+ * assistant message is incomplete (genuinely mid-run). The share status
+ * never fans out to children — a live root said nothing about a subagent
+ * that finished hours ago, and every card on an interrupted share span
+ * forever. */
 export function sessionStatusFor(shareStatus: string, data: ShareData, sid: string): SessionStatus {
-  if (sid === data.sessionID) return sessionStatus(shareStatus)
   if (shareStatus !== "live") return { type: "idle" }
+  if (data.busy) return data.busy[sid] === 1 ? { type: "busy" } : { type: "idle" }
+  if (sid === data.sessionID) return sessionStatus(shareStatus)
   // the SORTED view: a raw store list is only sorted when placeholders
   // were added, and a child whose older page merged after its newest one
   // has an old message last in raw order

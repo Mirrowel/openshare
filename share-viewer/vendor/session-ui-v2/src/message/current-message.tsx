@@ -52,6 +52,22 @@ export function SessionUserMessage(props: {
   )
 }
 
+// openshare fork: the context group's streaming rule (session-timeline-row.tsx)
+// for a thought that is not grouped with tools: the message is an unfinished
+// reply, the thought is its last content and unfinished itself, and the
+// session works. Upstream passed `streaming={false}` here, so a lone thought
+// never showed the live line under "Thinking". The session's state is asked
+// through the viewer's bridge (share-viewer src/working-known.ts: the page
+// shows one timeline at a time); where no bridge answers, the message alone
+// decides
+const oshThoughtStreaming = (message: SessionMessageAssistant, content: SessionMessageAssistant["content"][number]) =>
+  message.time.completed === undefined &&
+  !message.error &&
+  !message.retry &&
+  message.content.at(-1) === content &&
+  content.type === "reasoning" &&
+  content.time?.completed === undefined &&
+  ((globalThis as { __oshSessionBusy?: () => boolean }).__oshSessionBusy?.() ?? true)
 export function SessionAssistantContent(props: {
   message: SessionMessageAssistant
   content: SessionMessageAssistant["content"][number]
@@ -86,7 +102,7 @@ export function SessionAssistantContent(props: {
           <AssistantReasoningContent
             id={props.contentID}
             content={content()}
-            streaming={false}
+            streaming={oshThoughtStreaming(props.message, content())}
             defaultOpen={props.reasoningDefaultOpen}
             open={props.toolOpen}
             onOpenChange={props.onToolOpenChange}

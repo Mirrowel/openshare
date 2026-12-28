@@ -38,7 +38,7 @@ function fresh() {
     bigThinkingTurn: Number(process.env.PROBE_BIG_THINKING) || undefined,
     bigChildTurn: process.env.PROBE_BIG_CHILD === "none" ? -1 : Number(process.env.PROBE_BIG_CHILD) || undefined,
   })
-  const st = { items: [], byId: new Map(), indexes: {}, skeleton: [], rev: 1, live: 0, log: [], delay: Number(process.env.PROBE_DELAY_MS) || 0, status: process.env.PROBE_STATUS || "live", touched: [], brand: {}, title: undefined, failData: 0 }
+  const st = { items: [], byId: new Map(), indexes: {}, skeleton: [], rev: 1, live: 0, log: [], delay: Number(process.env.PROBE_DELAY_MS) || 0, status: process.env.PROBE_STATUS || "live", touched: [], brand: {}, title: undefined, failData: 0, busy: null }
   for (const it of fx.items) put(st, it)
   indexFinish(st.indexes)
   st.skeleton = st.items.filter((it) => it.type !== "message")
@@ -65,6 +65,9 @@ function drop(st, id) {
 
 let { st, fx } = fresh()
 const sockets = new Set()
+// the share's working set rides every envelope once the rig states one,
+// as on both backends; null = a server or share from before the fact
+const busyField = () => (st.busy ? { busy: st.busy } : {})
 
 function frame(data) {
   const payload = Buffer.from(JSON.stringify(data))
@@ -113,6 +116,7 @@ function bootFrame(query) {
     v: 2,
     status: st.status,
     rev: st.rev,
+    ...busyField(),
     title: "viewer probe fixture",
     index: { skeleton: st.skeleton, messages },
     items: tuples.map((t) => st.byId.get(t[0])).filter(Boolean),
@@ -122,8 +126,8 @@ function bootFrame(query) {
 }
 function deltaFrame(since, key = "items") {
   const title = st.title ? { title: st.title } : {}
-  if (since != null && Number(since) >= st.rev) return { op: "frame", [key]: [], status: st.status, rev: st.rev, ...title }
-  return { op: "frame", kind: "delta", [key]: st.touched ?? [], status: st.status, rev: st.rev, ...title }
+  if (since != null && Number(since) >= st.rev) return { op: "frame", [key]: [], status: st.status, rev: st.rev, ...title, ...busyField() }
+  return { op: "frame", kind: "delta", [key]: st.touched ?? [], status: st.status, rev: st.rev, ...title, ...busyField() }
 }
 function pagedBody(query) {
   const sid = query.get("session") || ROOT
@@ -146,9 +150,9 @@ function pagedBody(query) {
   function envelope(page, sid, withIndex, all = false) {
     // the title rides an answer only while one is set, as on both backends
     const title = st.title ? { title: st.title } : {}
-    if (!page) return { v: 2, status: st.status, rev: st.rev, ...title, ...(withIndex ? { index: { skeleton: st.skeleton, messages: all ? Object.fromEntries(Object.entries(st.indexes).map(([s, l]) => [s, l.slice(0, INDEX_TUPLE_CAP)])) : { [sid]: [] } } } : {}), data: [], cursor: null, total: list.length }
+    if (!page) return { v: 2, status: st.status, rev: st.rev, ...title, ...busyField(), ...(withIndex ? { index: { skeleton: st.skeleton, messages: all ? Object.fromEntries(Object.entries(st.indexes).map(([s, l]) => [s, l.slice(0, INDEX_TUPLE_CAP)])) : { [sid]: [] } } } : {}), data: [], cursor: null, total: list.length }
     const data = page.tuples.map((t) => st.byId.get(t[0])).filter(Boolean)
-    const out = { v: 2, status: st.status, rev: st.rev, ...title, data, cursor: page.cursor, total: list.length }
+    const out = { v: 2, status: st.status, rev: st.rev, ...title, ...busyField(), data, cursor: page.cursor, total: list.length }
     if (withIndex) {
       out.index = { skeleton: st.skeleton, messages: {} }
       if (all) out.index.messages = cappedIndexes(st.indexes)
@@ -209,7 +213,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (url.searchParams.get("paged")) return json(res, 200, pagedBody(url.searchParams))
       if (url.searchParams.get("since") != null) return json(res, 200, deltaFrame(url.searchParams.get("since"), "data"))
-      return json(res, 200, { v: 2, status: st.status, rev: st.rev, title: st.title ?? "viewer probe fixture", items: st.items })
+      return json(res, 200, { v: 2, status: st.status, rev: st.rev, ...busyField(), title: st.title ?? "viewer probe fixture", items: st.items })
     }
     if (api && api[2] === "meta") return json(res, 200, { id: SHARE, status: st.status, rev: st.rev, title: "viewer probe fixture", items: st.items.length })
     if (p === "/__reset") {
@@ -223,6 +227,16 @@ const server = http.createServer(async (req, res) => {
       st.status = url.searchParams.get("s") || "live"
       push()
       return json(res, 200, { ok: true, status: st.status })
+    }
+    // the share's working set: `sids` is a comma-separated list of the
+    // sessions the plugin's host reports working; none or empty = none
+    // working. Pushed to open sockets without a rev bump, as a plugin's
+    // status-only frame rides
+    if (p === "/__busy") {
+      const sids = (url.searchParams.get("sids") || "").split(",").filter(Boolean)
+      st.busy = Object.fromEntries(sids.map((s) => [s, 1]))
+      push()
+      return json(res, 200, { ok: true, busy: st.busy })
     }
     if (p === "/__latency") {
       st.delay = Number(url.searchParams.get("ms")) || 0
@@ -259,7 +273,12 @@ const server = http.createServer(async (req, res) => {
       const base = 10_000_000 + n * 10
       const text = url.searchParams.get("text") || `Live update ${n}: ${filler(() => 0.5, Number(url.searchParams.get("bytes")) || 200)}`
       // stamp=1: the reply carries a request stamp; open=1: it is still running
-      const reply = { id: `msg_live_${n}`, type: "assistant", modelID: "md_probe", time: { created: base }, content: [{ type: "text", text }] }
+      // think=<text>: the reply opens with a reasoning part (a thought streaming)
+      // think=<text>: the reply opens with a reasoning part (a thought
+      // streaming); with think and no text the thought is the reply so far
+      const parts = url.searchParams.has("think") ? [{ type: "reasoning", text: url.searchParams.get("think") }] : []
+      if (!url.searchParams.has("think") || url.searchParams.has("text")) parts.push({ type: "text", text })
+      const reply = { id: `msg_live_${n}`, type: "assistant", modelID: "md_probe", time: { created: base }, content: parts }
       if (!url.searchParams.has("open")) reply.time.completed = base + 50
       if (url.searchParams.has("stamp")) reply.metadata = { openshare: { req: { prompt: "a1b2c3d4e5f6", tools: "f6e5d4c3b2a1", params: {} } } }
       const it = role === "user"
@@ -270,6 +289,19 @@ const server = http.createServer(async (req, res) => {
       st.rev++
       push()
       return json(res, 200, { ok: true, rev: st.rev, id: it.data.id })
+    }
+    // a streaming reply's thought grows: appends to the message's reasoning
+    // part and pushes the change (what a hint does live; here persisted)
+    if (p === "/__think") {
+      const it = st.byId.get(url.searchParams.get("id") || "")
+      const part = it?.data?.content?.find((c) => c.type === "reasoning")
+      if (!it || !part) return json(res, 404, { error: "unknown thought" })
+      part.text += url.searchParams.get("append") ?? ""
+      put(st, it)
+      st.touched = [it]
+      st.rev++
+      push()
+      return json(res, 200, { ok: true, rev: st.rev })
     }
     if (p === "/__close") {
       // a running message finishes: completion time set, pushed as a change
@@ -292,11 +324,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/__hint" && req.method === "POST") {
       // push a live hint (ephemeral frame, never stored) to every viewer
-      // socket: body { e: entries, rev?, hseq?, snapshot? }
+      // socket: body { e: entries, rev?, hseq?, snapshot?, busy? }
       const chunks = []
       for await (const c of req) chunks.push(c)
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")
-      const msg = { v: 2, op: "hint", rev: typeof body.rev === "number" ? body.rev : st.rev, hseq: body.hseq, e: body.e ?? [], ...(body.snapshot ? { snapshot: true } : {}) }
+      const msg = { v: 2, op: "hint", rev: typeof body.rev === "number" ? body.rev : st.rev, hseq: body.hseq, e: body.e ?? [], ...(body.snapshot ? { snapshot: true } : {}), ...(Array.isArray(body.busy) ? { busy: body.busy } : {}) }
       for (const s of sockets) try { s.write(frame(msg)) } catch {}
       return json(res, 200, { ok: true, sockets: sockets.size, rev: st.rev })
     }
@@ -353,6 +385,14 @@ server.on("upgrade", (req, socket) => {
         sockets.delete(socket)
         socket.end(Buffer.from([0x88, 0x00]))
         return
+      }
+      // a text frame from the viewer (masked, as every client frame is),
+      // kept with the request log: what the page told its socket
+      if (opcode === 1) {
+        const mask = buf.subarray(off, off + 4)
+        const payload = Buffer.from(buf.subarray(off + 4, total))
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3]
+        st.log.push({ t: Date.now(), q: "ws:" + payload.toString("utf8").slice(0, 80) })
       }
       buf = buf.subarray(total)
     }

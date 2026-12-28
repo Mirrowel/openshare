@@ -233,6 +233,7 @@ export function ConversationView(props: ViewProps) {
   const Transcript = (p: { focusID?: string }) => (
     <VirtualTimeline
       doc={(p.focusID ? pagedDocument() : document()) as any}
+      workingKnown={() => props.data.busy !== undefined}
       sessionKey={props.source.shareID + ":" + props.sessionID + (p.focusID ? ":focus:" + p.focusID : ":conversation")}
       reasoningMode={reasoningMode() as any}
       shellToolDefaultOpen={false}

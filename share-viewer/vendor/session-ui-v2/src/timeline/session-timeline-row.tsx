@@ -245,9 +245,13 @@ export function createSessionTimelineRowRenderer(input: {
   // openshare fork: a turn streams until its LAST message closes (completed,
   // errored or interrupted), not until the session idles: on a live share
   // the last turn stays the active, "working" one until the next prompt, so
-  // a turn that just finished or was interrupted would show no footer there
+  // a turn that just finished or was interrupted would show no footer there.
+  // Where the share states its working set (the plugin's host reported it;
+  // share-viewer src/working-known.ts) the session's state is exact and is
+  // the whole rule: it stays working between two replies of one turn
   const turnIsStreaming = (messageID: string) => {
     if (!workingTurn(messageID)) return false
+    if ((globalThis as { __oshWorkingKnown?: (sessionID: string) => boolean }).__oshWorkingKnown?.(input.sessionID())) return true
 
     const last = input.projection.assistantMessagesByParent().get(messageID)?.at(-1)
 

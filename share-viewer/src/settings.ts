@@ -41,6 +41,10 @@ export type OshSettings = {
   diffMode: "auto" | "split" | "unified"
   backgroundOn: boolean
   reasoningOpen: boolean
+  /** the live line under "Thinking" while a thought streams: the tail
+   *  of the thought (what the model is writing now; default), the last
+   *  markdown heading it wrote, or the heading above the tail */
+  thinkingLive: "tail" | "heading" | "both"
   centerContent: boolean
   toolInfo: boolean
   /** tools whose bodies auto-expand on render (checkbox list, cookie-
@@ -108,6 +112,7 @@ export const SETTINGS_DEFAULTS: OshSettings = {
   diffMode: "auto",
   backgroundOn: true,
   reasoningOpen: false,
+  thinkingLive: "tail",
   centerContent: false,
   toolInfo: true,
   autoExpand: [],
@@ -158,6 +163,7 @@ export function readSettings(): OshSettings {
         delete parsed.showRail
         if (!Array.isArray(parsed.autoExpand)) parsed.autoExpand = []
         if (parsed.subagentOpen !== "bottom" && parsed.subagentOpen !== "top") delete parsed.subagentOpen
+        if (parsed.thinkingLive !== "tail" && parsed.thinkingLive !== "heading" && parsed.thinkingLive !== "both") delete parsed.thinkingLive
         // fileOverflow migration: an explicit global scroll choice (from
         // before the per-tool split) seeds all three file tools; otherwise
         // the per-tool defaults (wrap) stand

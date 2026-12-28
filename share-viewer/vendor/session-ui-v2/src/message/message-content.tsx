@@ -1601,6 +1601,99 @@ export function AssistantReasoningContent(props: {
     }
   }, { defer: false }))
   const heading = createMemo(() => (props.streaming ? reasoningHeading(props.content.text) : ""))
+  // openshare fork: the live line under "Thinking" follows the reader's
+  // choice (the viewer setting `thinkingLive`, read through
+  // globalThis.__oshLivePref): the kit's last heading, the tail of the
+  // thought (what the model is writing now), or both. Plain prose rarely
+  // carries a heading, so a collapsed thought used to repeat one line
+  // for minutes while its hints streamed
+  const livePref = (name: string) => (globalThis as { __oshLivePref?: (name: string) => string | undefined }).__oshLivePref?.(name)
+  const liveMode = () => livePref("thinkingLive") ?? "tail"
+  const tail = createMemo(() => {
+    if (!props.streaming || liveMode() === "heading") return ""
+    const paragraphs = props.content.text.replace(/\r\n?/g, "\n").split(/\n{2,}/)
+    for (let i = paragraphs.length - 1; i >= 0; i--) {
+      const line = paragraphs[i]
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/[*_~]+/g, "")
+        .replace(/\s+/g, " ")
+        // a heading or a list bullet reads as its words (in "both" the line
+        // above the tail already names the heading)
+        .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s+)+/, "")
+        .trim()
+      if (line) return line.length > 180 ? "…" + line.slice(-180) : line
+    }
+    return ""
+  })
+  // openshare fork: an OPEN streaming thought keeps growing with what the
+  // model writes (the panel's height cache follows its body) and follows
+  // its own tail until the reader scrolls up, then follows again from the
+  // bottom (the body is a scroll container under its cap). Its content
+  // grows two ways: the paced markdown reveals what it already holds (a
+  // resize of its root) and every hint appends (a new text)
+  let followTail = true
+  let tailObserver: ResizeObserver | undefined
+  // which effect run owns the observer: one still waiting for the markdown
+  // root (a frame or two after the body mounts) stops when the panel
+  // closed, reopened or unmounted meanwhile
+  let tailRun = 0
+  const listenedBodies = new WeakSet<HTMLElement>()
+  createEffect(
+    on(keepAlive, (alive) => {
+      tailObserver?.disconnect()
+      tailObserver = undefined
+      tailRun++
+      if (!alive) return
+      const run = tailRun
+      const body = panelEl?.querySelector<HTMLElement>(".osh-think-body")
+      if (!body) return
+      followTail = true
+      if (!listenedBodies.has(body)) {
+        listenedBodies.add(body)
+        body.addEventListener("scroll", () => {
+          followTail = body.scrollHeight - body.scrollTop - body.clientHeight < 32
+        }, { passive: true })
+      }
+      let tries = 0
+      // the markdown root mounts with the body (an instant plain-text
+      // stand-in), but a frame may sit between the two
+      const attach = () => {
+        if (run !== tailRun) return
+        const inner = body.firstElementChild
+        if (!inner) {
+          if (++tries < 30) requestAnimationFrame(attach)
+          return
+        }
+        tailObserver = new ResizeObserver(() => {
+          // the open panel is sized by the height cached when it opened: a
+          // thought still streaming grows past that, so the cache follows
+          measureTarget()
+          if (props.streaming && followTail) body.scrollTop = body.scrollHeight
+        })
+        tailObserver.observe(inner)
+      }
+      attach()
+    }),
+  )
+  createEffect(
+    on(
+      () => props.content.text.length,
+      () => {
+        if (!props.streaming || !followTail) return
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            const body = panelEl?.querySelector<HTMLElement>(".osh-think-body")
+            if (body && followTail) body.scrollTop = body.scrollHeight
+          }),
+        )
+      },
+    ),
+  )
+  onCleanup(() => {
+    tailRun++
+    tailObserver?.disconnect()
+  })
 
   const duration = createMemo(() => {
     const time = props.content.time
@@ -1656,8 +1749,11 @@ export function AssistantReasoningContent(props: {
                   </Show>
                 }
               >
-                <span data-slot="basic-tool-tool-subtitle">
-                  <TextReveal text={heading()} />
+                <span data-slot="basic-tool-tool-subtitle" data-osh-think-live={liveMode()}>
+                  <Show when={liveMode() === "both" && !!heading() && heading() !== tail()}>
+                    <span data-osh-think-heading>{heading()}</span>
+                  </Show>
+                  <TextReveal text={liveMode() === "heading" ? heading() : tail()} />
                 </span>
               </Show>
             </div>

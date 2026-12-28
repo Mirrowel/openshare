@@ -72,6 +72,9 @@ export type Source = {
   ready: () => boolean
   status: () => string
   rev: () => number
+  /** The share's working set (see ShareData.busy); undefined where the
+   *  server never stated one */
+  working?: () => Record<string, 1> | undefined
   error: () => string | undefined
   needsAuth: () => boolean
   authState: () => { busy?: boolean; message?: string; retryAfterMs?: number }
@@ -332,6 +335,11 @@ export function useShareSource(): Source {
 function liveSource(ctx: any): Source {
   const { shareID, sub, items, status, rev, error, needsAuth, authState, brand, merge, replaceFull, replaceSkeleton, setNeedsAuth, setStatus, setRev, setError, setAuthState } = ctx
   const { setIndex, setCursors, setLoading, cursors, loading, index } = ctx
+  /** The share's working set as the server last stated it: the sessions
+   *  the plugin's host reports working. Undefined until an envelope said
+   *  so (a server or a share from before the fact): every rule then falls
+   *  back to what the messages themselves say. */
+  const [working, setWorking] = createSignal<Record<string, 1> | undefined>(undefined)
   let stopped = false
   let ws: WebSocket | undefined
   let wsRetryTimer: any
@@ -383,6 +391,7 @@ function liveSource(ctx: any): Source {
     if (titleKnown || typeof frame.title === "string") ctx.setShareTitle?.(frame.title)
     setRev(frame.rev ?? 0)
     setStatus(frame.status ?? "live")
+    if (frame.busy && typeof frame.busy === "object") setWorking({ ...(frame.busy as Record<string, 1>) })
   }
 
   /** A paged envelope (first frame or first poll), in the two passes of
@@ -688,6 +697,9 @@ function liveSource(ctx: any): Source {
         catchUpTimer = undefined
       }
       setLiveLost(false)
+      // a socket that opens in a hidden tab is no viewer (a new socket counts as watching)
+      watchOn = true
+      if (document.hidden) sendWatch()
     })
     ws.addEventListener("close", () => {
       // superseded sockets (the hint gap re-wire) stay dead
@@ -739,6 +751,14 @@ function liveSource(ctx: any): Source {
       return
     }
     if (seq !== undefined) lastHseq = seq
+    // the working set rides every hint: hints are never stored, so a
+    // watched viewer learns who is working the moment it changes (the
+    // stored set follows at the next sync)
+    if (Array.isArray(frame.busy)) {
+      const set: Record<string, 1> = {}
+      for (const id of frame.busy) if (typeof id === "string" && id) set[id] = 1
+      setWorking(set)
+    }
     const entries: any[] = Array.isArray(frame.e) ? frame.e : []
     if (!entries.length) return
     lastFrameAt = Date.now()
@@ -1044,10 +1064,24 @@ function liveSource(ctx: any): Source {
   }
 
   let lastFrameAt = 0
+  /** Tell the server whether this tab is on screen: a hidden tab is no
+   *  viewer to the plugin, which syncs a watched share at the live cadence
+   *  and an unwatched one sparsely. The socket stays (the page stays
+   *  current and is back at once). The server counts a viewer as on screen
+   *  until told otherwise, so a socket that opens in a hidden tab says so
+   *  at once, and every change of visibility after that. */
+  let watchOn = true
+  const sendWatch = () => {
+    const on = !document.hidden
+    if (on === watchOn || ws?.readyState !== WebSocket.OPEN) return
+    watchOn = on
+    try { ws.send(JSON.stringify({ op: "watch", on })) } catch {}
+  }
   catchUp()
     .finally(() => (booting = false))
     .then(wire)
   document.addEventListener("visibilitychange", () => {
+    sendWatch()
     if (document.hidden || stopped || needsAuth()) return
     // heal on user intent. No background watchdog: an always-on timer
     // would bill idle pages (completed shares legitimately never frame
@@ -1075,7 +1109,12 @@ function liveSource(ctx: any): Source {
   const all = ctx.all
   // memoized fold (see the local-source twin): one fold per change epoch
   // instead of one per call site per update
-  const dataMemo = createMemo(() => fold(all(), ctx.sessionID(), shareID, status(), ctx.priv?.(), index()))
+  const dataMemo = createMemo(() => {
+    const data = fold(all(), ctx.sessionID(), shareID, status(), ctx.priv?.(), index())
+    const set = working()
+    if (set) data.busy = set
+    return data
+  })
   const unloadedBySid = createMemo(() => {
     const out: Record<string, string[]> = {}
     const idx = index()
@@ -1101,6 +1140,7 @@ function liveSource(ctx: any): Source {
     needsAuth,
     authState,
     auth,
+    working,
     branding: brand,
     title: ctx.shareTitle,
     index: (sid: string) => index()?.[sid],

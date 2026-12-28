@@ -2567,3 +2567,23 @@ html[data-osh-preview-hover] .osh-out-grip::after {
   line-height: 18px;
   color: var(--text-weak);
 }
+
+/* Thinking while it streams: the live line under the label follows the
+   `thinkingLive` setting (the vendored panel writes the mode on the
+   subtitle). "both" stacks the last heading above the latest thought */
+[data-slot="basic-tool-tool-subtitle"][data-osh-think-live="both"] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+[data-slot="basic-tool-tool-subtitle"][data-osh-think-live="both"] > [data-osh-think-heading] {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.72rem;
+  line-height: 16px;
+  opacity: 0.55;
+}

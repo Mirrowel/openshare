@@ -141,7 +141,13 @@ idempotently or throws "upstream drifted". Files are under
   prompt, and the kit's `workingTurn` guard would leave a turn that just
   finished or was interrupted with no footer there; `footerTextID` is the
   kit's `copyContentID` without that guard. A turn that is genuinely
-  streaming shows no footer, as upstream.
+  streaming shows no footer, as upstream. Where the share states its working
+  set (the plugin's host reports which sessions work; the server carries it
+  as `busy` on every envelope) the session's state is exact and
+  `turnIsStreaming` follows it alone, through `globalThis.__oshWorkingKnown`
+  (`src/working-known.ts`): between two replies of one turn the last reply
+  is closed and the turn still runs, and a rule that reads the last message
+  flashes the end footer at every tool call.
 - **timeline-row / message-content.tsx — stamps**: prompt timestamps are
   absolute 24-hour values from the host clock (`__oshStamp`), not the kit's
   "3 minutes ago" relatives; the header toggle switches the whole session to
@@ -179,6 +185,26 @@ idempotently or throws "upstream drifted". Files are under
   held-open close interval. Reasoning also passes `pour={false}` — its own
   `--osh-anim-h`/keepAlive motion above is the whole animation, so it runs
   no second height timer.
+- **message-content.tsx — a streaming thought shows more than its last
+  heading**: the live line under "Thinking" follows the viewer setting
+  `thinkingLive` (read through `globalThis.__oshLivePref`, share-viewer
+  src/live-prefs.ts): the tail of the thought (what the model is writing
+  now, the default), the kit's last markdown heading, or the heading above
+  the tail (`data-osh-think-live` names the mode on the subtitle; plain
+  prose rarely carries a heading, so a collapsed thought used to repeat one
+  line for minutes). An OPEN streaming thought grows with its body: a
+  ResizeObserver on the markdown root re-measures `--osh-anim-h` (the open
+  panel is sized by the height cached when it opened, and a thought still
+  streaming used to run past that clip). The same observer keeps the body
+  scrolled to its end until the reader scrolls up, and follows again once
+  they are back at the bottom.
+- **current-message.tsx — a lone thought streams too**: upstream passes
+  `streaming={false}` to the ungrouped reasoning part; only the context
+  group (session-timeline-row.tsx) computes it, so a thought not grouped
+  with tools never showed the live line. `oshThoughtStreaming` applies the
+  group's rule (an unfinished reply, the thought its unfinished last
+  content) with the session's busy state asked through
+  `globalThis.__oshSessionBusy` (share-viewer src/working-known.ts).
 - **basic-tool.tsx — scoped mount/motion**: `keepMounted` forwards to
   `forceMount` on the Collapsible ROOT for reasoning; ordinary tool content
   also uses it while its 260ms close is running. `pour={false}` removes a

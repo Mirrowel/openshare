@@ -18,6 +18,7 @@ import { createStore } from "solid-js/store"
 import { createHistoryState, transition, HISTORY_COOLDOWN_MS, HISTORY_TOP_PX, HISTORY_PREFETCH_VIEWPORTS, type HistoryEvent } from "./history-loader"
 import { createReactiveTimelineProjection, TimelineRow } from "@opencode/session-ui/timeline/projection"
 import { armToggleAnchor, getLastToggledRowKey } from "./toggle-anchor"
+import { registerSessionBusy, registerWorkingKnown } from "./working-known"
 import { copyRowLink, rowKeyFromHash } from "./deep-link"
 import { claimDisclosure, disclosureOwned, dismissSearchKey, engineClicking, releaseDisclosure, searchKeyDismissed, searchOwnsDisclosure } from "./search-state"
 import type { ReasoningMode } from "@opencode/session-ui/timeline/projection"
@@ -228,6 +229,10 @@ const rowMessageID = (key: string): string | undefined => {
 export function VirtualTimeline(props: {
   doc: SessionDocument
   sessionKey: string
+  /** True while the share states its working set: the session's working
+   *  state is then a stated fact and the vendored turn-footer rule follows
+   *  it alone (see src/working-known.ts). Absent or false = unknown. */
+  workingKnown?: () => boolean
   reasoningMode?: ReasoningMode
   shellToolDefaultOpen?: boolean
   editToolDefaultOpen?: boolean
@@ -289,6 +294,11 @@ export function VirtualTimeline(props: {
     readDisclosure(mountKey),
   )
   onCleanup(() => writeDisclosure(mountKey, toolOpen))
+  // the vendored turn-footer rule asks through this whether the session's
+  // working state is a stated fact here (src/working-known.ts)
+  onCleanup(registerWorkingKnown(props.doc.sessionID, () => props.workingKnown?.() ?? false))
+  // ...and whether its session works right now (a lone thought streams on it)
+  onCleanup(registerSessionBusy(() => props.doc.status.type === "busy"))
   // document-level click capture: records the toggled row key (used by the
   // compensation predicate above); idempotent
   armToggleAnchor()

@@ -456,6 +456,116 @@ check("reload", async () => {
 
 // A closed thinking panel mounts no body; opening one pours in and ends
 // at its cap. Reported: pop-in around rows with a long thought.
+// The pill's open list opens on the turn the reader is on (a long session's
+// current turn sits pages down), and the number column is as wide as the
+// count's digits (a 3-digit turn never runs into its label)
+const PILL_STATE = `(() => { const row = document.querySelector('.osh-rail-pop [data-osh-nav-row][aria-current="true"]'); const list = row && row.closest('.osh-rail-pop .overflow-y-auto'); if (!row || !list) return null; const lr = list.getBoundingClientRect(); const rr = row.getBoundingClientRect(); const spans = row.querySelectorAll('span'); const num = spans[1]; return { top: Math.round(list.scrollTop), count: document.querySelectorAll('.osh-rail-pop [data-osh-nav-row]').length, inView: rr.top >= lr.top - 1 && rr.bottom <= lr.bottom + 1, listH: Math.round(lr.height), numWidth: num ? num.style.width : null, align: num ? getComputedStyle(num).textAlign : null, labelLeft: Math.round((spans[2]?.getBoundingClientRect().left ?? 0) - (num?.getBoundingClientRect().right ?? 0)) } })()`
+check("navpill", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  // the cookie is set from a page of the rig's own origin (as the theme
+  // check does): about:blank has none to write
+  ab(["open", `${base(LIVE)}/__state`])
+  await waitFor(() => js("location.pathname") === "/__state", 10_000, 150)
+  js(`(() => { document.cookie = 'osh_settings=' + encodeURIComponent(JSON.stringify({ promptNav: 'pill' })) + '; Path=/; Max-Age=3600; SameSite=Lax'; return 1 })()`)
+  await open(base(LIVE), "", 4500)
+  const pill = js(`(() => { const p = document.querySelector('.osh-rail-pill'); if (!p) return null; const r = p.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`)
+  ok("navpill", !!pill, "the pill variant shows the pill", JSON.stringify(pill))
+  if (pill) ab(["mouse", "move", String(pill.x), String(pill.y)])
+  const state = await waitFor(async () => { const v = js(PILL_STATE); return v ? v : false }, 8000, 250)
+  ok("navpill", !!state && state.count > 10 && state.top > 0, "the open list lands on the turn the reader is on instead of its first row", JSON.stringify(state))
+  // the reader is on the last turn: centered as far as the list's end allows, and whole in view
+  ok("navpill", !!state && state.inView && state.listH > 300, "...in view, as far down as its end allows", JSON.stringify(state))
+  const digits = state ? String(state.count).length : 0
+  ok("navpill", !!state && state.numWidth === `${Math.max(2, digits)}ch` && state.align === "right" && state.labelLeft >= 5, "the number column is as wide as the count's digits, right-aligned, clear of the label", JSON.stringify({ ...state, digits }))
+  js(`(() => { document.cookie = 'osh_settings=; Path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT'; return 1 })()`)
+  ok("navpill", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
+// A hidden tab is no viewer: the page tells its socket (the plugin then
+// syncs a watched share at the live cadence and this one as unwatched),
+// says nothing more while it stays hidden, and counts again when it is back
+const setHidden = (hidden) => js(`(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => ${hidden ? "true" : "false"} }); document.dispatchEvent(new Event('visibilitychange')); return document.hidden })()`)
+const watches = async () => (await rigLog(LIVE)).map((l) => l.q).filter((q) => q.startsWith("ws:")).map((q) => q.slice(3))
+check("hidden", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "", 4500)
+  ok("hidden", (await watches()).length === 0, "a visible tab says nothing: the server counts it as watching", JSON.stringify(await watches()))
+  setHidden(true)
+  await sleep(400)
+  setHidden(true)
+  await sleep(200)
+  ok("hidden", JSON.stringify(await watches()) === JSON.stringify(['{"op":"watch","on":false}']), "a tab going hidden says so once", JSON.stringify(await watches()))
+  setHidden(false)
+  await sleep(400)
+  ok("hidden", JSON.stringify(await watches()) === JSON.stringify(['{"op":"watch","on":false}', '{"op":"watch","on":true}']), "and says so when it is back", JSON.stringify(await watches()))
+  ok("hidden", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
+// The live line under "Thinking" (the `thinkingLive` setting): the tail
+// of the thought (the default), the last heading, or both. An open
+// streaming panel follows its own tail until the reader scrolls up
+const THINK_SUB = `(() => { const s = document.querySelector('[data-component="reasoning-part"] [data-osh-think-live]'); return s ? { mode: s.dataset.oshThinkLive, text: (s.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 220), heading: (s.querySelector('[data-osh-think-heading]')?.textContent || '').trim() } : null })()`
+// the streaming thought's own part: the working turn's live thought renders
+// where the kit puts it (its own row, or a part row), so it is found by
+// the live line it carries, never by a row key
+const THINK_PART = `[...document.querySelectorAll('[data-component="reasoning-part"]')].find((p) => p.querySelector('[data-osh-think-live]'))`
+// the part is caught before the click: opening the panel replaces the live line
+// with nothing, and the lookup is by that line
+const THINK_OPEN = `(() => { const part = ${THINK_PART}; if (!part) return false; window.__thinkPart = part; const b = part.querySelector('button'); if (!b) return false; b.click(); return true })()`
+const THINK_BODY = `(() => { const b = (window.__thinkPart || ${THINK_PART})?.querySelector('.osh-think-body'); return b ? { top: Math.round(b.scrollTop), gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight) } : null })()`
+const THINK_SETTING = (mode) => `(() => { document.cookie = 'osh_settings=' + encodeURIComponent(JSON.stringify({ thinkingLive: ${JSON.stringify(mode)} })) + '; Path=/; Max-Age=3600; SameSite=Lax'; return 1 })()`
+check("thinklive", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "", 4500)
+  const thought = "## First heading\n\n" + "Planning the change in detail before anything is touched, one step at a time. ".repeat(60) + "\n\n## Second heading\n\nTAIL START: reading the loader before editing it."
+  await rigPost(LIVE, "/__append?role=assistant&open=1&think=" + encodeURIComponent(thought))
+  const sub = await waitFor(async () => { const v = js(THINK_SUB); return v ? v : false }, 8000, 200)
+  ok("thinklive", sub?.mode === "tail" && /TAIL START: reading the loader before editing it\.$/.test(sub.text) && !sub.heading, "a streaming thought shows the tail of what the model writes (the default)", JSON.stringify(sub))
+  await rigPost(LIVE, "/__think?id=msg_live_1&append=" + encodeURIComponent(" Now checking the second caller."))
+  const grown = await waitFor(async () => { const v = js(THINK_SUB); return v && /Now checking the second caller\.$/.test(v.text) ? v : false }, 8000, 200)
+  ok("thinklive", !!grown, "the tail follows each new sentence", JSON.stringify(grown))
+  js(THINK_SETTING("heading"))
+  await open(base(LIVE), "", 4500)
+  const headingOnly = js(THINK_SUB)
+  ok("thinklive", headingOnly?.mode === "heading" && headingOnly.text === "Second heading" && !headingOnly.heading, "heading mode keeps the last heading the model wrote", JSON.stringify(headingOnly))
+  js(THINK_SETTING("both"))
+  await open(base(LIVE), "", 4500)
+  const both = js(THINK_SUB)
+  ok("thinklive", both?.mode === "both" && both.heading === "Second heading" && /Now checking the second caller\.$/.test(both.text) && both.text.includes("Second heading"), "both stacks the heading above the tail", JSON.stringify(both))
+  js(THINK_SETTING("tail"))
+  await open(base(LIVE), "", 4500)
+  js(THINK_OPEN)
+  const followed = await waitFor(async () => { const v = js(THINK_BODY); return v && v.gap < 4 ? v : false }, 8000, 200)
+  ok("thinklive", !!followed && followed.top > 40, "an open streaming thought opens at its end and follows it", JSON.stringify(followed))
+  // the reader scrolls up inside the body: the following stops and
+  // their place holds while the thought keeps growing
+  js(`(() => { const b = window.__thinkPart?.querySelector('.osh-think-body'); if (!b) return null; b.scrollTop = 40; return b.scrollTop })()`)
+  await sleep(300)
+  await rigPost(LIVE, "/__think?id=msg_live_1&append=" + encodeURIComponent(" More thought after the reader looked away.".repeat(3)))
+  await sleep(900)
+  const held = js(THINK_BODY)
+  ok("thinklive", !!held && Math.abs(held.top - 40) <= 2, "scrolling up stops the following: the reader's place holds", JSON.stringify(held))
+  js(`(() => { const b = window.__thinkPart?.querySelector('.osh-think-body'); if (!b) return null; b.scrollTop = b.scrollHeight; return b.scrollTop })()`)
+  await sleep(300)
+  await rigPost(LIVE, "/__think?id=msg_live_1&append=" + encodeURIComponent(" Back at the end.".repeat(3)))
+  const again = await waitFor(async () => { const v = js(THINK_BODY); return v && v.gap < 4 ? v : false }, 6000, 200)
+  ok("thinklive", !!again, "back at the bottom, it follows again", JSON.stringify(again))
+  // an open thought keeps growing with what the model writes: the panel is
+  // sized by the height cached when it opened, and that cache must follow
+  // a body that is still streaming (a short thought, opened, then long)
+  await rigPost(LIVE, "/__close?id=msg_live_1")
+  await rigPost(LIVE, "/__append?role=assistant&open=1&think=" + encodeURIComponent("A short opening thought that will grow."))
+  await waitFor(() => js(`(() => { const p = ${THINK_PART}; return p ? /A short opening thought/.test(p.textContent || "") : false })()`), 8000, 200)
+  await sleep(500)
+  js(THINK_OPEN)
+  const PANEL_H = `(() => { const c = window.__thinkPart?.querySelector('[data-slot="collapsible-content"]'); return c ? Math.round(c.getBoundingClientRect().height) : null })()`
+  const short = await waitFor(async () => { const v = js(PANEL_H); return v !== null && v > 20 ? v : false }, 8000, 200)
+  await rigPost(LIVE, "/__think?id=msg_live_2&append=" + encodeURIComponent(" The thought keeps going.".repeat(120)))
+  const tall = await waitFor(async () => { const v = js(PANEL_H); return v >= 400 ? v : false }, 8000, 200)
+  ok("thinklive", !!short && short < 200 && !!tall, "an open thought keeps growing with what the model writes (the panel is not held at the height it opened at)", JSON.stringify({ short, tall }))
+  ok("thinklive", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
 check("think", async () => {
   await resetRig(LIVE)
   await freshPage()
@@ -1176,6 +1286,58 @@ check("turnfooter", async () => {
 // reader stays away from the loaded top). The loaded replies keep their
 // request info and count their own requests; nothing hides and nothing
 // claims the turn was not captured.
+// The share's working set: the server states which sessions the plugin's
+// host reports working. Where it does, the trailing turn streams until
+// the host says otherwise (between two replies of one turn its last
+// reply is closed, and a rule that reads the last message flashes the
+// end footer at every tool call); where it does not, the last message decides
+// every end footer on the page: the kit's own inside a closing text part
+// and the relocated one under a turn's last row
+const footerCount = () => js(`document.querySelectorAll('[data-osh-turn-footer], [data-slot="text-part-copy-wrapper"]').length`)
+check("working", async () => {
+  await resetRig(LIVE)
+  await freshPage()
+  await open(base(LIVE), "", 4500)
+  // no working set stated (a server or share from before the fact): the
+  // trailing turn's last message is closed, so the turn reads closed
+  const footers0 = footerCount()
+  ok("working", footers0 >= 2, "a share that states no working set reads its trailing turn by its last message (closed)", footers0)
+  await rigPost(LIVE, "/__busy?sids=" + FIXTURE_ROOT)
+  const running = await waitFor(async () => (footerCount() === footers0 - 1 ? true : false), 6000, 250)
+  ok("working", running, "the host reporting the root working makes the trailing turn a working one: its end footer goes", JSON.stringify({ atStart: footers0, now: footerCount() }))
+  // hints carry the working set too (they are never stored: a watched
+  // viewer learns of a change at once, the stored set follows at the
+  // next sync). A snapshot hint opens the stream; an empty set closes
+  // the trailing turn again
+  await fetch(`http://127.0.0.1:${LIVE}/__hint`, { method: "POST", body: JSON.stringify({ snapshot: true, hseq: 1, e: [], busy: [] }) })
+  const hinted = await waitFor(async () => (footerCount() === footers0 ? true : false), 6000, 250)
+  ok("working", hinted, "a hint can move the working set on its own", JSON.stringify({ atStart: footers0, now: footerCount() }))
+  // the persisted set is the truth a frame states: back to working
+  await rigPost(LIVE, "/__busy?sids=" + FIXTURE_ROOT)
+  const again = await waitFor(async () => (footerCount() === footers0 - 1 ? true : false), 6000, 250)
+  ok("working", again, "the set a frame carries wins over the hint", JSON.stringify({ atStart: footers0, now: footerCount() }))
+  // the turn's next reply lands while the root is still working: it must
+  // not show an end footer of its own (the flash the rule exists for)
+  await rigPost(LIVE, "/__append?role=assistant&bytes=300")
+  await sleep(900)
+  ok("working", footerCount() === footers0 - 1, "a reply landing mid-turn brings no end footer while the host still works", JSON.stringify({ atStart: footers0, now: footerCount() }))
+  await rigPost(LIVE, "/__busy?sids=")
+  const settled = await waitFor(async () => (footerCount() === footers0 ? true : false), 6000, 250)
+  ok("working", settled, "the host reporting the root idle closes the trailing turn: its footer is back", JSON.stringify({ atStart: footers0, now: footerCount() }))
+  // the focus overlay mounts a second timeline for the same session; its
+  // leaving used to take the main timeline's answer with it, and the end
+  // footer flashed again on the main view
+  await rigPost(LIVE, "/__busy?sids=" + FIXTURE_ROOT)
+  await waitFor(async () => (footerCount() === footers0 - 1 ? true : false), 6000, 250)
+  js(`(() => { const row = document.querySelector(${JSON.stringify(NAV_SEL)}); if (!row) return false; row.dispatchEvent(new MouseEvent('click', { ctrlKey: true, bubbles: true, cancelable: true })); return true })()`)
+  const overlay = await waitFor(async () => (js(`!!document.querySelector('[data-osh-focus]')`) ? true : false), 6000, 250)
+  js(`(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 1 })()`)
+  const closed = await waitFor(async () => (js(`!document.querySelector('[data-osh-focus]')`) ? true : false), 6000, 250)
+  await rigPost(LIVE, "/__append?role=assistant&bytes=300")
+  await sleep(900)
+  ok("working", overlay && closed && footerCount() === footers0 - 1, "after the focus overlay leaves, the main view still knows the session works: no end footer", JSON.stringify({ overlay, closed, now: footerCount() }))
+  ok("working", (await pageErrors()) === "", "no page errors", pageErrors().slice(0, 200))
+})
 check("turnstraddle", async () => {
   await resetRig(LIVE)
   // slow pages hold the prefetch (the landing sits within its reach of the
@@ -1447,7 +1609,7 @@ check("attachments", async () => {
 })
 
 // ------------------------------------------------------------------ run
-const order = ["boot", "boot-rev0", "bootscreen", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "paused", "conversation", "narrow", "snapshot", "turninfo", "turnfooter", "turnstraddle", "footer", "attachments"]
+const order = ["boot", "boot-rev0", "bootscreen", "seek", "seek-unloaded", "noyank", "topland", "reload", "think", "child", "child-cold", "backto", "subopen", "subopen-top", "deepland", "ws-live", "hint-live", "catchup-live", "hidden", "paused", "conversation", "narrow", "thinklive", "navpill", "snapshot", "turninfo", "turnfooter", "working", "turnstraddle", "footer", "attachments"]
 const run = wanted.length ? order.filter((n) => wanted.includes(n)) : order
 const unknown = wanted.filter((n) => !checks.has(n))
 if (unknown.length) {

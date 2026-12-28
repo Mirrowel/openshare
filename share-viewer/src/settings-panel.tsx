@@ -495,6 +495,16 @@ export function SettingsBody(props: {
             on={props.settings.reasoningOpen}
             onChange={() => props.update({ reasoningOpen: !props.settings.reasoningOpen })}
           />
+          <Lever
+            label="Thinking line"
+            value={props.settings.thinkingLive}
+            options={[
+              { id: "tail" as const, label: "latest thought" },
+              { id: "heading" as const, label: "heading" },
+              { id: "both" as const, label: "heading + latest" },
+            ]}
+            onChange={(thinkingLive) => props.update({ thinkingLive })}
+          />
           <Toggle
             label="Tool call info"
             hint="invocation titles and queries"

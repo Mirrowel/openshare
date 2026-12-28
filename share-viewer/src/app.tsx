@@ -34,6 +34,7 @@ import { Dynamic } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import { useShareSource, isEmbeddedShare, type Branding, type SubRoute } from "./data-source"
 import { buildTurns, leaderOf, groupOfLeader, turnLabel, turnEndMessageID } from "./turns"
+import { registerLivePref } from "./live-prefs"
 import { copySessionMarkdown } from "./copy-markdown"
 import { downloadSessionExport } from "./export-session"
 import { SearchControl } from "./search-palette"
@@ -675,6 +676,8 @@ function SessionView(props: {
                 return undefined
               }
               const reasoningMode = () => (props.settings.reasoningOpen ? "full" : "compact")
+              // the vendored thinking panel reads the setting through the registry (src/live-prefs.ts)
+              onCleanup(registerLivePref("thinkingLive", () => props.settings.thinkingLive))
               const timelineDoc = () => {
                 if (!searching()) return document()
                 // while searching, drop whole unmatched GROUPS (a group
@@ -784,6 +787,7 @@ function SessionView(props: {
                 <Show when={activeMessage()?.id} keyed>
                 <VirtualTimeline
                   doc={pagedDocument() as any}
+                  workingKnown={() => props.data.busy !== undefined}
                   sessionKey={props.source.shareID + ":" + sessionID() + ":paged-m:" + (activeMessage()?.id ?? "")}
                   reasoningMode={reasoningMode() as any}
                   shellToolDefaultOpen={false}
@@ -1004,6 +1008,7 @@ function SessionView(props: {
                                   while up. */}
                                <VirtualTimeline
                                  doc={timelineDoc() as any}
+                                 workingKnown={() => props.data.busy !== undefined}
                                  sessionKey={props.source.shareID + ":" + sessionID()}
                                  scrollTarget={jumpTarget()}
                                  onReady={(controls) => { classicTimeline = controls }}
@@ -1083,6 +1088,7 @@ function SessionView(props: {
                                </div>
                                 <VirtualTimeline
                                   doc={pagedDocument() as any}
+                                  workingKnown={() => props.data.busy !== undefined}
                                   sessionKey={props.source.shareID + ":" + sessionID() + ":focus:" + (activeMessage()?.id ?? "")}
                                   unloaded={() => props.source.unloaded?.(sessionID()) ?? []}
                                   loadOlder={(toward, bulk) => props.source.loadOlder?.(sessionID(), toward, bulk) ?? Promise.resolve(false)}
@@ -1256,7 +1262,8 @@ function MinimalTimeline(props: { source: ReturnType<typeof useShareSource> }) {
               />
             }>
               <VirtualTimeline
-                doc={{ sessionID: sid, messages: visibleMessages(d, sid) as any, status: sessionStatus(props.source.status()), diffs: (d.session_diff[sid] ?? []) as any }}
+                doc={{ sessionID: sid, messages: visibleMessages(d, sid) as any, status: sessionStatusFor(props.source.status(), d, sid), diffs: (d.session_diff[sid] ?? []) as any }}
+                workingKnown={() => d.busy !== undefined}
                 sessionKey={"minimal:" + sid}
                 class="h-screen w-full"
               />

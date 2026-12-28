@@ -221,9 +221,11 @@ function viewOf(data: ShareData, sid: string, list: V2Message[], groups: TurnGro
     }
   }
   // a later prompt ends its turn whatever its messages say; the last one
-  // ends when the session is not busy or its last reply closed
+  // ends when the session is not busy or its last reply closed. With the
+  // share's working set the session's state is exact: between two replies
+  // of one turn the last reply is closed and the turn still runs
   const closedLast = last.loaded ? last.completed !== undefined || lastError : last.completed !== undefined
-  const running = g === groups.length - 1 && sessionStatusFor(data.status, data, sid).type !== "idle" && !closedLast
+  const running = g === groups.length - 1 && sessionStatusFor(data.status, data, sid).type !== "idle" && (data.busy !== undefined || !closedLast)
   const from = (list[group.startIdx] as any)?.time?.created
   const duration = lastDone !== undefined && from !== undefined && lastDone >= from ? lastDone - from : undefined
   // the loaded replies are what is known: a captured one speaks for the

@@ -18,7 +18,7 @@
 // Hover previews: each row previews its response in a card anchored past the
 // list's right edge, rendered at the panel level so it never clips in the
 // scrolling list.
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createMediaQuery } from "@solid-primitives/media"
 import { Popover } from "@kobalte/core/popover"
@@ -198,6 +198,7 @@ function NarrowBar(props: Parameters<typeof PromptNav>[0]) {
             {(i) => (
               <NavRow
                 i={i}
+                digits={String(props.count).length}
                 active={props.active === i}
                 filled={props.focusedIndex === i}
                 label={props.label(i)}
@@ -245,6 +246,9 @@ function consumeSinglePulse() {
  *  to the conversation view's nav so the rows do not read oversized next to
  *  it. */
 function NavRow(props: {
+  /** digits in the list's largest number: the number column is that
+   *  wide, so a 3- or 4-digit turn never runs into its label */
+  digits?: number
   i: number
   active: boolean
   filled?: boolean
@@ -283,6 +287,7 @@ function NavRow(props: {
         e.preventDefault()
         setMenuAt({ x: e.clientX, y: e.clientY })
       }}
+      data-osh-nav-row={props.i}
       onClick={(e) => {
         if (e.ctrlKey && props.onFocus) {
           props.onFocus(props.i)
@@ -307,7 +312,9 @@ function NavRow(props: {
       {/* baseline-aligned with the label's first line: a centered BOX
           still reads high because digit ink rides the top of its line
           box; sharing the baseline is ink-exact at any row height */}
-      <span class="text-12-mono text-text-weaker w-[2ch] shrink-0 tabular-nums">{props.i + 1}</span>
+      <span class="text-12-mono text-text-weaker shrink-0 tabular-nums text-right" style={{ width: `${Math.max(2, props.digits ?? 2)}ch` }}>
+        {props.i + 1}
+      </span>
       <span class="min-w-0 flex-1 flex flex-col gap-0.5 py-px">
         <span class="text-12-regular" style={navRowsSignal().promptLines > 1 ? clampStyle(navRowsSignal().promptLines) : undefined} classList={{ truncate: navRowsSignal().promptLines <= 1 }}>
           {props.label ?? "turn"}
@@ -657,6 +664,7 @@ function Sidebar(props: Parameters<typeof PromptNav>[0]) {
               {(i) => (
                 <NavRow
                   i={i}
+                  digits={String(props.count).length}
                   active={props.active === i}
                   filled={props.focusedIndex === i}
                   label={props.label(i)}
@@ -708,6 +716,7 @@ function Pill(props: Parameters<typeof PromptNav>[0]) {
   let hideTimer: ReturnType<typeof setTimeout> | undefined
   let panel: HTMLDivElement | undefined
   let popEl: HTMLDivElement | undefined
+  let listEl: HTMLDivElement | undefined
 
   onMount(() => {
     // ghost mode pings on EVERY page load while enabled: a double pulse,
@@ -740,6 +749,23 @@ function Pill(props: Parameters<typeof PromptNav>[0]) {
       setPreview(undefined)
     }, 220)
   }
+  /** The open list opens ON the turn the reader is on, centered, not on
+   *  its first row: a long session's current turn sits pages down. */
+  const revealActive = () => {
+    const list = listEl
+    const i = props.active
+    if (!list || i === undefined) return
+    const row = list.querySelector<HTMLElement>(`[data-osh-nav-row="${i}"]`)
+    if (!row) return
+    const lr = list.getBoundingClientRect()
+    const rr = row.getBoundingClientRect()
+    list.scrollTop += rr.top - lr.top - (list.clientHeight - rr.height) / 2
+  }
+  createEffect(
+    on(open, (isOpen) => {
+      if (isOpen) requestAnimationFrame(revealActive)
+    }),
+  )
   const pillEnter = () => {
     if (hideTimer) clearTimeout(hideTimer)
     setNear(true)
@@ -940,6 +966,7 @@ function Pill(props: Parameters<typeof PromptNav>[0]) {
                 rail (adopted from the annotated trial - reading position
                 at a glance) */}
             <div
+              ref={(el) => (listEl = el)}
               class="max-h-[56vh] overflow-y-auto osh-thin-scroll p-1.5 flex flex-col"
               onMouseLeave={() => setPreview(undefined)}
               onScroll={() => setPreview(undefined)}
@@ -962,6 +989,7 @@ function Pill(props: Parameters<typeof PromptNav>[0]) {
                       {(i) => (
                         <NavRow
                           i={i}
+                          digits={String(props.count).length}
                           active={props.active === i}
                           filled={props.focusedIndex === i}
                           label={props.label(i)}

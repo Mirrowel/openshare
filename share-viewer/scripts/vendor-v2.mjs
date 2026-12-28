@@ -1050,6 +1050,32 @@ function mainThreadWorker(): Worker {
     }
   }
 }
+// vendor fork (current-message.tsx): a lone thought streams too. Upstream
+// passes `streaming={false}` to the ungrouped reasoning part; only the
+// context group (session-timeline-row.tsx) computes it, so a thought that
+// is not grouped with tools never showed the live line under "Thinking".
+// The group's rule, with the session's busy state asked through the
+// viewer's bridge (share-viewer src/working-known.ts).
+{
+  const p = join(ROOT, "vendor/session-ui-v2/src/message/current-message.tsx")
+  if (existsSync(p)) {
+    let s = readFileSync(p, "utf8").replace(/\r\n/g, "\n")
+    if (!s.includes("oshThoughtStreaming")) {
+      const before = s
+      s = s.replace(
+        ["          <AssistantReasoningContent", "            id={props.contentID}", "            content={content()}", "            streaming={false}"].join("\n"),
+        ["          <AssistantReasoningContent", "            id={props.contentID}", "            content={content()}", "            streaming={oshThoughtStreaming(props.message, content())}"].join("\n"),
+      )
+      if (s === before) throw new Error("vendor-v2: lone thought streaming anchor missing - upstream drifted")
+      s = s.replace(
+        ["export function SessionAssistantContent(props: {"].join("\n"),
+        ["// openshare fork: the context group's streaming rule (session-timeline-row.tsx)", "// for a thought that is not grouped with tools: the message is an unfinished", "// reply, the thought is its last content and unfinished itself, and the", "// session works. Upstream passed `streaming={false}` here, so a lone thought", "// never showed the live line under \"Thinking\". The session's state is asked", "// through the viewer's bridge (share-viewer src/working-known.ts: the page", "// shows one timeline at a time); where no bridge answers, the message alone", "// decides", "const oshThoughtStreaming = (message: SessionMessageAssistant, content: SessionMessageAssistant[\"content\"][number]) =>", "  message.time.completed === undefined &&", "  !message.error &&", "  !message.retry &&", "  message.content.at(-1) === content &&", "  content.type === \"reasoning\" &&", "  content.time?.completed === undefined &&", "  ((globalThis as { __oshSessionBusy?: () => boolean }).__oshSessionBusy?.() ?? true)", "export function SessionAssistantContent(props: {"].join("\n"),
+      )
+      if (!s.includes("const oshThoughtStreaming")) throw new Error("vendor-v2: lone thought streaming helper missing - upstream drifted")
+      writeFileSync(p, s)
+    }
+  }
+}
 
 // vendor fork: subagent cards link to the paired CHILD PROMPT, not just
 // the child session. A child can hold several prompts (later calls,
@@ -1771,7 +1797,9 @@ $2`,
   // not by the session: on a live share the last turn stays the active one
   // until the next prompt, and the kit's `workingTurn` guard would leave a
   // closed turn there with no footer; `footerTextID` is the kit's
-  // `copyContentID` without that guard.
+  // `copyContentID` without that guard. Where the share states its working
+  // set (`globalThis.__oshWorkingKnown`, share-viewer src/working-known.ts)
+  // the session's state is exact and `turnIsStreaming` follows it alone.
   {
     const p = join(ROOT, "vendor/session-ui-v2/src/timeline/session-timeline-row.tsx")
     if (existsSync(p)) {
@@ -1858,9 +1886,13 @@ $2`,
             "  // openshare fork: a turn streams until its LAST message closes (completed,",
             "  // errored or interrupted), not until the session idles: on a live share",
             "  // the last turn stays the active, \"working\" one until the next prompt, so",
-            "  // a turn that just finished or was interrupted would show no footer there",
+            "  // a turn that just finished or was interrupted would show no footer there.",
+            "  // Where the share states its working set (the plugin's host reported it;",
+            "  // share-viewer src/working-known.ts) the session's state is exact and is",
+            "  // the whole rule: it stays working between two replies of one turn",
             "  const turnIsStreaming = (messageID: string) => {",
             "    if (!workingTurn(messageID)) return false",
+            "    if ((globalThis as { __oshWorkingKnown?: (sessionID: string) => boolean }).__oshWorkingKnown?.(input.sessionID())) return true",
             "",
             "    const last = input.projection.assistantMessagesByParent().get(messageID)?.at(-1)",
             "",
@@ -2512,6 +2544,18 @@ $2`,
           ["  // openshare fork: a panel that LOADS closed starts with its body", "  // unmounted. With `true` here every closed panel mounted its whole", "  // markdown on row mount and dropped it 420ms later - a long thought", "  // (100 KB+) cost a full parse and DOM build for content nobody saw,", "  // which is the stall seen around big reasoning rows while scrolling", "  const [keepAlive, setKeepAlive] = createSignal(props.open ?? props.defaultOpen ?? false)"].join(nl),
         )
         must(s.includes("createSignal(props.open ?? props.defaultOpen ?? false)"), "born-closed reasoning starts unmounted")
+        before = s
+        s = s.replace(
+          ["  const heading = createMemo(() => (props.streaming ? reasoningHeading(props.content.text) : \"\"))"].join(nl),
+          ["  const heading = createMemo(() => (props.streaming ? reasoningHeading(props.content.text) : \"\"))", "  // openshare fork: the live line under \"Thinking\" follows the reader's", "  // choice (the viewer setting `thinkingLive`, read through", "  // globalThis.__oshLivePref): the kit's last heading, the tail of the", "  // thought (what the model is writing now), or both. Plain prose rarely", "  // carries a heading, so a collapsed thought used to repeat one line", "  // for minutes while its hints streamed", "  const livePref = (name: string) => (globalThis as { __oshLivePref?: (name: string) => string | undefined }).__oshLivePref?.(name)", "  const liveMode = () => livePref(\"thinkingLive\") ?? \"tail\"", "  const tail = createMemo(() => {", "    if (!props.streaming || liveMode() === \"heading\") return \"\"", "    const paragraphs = props.content.text.replace(/\\r\\n?/g, \"\\n\").split(/\\n{2,}/)", "    for (let i = paragraphs.length - 1; i >= 0; i--) {", "      const line = paragraphs[i]", "        .replace(/`([^`]+)`/g, \"$1\")", "        .replace(/\\[([^\\]]+)\\]\\([^)]+\\)/g, \"$1\")", "        .replace(/[*_~]+/g, \"\")", "        .replace(/\\s+/g, \" \")", "        // a heading or a list bullet reads as its words (in \"both\" the line", "        // above the tail already names the heading)", "        .replace(/^\\s*(?:#{1,6}\\s+|[-*+]\\s+|\\d+[.)]\\s+|>\\s+)+/, \"\")", "        .trim()", "      if (line) return line.length > 180 ? \"…\" + line.slice(-180) : line", "    }", "    return \"\"", "  })", "  // openshare fork: an OPEN streaming thought keeps growing with what the", "  // model writes (the panel's height cache follows its body) and follows", "  // its own tail until the reader scrolls up, then follows again from the", "  // bottom (the body is a scroll container under its cap). Its content", "  // grows two ways: the paced markdown reveals what it already holds (a", "  // resize of its root) and every hint appends (a new text)", "  let followTail = true", "  let tailObserver: ResizeObserver | undefined", "  // which effect run owns the observer: one still waiting for the markdown", "  // root (a frame or two after the body mounts) stops when the panel", "  // closed, reopened or unmounted meanwhile", "  let tailRun = 0", "  const listenedBodies = new WeakSet<HTMLElement>()", "  createEffect(", "    on(keepAlive, (alive) => {", "      tailObserver?.disconnect()", "      tailObserver = undefined", "      tailRun++", "      if (!alive) return", "      const run = tailRun", "      const body = panelEl?.querySelector<HTMLElement>(\".osh-think-body\")", "      if (!body) return", "      followTail = true", "      if (!listenedBodies.has(body)) {", "        listenedBodies.add(body)", "        body.addEventListener(\"scroll\", () => {", "          followTail = body.scrollHeight - body.scrollTop - body.clientHeight < 32", "        }, { passive: true })", "      }", "      let tries = 0", "      // the markdown root mounts with the body (an instant plain-text", "      // stand-in), but a frame may sit between the two", "      const attach = () => {", "        if (run !== tailRun) return", "        const inner = body.firstElementChild", "        if (!inner) {", "          if (++tries < 30) requestAnimationFrame(attach)", "          return", "        }", "        tailObserver = new ResizeObserver(() => {", "          // the open panel is sized by the height cached when it opened: a", "          // thought still streaming grows past that, so the cache follows", "          measureTarget()", "          if (props.streaming && followTail) body.scrollTop = body.scrollHeight", "        })", "        tailObserver.observe(inner)", "      }", "      attach()", "    }),", "  )", "  createEffect(", "    on(", "      () => props.content.text.length,", "      () => {", "        if (!props.streaming || !followTail) return", "        requestAnimationFrame(() =>", "          requestAnimationFrame(() => {", "            const body = panelEl?.querySelector<HTMLElement>(\".osh-think-body\")", "            if (body && followTail) body.scrollTop = body.scrollHeight", "          }),", "        )", "      },", "    ),", "  )", "  onCleanup(() => {", "    tailRun++", "    tailObserver?.disconnect()", "  })"].join(nl),
+        )
+        must(s.includes("const liveMode = () => livePref(\"thinkingLive\")"), "thinking live line")
+        before = s
+        s = s.replace(
+          ["                <span data-slot=\"basic-tool-tool-subtitle\">", "                  <TextReveal text={heading()} />", "                </span>"].join(nl),
+          ["                <span data-slot=\"basic-tool-tool-subtitle\" data-osh-think-live={liveMode()}>", "                  <Show when={liveMode() === \"both\" && !!heading() && heading() !== tail()}>", "                    <span data-osh-think-heading>{heading()}</span>", "                  </Show>", "                  <TextReveal text={liveMode() === \"heading\" ? heading() : tail()} />", "                </span>"].join(nl),
+        )
+        must(s.includes("data-osh-think-live"), "thinking live subtitle")
         writeFileSync(p, s)
       }
     }
