@@ -15,7 +15,17 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
-export type SyncGov = { rows: number; fair: number; n: number; budget: number; bytes?: number }
+export type SyncGov = {
+  rows: number
+  fair: number
+  n: number
+  budget: number
+  bytes?: number
+  /** the usage view: what today's rows went to (by the server's key
+   *  class) and what asked for them (by the flush the plugin named) */
+  kinds?: Record<string, number>
+  triggers?: Record<string, number>
+}
 
 export type SyncServerState = {
   url: string
@@ -24,7 +34,11 @@ export type SyncServerState = {
   /** a viewer has the page open (the chip's "watched" line) */
   watched: boolean
   viewers: number
-  /** persistence interval in force right now (ms); null when nothing is
+  /** the host reports the share's own session working (a turn runs) */
+  busy: boolean
+  /** subagent sessions the host reports working right now */
+  working: number
+  /** the interval in force for the next change (ms); null while nothing is
    * scheduled mid-turn (turn mode with no viewer) */
   intervalMs: number | null
   lastFlushAt: number | null
@@ -89,19 +103,33 @@ const fmtDur = (ms: number): string => {
 }
 const fmtClock = (ms: number) => new Date(ms).toISOString().slice(11, 16)
 const fmtNum = (n: number) => n.toLocaleString("en-US")
+/** The usage lines' words for the server's row classes and flush reasons. */
+const ROW_KINDS: Record<string, string> = { content: "content", sealed: "sealed history", index: "index", skeleton: "skeleton", payloads: "payloads", control: "control", other: "other" }
+const ROW_TRIGGERS: Record<string, string> = { sync: "sync", turn: "turn end", child: "child idle", settle: "settle", join: "join", connect: "connect", hint: "hint", final: "final", upkeep: "upkeep", other: "other" }
+const countsLine = (counts: Record<string, number>, words: Record<string, string>) =>
+  Object.entries(counts)
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, n]) => `${words[k] ?? k} ${fmtNum(n)}`)
+    .join(" · ")
 const fmtFactor = (f: number) => (f < 10 ? f.toFixed(1) : String(Math.round(f)))
 const fmtBytes = (n: number) => (n >= 1_048_576 ? `${(n / 1_048_576).toFixed(n >= 10_485_760 ? 0 : 1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`)
 
-/** The one sync line for a server: what happens next and when. */
+/** The one sync line for a server: what happens next and when. Nothing is
+ *  scheduled while nothing waits (the interval is a rate limit on
+ *  changes, not a clock), so an up-to-date share says so and names what
+ *  its next change rides; a share with changes waiting counts down to the
+ *  flush that carries them. */
 export function syncLine(s: SyncServerState, now: number): string {
   if (s.paused) return "paused - nothing is sent"
   if (s.parkUntil && s.parkUntil > now) return s.park === "fair" ? `over today's row share - persisting again at ${fmtClock(s.parkUntil)} UTC` : `parked - server quota, back ${fmtClock(s.parkUntil)} UTC`
   if (s.intervalMs === null) return s.queued || s.pending > 0 ? "syncs at turn end" : "syncs at turn end - nothing waiting"
+  const every = fmtDur(s.intervalMs)
   if (s.queued || s.pending > 0) {
     const due = s.lastFlushAt ? s.lastFlushAt + s.intervalMs : now
-    return due > now ? `next sync in ${fmtDur(due - now)} - every ${fmtDur(s.intervalMs)}` : `syncing now - every ${fmtDur(s.intervalMs)}`
+    return due > now ? `next sync in ${fmtDur(due - now)} - every ${every}` : `syncing now - every ${every}`
   }
-  return `last sync ${s.lastFlushAt ? fmtDur(now - s.lastFlushAt) + " ago" : "never"} - every ${fmtDur(s.intervalMs)}`
+  return `up to date${s.lastFlushAt ? ` - synced ${fmtDur(now - s.lastFlushAt)} ago` : " - never synced"} - the next change syncs within ${every}`
 }
 
 export type ChipLine = { text: string; tone?: Tone | "warning" | "muted" }
@@ -116,12 +144,17 @@ export function serverLines(s: SyncServerState, now: number): ChipLine[] {
   if (s.socket === "down") out.push({ text: "! server unreachable - retrying", tone: "red" })
   if (s.rejected > 0) out.push({ text: `! ${s.rejected} frame${s.rejected === 1 ? "" : "s"} refused by the server - the share misses its items (see the log)`, tone: "red" })
   if (s.watched) out.push({ text: `watched - ${s.viewers} viewer${s.viewers === 1 ? "" : "s"}`, tone: "green" })
+  if (s.working) out.push({ text: `working: ${s.working} subagent${s.working === 1 ? "" : "s"}`, tone: "muted" })
   const held = !!(s.parkUntil && s.parkUntil > now)
   out.push({ text: syncLine(s, now), tone: s.paused ? "warning" : held || s.pace > 1.01 ? "blue" : undefined })
   if (s.watched && s.hintMs) out.push({ text: "live hints on" })
   if (s.pace > 1.01 && !held) out.push({ text: `server load x${fmtFactor(s.pace)} - sync stretched`, tone: "blue" })
   if (s.gov?.bytes) out.push({ text: `this share on the server: ${fmtBytes(s.gov.bytes)}`, tone: "muted" })
   if (s.gov) out.push({ text: `server ${fmtNum(s.gov.rows)} / ${fmtNum(s.gov.fair)} rows today - ${s.gov.n} active share${s.gov.n === 1 ? "" : "s"} - budget ${Math.round(s.gov.budget / 1000)}k` })
+  // the usage view: a sync that changed something is ONE row (the content
+  // row), whatever it carries; these lines say where the rest goes
+  if (s.gov?.kinds && countsLine(s.gov.kinds, ROW_KINDS)) out.push({ text: `rows: ${countsLine(s.gov.kinds, ROW_KINDS)}`, tone: "muted" })
+  if (s.gov?.triggers && countsLine(s.gov.triggers, ROW_TRIGGERS)) out.push({ text: `by: ${countsLine(s.gov.triggers, ROW_TRIGGERS)}`, tone: "muted" })
   return out
 }
 
@@ -175,7 +208,12 @@ export function parseSyncState(text: string | undefined): SyncState | undefined 
 export function syncSummary(s: SyncServerState | undefined, cfg: { syncMode: "live" | "turn"; debounceMs: number; unwatchedDebounceMs: number; hints: boolean }, now = Date.now()): string {
   if (!s) return "no sync info yet"
   const parts = [s.watched ? `watched · ${s.viewers} viewer${s.viewers === 1 ? "" : "s"}` : "unwatched"]
-  parts.push(s.intervalMs === null ? "syncs at turn end" : `every ${fmtDur(s.intervalMs)}`)
+  if (s.intervalMs === null) parts.push("syncs at turn end")
+  else {
+    const due = s.lastFlushAt ? s.lastFlushAt + s.intervalMs : now
+    parts.push(!(s.queued || s.pending > 0) ? "up to date" : due > now ? `next sync in ${fmtDur(due - now)}` : "syncing now")
+    parts.push(`every ${fmtDur(s.intervalMs)}`)
+  }
   if (s.paused) parts.push("paused")
   if (s.parkUntil && s.parkUntil > now) parts.push(s.park === "fair" ? "over its row share" : "parked")
   else if (s.pace > 1.01) parts.push(`stretched ×${fmtFactor(s.pace)}`)
@@ -203,9 +241,11 @@ export function GOV_HELP(gov: SyncGov): string {
   return [
     "## Server write budget",
     "",
-    "The share server pays one stored row per changed item per sync (a message, a session index, the share's meta) and its free tier allows a fixed number of rows per day for the WHOLE server. To stay inside it:",
+    "The share server pays one stored row per sync that changed something: everything the sync carries (messages, a session's index, the share's status) rides the share's one content row. More rows go to history sealed into permanent storage, an index bucket that outgrows itself, and stored pictures. The free tier allows a fixed number of rows per day for the WHOLE server. To stay inside it:",
     `- Every share counts its own rows; today this one wrote ${fmtNum(gov.rows)} of its fair share ${fmtNum(gov.fair)} (${pct}%).`,
     `- The budget (${Math.round(gov.budget / 1000)}k rows) is split across the shares active today (${gov.n}), so one busy share cannot spend everyone's.`,
+    ...(gov.kinds && countsLine(gov.kinds, ROW_KINDS) ? [`- Today's rows went to: ${countsLine(gov.kinds, ROW_KINDS)}.`] : []),
+    ...(gov.triggers && countsLine(gov.triggers, ROW_TRIGGERS) ? [`- ...asked for by: ${countsLine(gov.triggers, ROW_TRIGGERS)}.`] : []),
     "- A share writing faster than its share allows is told to stretch its sync intervals (brake at once, ease back slowly); past its share with slack, its writes wait until a retry time - nothing is lost, the plugin keeps queueing and live viewers still see hints.",
     "- The row count resets at 00:00 UTC.",
     "",

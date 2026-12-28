@@ -154,7 +154,7 @@ export const DEFAULTS: ShareConfig = {
   workerUrl: "", // empty = plugin disabled until configured
   createToken: "",
   syncMode: BUNDLE_SYNC_MODE,
-  debounceMs: 10000,
+  debounceMs: 30000,
   unwatchedDebounceMs: 240000,
   hints: true,
   hintMs: 500,

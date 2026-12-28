@@ -509,7 +509,7 @@ try {
 try {
   const { toneOf, serverLines, syncLine, syncSummary, readSyncState, parseSyncState, chipLines } = await import(pathToFileURL(join(here(".."), "dist", "sync-state.js")).href)
   const dir = mkdtempSync(join(tmpdir(), "osh-syncstate-"))
-  const base = { url: "http://s", status: "live", watched: false, viewers: 0, intervalMs: 240000, lastFlushAt: 1000, queued: false, pending: 0, pace: 1, hintMs: null, paused: false, parkUntil: null, park: null, socket: "ws", error: null, frozen: false, gov: null }
+  const base = { url: "http://s", status: "live", watched: false, viewers: 0, busy: false, working: 0, intervalMs: 240000, lastFlushAt: 1000, queued: false, pending: 0, pace: 1, hintMs: null, paused: false, parkUntil: null, park: null, socket: "ws", error: null, frozen: false, gov: null }
   const state = (servers) => ({ v: 1, sessionID: "s1", at: 0, servers })
   const lines = (s, now = 5000) => serverLines(s, now).map((l) => l.text)
   const T0 = Date.parse("2026-12-02T18:00:00Z")
@@ -531,7 +531,11 @@ try {
 
   const quiet = lines(base)
   check("lines: an unwatched share shows no watched line and no hints", !quiet.some((l) => /watched|hints/.test(l)), JSON.stringify(quiet))
-  check("lines: idle sync line names the interval and the last sync", quiet.some((l) => l === "last sync 4s ago - every 4m"), JSON.stringify(quiet))
+  check("lines: idle sync line names the interval and the last sync", quiet.some((l) => l === "up to date - synced 4s ago - the next change syncs within 4m"), JSON.stringify(quiet))
+  check("sync line: nothing waiting means nothing scheduled, whatever runs", syncLine({ ...base, busy: true }, 5000) === "up to date - synced 4s ago - the next change syncs within 4m" && syncLine({ ...base, lastFlushAt: 0 }, 5000) === "up to date - never synced - the next change syncs within 4m", syncLine({ ...base, busy: true }, 5000))
+  check("lines: running subagents are named, none are not", lines({ ...base, working: 2 }).includes("working: 2 subagents") && lines({ ...base, working: 1 }).includes("working: 1 subagent") && !quiet.some((l) => /subagent/.test(l)), JSON.stringify(lines({ ...base, working: 2 })))
+  const firstDue = lines({ ...base, intervalMs: 10000, queued: true, lastFlushAt: 0 }, 5000)
+  check("lines: a share that never flushed and holds changes is due now", firstDue.includes("syncing now - every 10s"), JSON.stringify(firstDue))
   const watched = lines({ ...base, watched: true, viewers: 2, intervalMs: 10000, queued: true, lastFlushAt: 8000, hintMs: 500 }, 15000)
   check("lines: a watched share shows its viewers, a countdown and hints", watched.includes("watched - 2 viewers") && watched.includes("next sync in 3s - every 10s") && watched.includes("live hints on"), JSON.stringify(watched))
   const turn = lines({ ...base, intervalMs: null, queued: true })
@@ -548,11 +552,28 @@ try {
   check("lines: problems lead the block", trouble[0] === "! the last turn ended in an error" && trouble[1] === "! init refused: frozen" && trouble[2] === "! server unreachable - retrying", JSON.stringify(trouble))
   check("lines: a paused server's sync line carries the warning tone", serverLines({ ...base, paused: true }, 0).some((l) => l.text === "paused - nothing is sent" && l.tone === "warning"))
   check("sync line: paused says nothing is sent", syncLine({ ...base, paused: true }, 0) === "paused - nothing is sent")
-  check("chip: no state explains itself; several servers get a label each", chipLines(undefined, 0)[0].text.startsWith("no sync info yet") && chipLines(state([{ ...base, url: "http://a.example" }, { ...base, url: "http://b.example" }]), 5000).map((l) => l.text).join("|").includes("a.example|last sync 4s ago - every 4m|b.example|"), JSON.stringify(chipLines(state([{ ...base, url: "http://a.example" }, { ...base, url: "http://b.example" }]), 5000)))
+  check("chip: no state explains itself; several servers get a label each", chipLines(undefined, 0)[0].text.startsWith("no sync info yet") && chipLines(state([{ ...base, url: "http://a.example" }, { ...base, url: "http://b.example" }]), 5000).map((l) => l.text).join("|").includes("a.example|up to date - synced 4s ago - the next change syncs within 4m|b.example|"), JSON.stringify(chipLines(state([{ ...base, url: "http://a.example" }, { ...base, url: "http://b.example" }]), 5000)))
 
+  // the usage view: what the day's rows went to and which flush asked for
+  // them, largest first, zeros left out, the server's names in plain words
+  const usage = lines({ ...base, gov: { ...gov, kinds: { content: 900, sealed: 200, index: 80, control: 20, payloads: 0 }, triggers: { sync: 1100, turn: 120, upkeep: 40 } } })
+  check("lines: the usage view names the row classes and the flushes, largest first", usage.includes("rows: content 900 · sealed history 200 · index 80 · control 20") && usage.includes("by: sync 1,100 · turn end 120 · upkeep 40"), JSON.stringify(usage))
+  check("lines: no usage lines without the numbers, and none for all-zero counts", !lines({ ...base, gov }).some((l) => /^(rows|by): /.test(l)) && !lines({ ...base, gov: { ...gov, kinds: { content: 0 }, triggers: {} } }).some((l) => /^(rows|by): /.test(l)), JSON.stringify(lines({ ...base, gov })))
+  {
+    const { GOV_HELP } = await import(pathToFileURL(join(here(".."), "dist", "sync-state.js")).href)
+    const help = GOV_HELP({ ...gov, kinds: { content: 900 }, triggers: { sync: 900 } })
+    check("help: the budget page says a sync is one row and lists the usage", /one stored row per sync that changed something/.test(help) && !/per changed item per sync/.test(help) && help.includes("- Today's rows went to: content 900.") && help.includes("- ...asked for by: sync 900."), help)
+  }
+  {
+    const { bindingsOf } = await import(pathToFileURL(join(here(".."), "dist", "share-flow.js")).href)
+    const info = (owner) => ({ id: "ses_fork", metadata: { openshare: { v: 2, enabled: true, ...(owner ? { owner } : {}), servers: { "https://s.example": { id: "abc", secret: "s", rev: 2 } } } } })
+    check("bindings: a record another session wrote is no binding of this one", bindingsOf(info("ses_source")).length === 0, JSON.stringify(bindingsOf(info("ses_source"))))
+    check("bindings: a record with no owner, or this session as owner, is", bindingsOf(info()).length === 1 && bindingsOf(info("ses_fork")).length === 1, "own record")
+  }
   const summaryCfg = { syncMode: "live", debounceMs: 10000, unwatchedDebounceMs: 240000, hints: true }
-  check("summary: watched with a stretched pace", syncSummary({ ...base, watched: true, viewers: 1, pace: 2 }, summaryCfg) === "watched · 1 viewer · every 4m · stretched ×2.0", syncSummary({ ...base, watched: true, viewers: 1, pace: 2 }, summaryCfg))
-  check("summary: a hold-back while it lasts, nothing once expired", syncSummary({ ...base, parkUntil: T0 + 1000, park: "fair" }, summaryCfg, T0).endsWith("· over its row share") && syncSummary({ ...base, parkUntil: T0 - 1000, park: "fair" }, summaryCfg, T0) === "unwatched · every 4m")
+  check("summary: watched with a stretched pace", syncSummary({ ...base, watched: true, viewers: 1, pace: 2 }, summaryCfg) === "watched · 1 viewer · up to date · every 4m · stretched ×2.0", syncSummary({ ...base, watched: true, viewers: 1, pace: 2 }, summaryCfg))
+  check("summary: changes waiting count down to the flush that carries them", syncSummary({ ...base, watched: true, viewers: 1, intervalMs: 10000, queued: true, lastFlushAt: 12000 }, summaryCfg, 15000) === "watched · 1 viewer · next sync in 7s · every 10s", syncSummary({ ...base, watched: true, viewers: 1, intervalMs: 10000, queued: true, lastFlushAt: 12000 }, summaryCfg, 15000))
+  check("summary: a hold-back while it lasts, nothing once expired", syncSummary({ ...base, parkUntil: T0 + 1000, park: "fair" }, summaryCfg, T0).endsWith("· over its row share") && syncSummary({ ...base, parkUntil: T0 - 1000, park: "fair" }, summaryCfg, T0) === "unwatched · up to date · every 4m")
   check("summary: turn mode", syncSummary({ ...base, intervalMs: null }, summaryCfg) === "unwatched · syncs at turn end")
   check("summary: no state", syncSummary(undefined, summaryCfg) === "no sync info yet")
 

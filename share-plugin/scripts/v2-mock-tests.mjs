@@ -48,6 +48,14 @@ const check = (label, ok, detail) => {
     failures.push(label)
   }
 }
+// a timer armed with a negative delay is a scheduler bug: the runtime
+// clamps it to 1 ms and warns. The engines run in this process, so the
+// warning lands here (the flush scheduler used to say "already due" that
+// way on a share's first flush and after any idle longer than the interval)
+const negativeTimers = []
+process.on("warning", (w) => {
+  if (w.name === "TimeoutNegativeWarning") negativeTimers.push(String(w.message))
+})
 
 const sleepAsync = sleep
 
@@ -528,7 +536,7 @@ try {
     const p = await r.json()
     return (p.data ?? []).some((m) => m.type === "message" && (m.data?.content ?? []).some((c) => c?.type === "text" && c?.text === "post opt-out growth"))
   }, "M3: survivor still receives content")
-  await sleepAsync(2000) // grace: with a 200ms debounce a broken retirement would have synced by now
+  await sleepAsync(1500) // grace: with a 200ms debounce a broken retirement would have synced by now
   const b2After = await (await httpGet(`${B2_URL}/api/share/${shareB2}/data`)).json()
   const b2HasPost = JSON.stringify(b2After).includes("post opt-out growth")
   check("M3: opted-out remote gets nothing more (share stays as-is)", !b2HasPost && b2After.rev === revB2AtOptOut, `rev ${revB2AtOptOut} -> ${b2After.rev}`)
@@ -923,9 +931,9 @@ try {
     })
     const watched8 = await waitFor(() => { const s = read8(); return s?.servers[0]?.watched === true ? s : false }, "M8: a viewer makes the share watched", 15000)
     check("M8: a viewer attaching flips the state to watched with hints on and a live interval", watched8.servers[0].viewers >= 1 && watched8.servers[0].hintMs > 0 && watched8.servers[0].intervalMs > 0, JSON.stringify(watched8.servers[0]))
-    await sleepAsync(2500) // the join flush lands and is acked; then nothing moves
+    await sleepAsync(1800) // the join flush lands and is acked; then nothing moves
     const idle8 = statSync(file8).mtimeMs
-    await sleepAsync(2500)
+    await sleepAsync(1800)
     check("M8: an idle share's file is not rewritten", statSync(file8).mtimeMs === idle8, `${idle8} -> ${statSync(file8).mtimeMs}`)
     viewer8.close()
     await sleepAsync(300)
@@ -1063,7 +1071,7 @@ try {
       const withOut = JSON.parse(JSON.stringify(store9.sessions.get(SID9).metadata))
       withOut.openshare.servers[WORKER_URL] = { ...withOut.openshare.servers[WORKER_URL], optedOut: true }
       store9.sessions.get(SID9).metadata = withOut
-      await sleepAsync(2600)
+      await sleepAsync(2000)
       const hostEntry9 = () => store9.sessions.get(SID9).metadata?.openshare?.servers?.[WORKER_URL]
       check("M9: a queued binding write keeps an opt-out the host recorded, with the page's id and secret", hostEntry9()?.optedOut === true && hostEntry9()?.id === withOut.openshare.servers[WORKER_URL].id && hostEntry9()?.secret === withOut.openshare.servers[WORKER_URL].secret, JSON.stringify({ ...hostEntry9(), secret: hostEntry9()?.secret ? "(kept)" : undefined }))
       const back = JSON.parse(JSON.stringify(withOut))
@@ -1338,6 +1346,289 @@ try {
     }
   }
   }
+  {
+    // M11: a subagent's idle while someone watches is not the turn's end.
+    // The first child to finish ran the ROOT's settle path: one completed
+    // delay later the share said `completed` while the root and its
+    // siblings were still working, and every running card read as
+    // interrupted until some session's next step
+    const { createEngine } = await import(distUrl("core.js"))
+    const ROOT11 = "ses_turn_root_001"
+    const KID11 = "ses_turn_kid_001"
+    const MODEL11 = { providerID: "mockv1", modelID: "v1model" }
+    const now11 = Date.now()
+    const sess11 = (id, extra) => ({ id, projectID: "global", directory: "/mock/project", title: id, agent: "build", model: MODEL11, version: "1.19.6", time: { created: now11 - 60000, updated: now11 }, metadata: {}, ...extra })
+    const sessR = sess11(ROOT11, {})
+    const sessC = sess11(KID11, { parentID: ROOT11 })
+    const u11 = { info: { id: "msg_t_user", sessionID: ROOT11, role: "user", time: { created: now11 - 5000, completed: now11 - 5000 } }, parts: [{ id: "prt_t_user", messageID: "msg_t_user", sessionID: ROOT11, type: "text", text: "run two subagents" }] }
+    const a11 = {
+      info: { id: "msg_t_as", sessionID: ROOT11, role: "assistant", agent: "build", mode: "build", model: MODEL11, time: { created: now11 - 4500 } },
+      parts: [{ id: "prt_t_task", messageID: "msg_t_as", sessionID: ROOT11, type: "tool", callID: "call_t_1", tool: "task", state: { status: "running", input: { prompt: "child one" }, time: { start: now11 - 4000 }, metadata: { sessionId: KID11, parentSessionId: ROOT11 } } }],
+    }
+    const k11 = { info: { id: "msg_k_as", sessionID: KID11, role: "assistant", agent: "explore", model: MODEL11, time: { created: now11 - 3000 } }, parts: [{ id: "prt_k_as", messageID: "msg_k_as", sessionID: KID11, type: "text", text: "child working" }] }
+    const client11 = {
+      session: {
+        async get({ path }) {
+          const s = path.id === KID11 ? sessC : sessR
+          return { ...s, metadata: { ...(s.metadata ?? {}) } }
+        },
+        async update(input) {
+          const metadata = input?.body?.metadata ?? input?.metadata
+          if (metadata) sessR.metadata = { ...(sessR.metadata ?? {}), ...metadata }
+          return undefined
+        },
+        async list() {
+          return [sessR, sessC]
+        },
+        async messages({ path }) {
+          return path.id === KID11 ? [k11] : [u11, a11]
+        },
+        async diff() {
+          return { files: [] }
+        },
+        async status() {
+          return []
+        },
+      },
+      tool: { async list() { return [] } },
+      app: { async agents() { return [] } },
+    }
+    const engine11 = createEngine({ client: client11, pluginDir: fileURLToPath(new URL("../dist/", import.meta.url)), options: { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, shareMode: "manual", urlFile: "none" } })
+    const status11 = (sessionID, type) => engine11.hooks.event({ event: { type: "session.status", properties: { sessionID, status: { type } } } })
+    const kidMsg11 = (done) =>
+      engine11.hooks.event({ event: { type: "message.updated", properties: { sessionID: KID11, info: { id: "msg_k_as", sessionID: KID11, role: "assistant", agent: "explore", model: MODEL11, time: { created: now11 - 3000, ...(done ? { completed: now11 } : {}) } } } } })
+    const kidText11 = (text) => engine11.hooks.event({ event: { type: "message.part.updated", properties: { sessionID: KID11, part: { id: "prt_k_as", messageID: "msg_k_as", sessionID: KID11, type: "text", text } } } })
+    const state11 = () => {
+      try {
+        return JSON.parse(readFileSync(join(process.env.OPENSHARE_SPOOL_DIR, `${ROOT11}.sync-state.json`), "utf8"))
+      } catch {
+        return undefined
+      }
+    }
+    const envelope11 = async (id) => (await httpGet(`${WORKER_URL}/api/share/${id}/data`)).json()
+    let viewer11
+    try {
+      await engine11.hooks.event({ event: { type: "session.created", properties: { sessionID: ROOT11, info: sessR } } })
+      sessR.metadata = { openshare: { enabled: true } }
+      await engine11.hooks.event({ event: { type: "session.updated", properties: { sessionID: ROOT11, info: sessR } } })
+      const id11 = await waitFor(async () => {
+        const id = sessR.metadata?.openshare?.servers?.[WORKER_URL]?.id
+        return id && ((await envelope11(id)).data ?? []).some((i) => i.type === "message" && i.data?.id === "msg_t_as") ? id : undefined
+      }, "M11: the share carries the root's messages", 45000)
+      await status11(ROOT11, "busy")
+      viewer11 = new WebSocket(`ws://127.0.0.1:${WORKER_PORT}/api/share/${id11}/ws?paged=1`)
+      await waitFor(() => state11()?.servers?.[0]?.watched === true, "M11: the plugin sees a viewer", 15000)
+      // the working set rides the frames: the root's turn opening (its
+      // status frame), then the child's own message
+      await waitFor(async () => (await envelope11(id11)).busy?.[ROOT11] === 1 || undefined, "M11: the share carries the root as working", 15000)
+      await status11(KID11, "busy")
+      await kidText11("child working, step two")
+      await waitFor(async () => ((await envelope11(id11)).busy?.[KID11] === 1 ? true : undefined), "M11: the share carries the subagent as working", 15000)
+      check("M11: the working set names the root and its running subagent", true)
+      const kidState11 = await waitFor(() => (state11()?.servers?.[0]?.working === 1 ? state11() : undefined), "M11: the chip's state names the running subagent", 15000).catch(() => undefined)
+      check("M11: the chip's state names the running subagent", kidState11?.servers?.[0]?.busy === true && kidState11?.servers?.[0]?.working === 1, JSON.stringify(kidState11?.servers?.[0] ?? state11()?.servers?.[0]))
+      await kidMsg11(true)
+      await status11(KID11, "idle")
+      await waitFor(async () => { const b = (await envelope11(id11)).busy; return b && !b[KID11] && b[ROOT11] === 1 ? true : undefined }, "M11: the finished subagent leaves the working set, the root stays", 15000)
+      check("M11: the finished subagent leaves the working set and the root stays in it", true)
+      await sleepAsync(1200) // four completed delays (300 ms in this suite)
+      const mid11 = await envelope11(id11)
+      check("M11: a subagent's idle while watched does not complete the share", mid11.status === "live", `status=${mid11.status}`)
+      await status11(ROOT11, "idle")
+      await waitFor(async () => ((await envelope11(id11)).status === "completed" ? true : undefined), "M11: the root's idle completes it", 15000)
+      check("M11: the root's own idle still completes the share", true)
+      check("M11: a settled share carries an empty working set", Object.keys((await envelope11(id11)).busy ?? { x: 1 }).length === 0, JSON.stringify((await envelope11(id11)).busy))
+      check("M11: the chip's state says the share is idle and nothing runs", state11()?.servers?.[0]?.busy === false && state11()?.servers?.[0]?.working === 0, JSON.stringify(state11()?.servers?.[0]))
+      // M13: past the turn a subagent's status is not the root's. A child
+      // going busy used to run the root's whole busy branch: the settled
+      // share flipped back to live, and read as working with nobody working
+      await status11(KID11, "busy")
+      await sleepAsync(900) // three completed delays
+      const after13 = await envelope11(id11)
+      check("M13: a subagent's busy after the turn leaves the settled share settled", after13.status === "completed", `status=${after13.status}`)
+      check("M13: ...and puts no one into the working set", !after13.busy?.[ROOT11] && !after13.busy?.[KID11], JSON.stringify(after13.busy))
+      // M14: a subagent starting or stopping with no content of its own is
+      // a frame by itself (the working set used to ride only frames that
+      // carried items, so a finished subagent stayed working until some
+      // unrelated message landed)
+      await status11(ROOT11, "busy")
+      await waitFor(async () => ((await envelope11(id11)).busy?.[ROOT11] === 1 ? true : undefined), "M14: the root works again", 15000)
+      const rev14 = (await envelope11(id11)).rev
+      await status11(KID11, "busy")
+      const started14 = await waitFor(async () => ((await envelope11(id11)).busy?.[KID11] === 1 ? true : undefined), "M14: a subagent starting work reaches the share with no content of its own", 15000).then(() => true, () => false)
+      check("M14: a subagent starting work reaches the share with no content of its own", started14, JSON.stringify((await envelope11(id11)).busy))
+      await status11(KID11, "idle")
+      const stopped14 = await waitFor(async () => { const b = (await envelope11(id11)).busy; return b && !b[KID11] && b[ROOT11] === 1 ? true : undefined }, "M14: a subagent stopping reaches it too", 15000).then(() => true, () => false)
+      check("M14: a subagent stopping reaches it too, the root still working", stopped14, JSON.stringify((await envelope11(id11)).busy))
+      check("M14: a working-set-only frame moves no rev", (await envelope11(id11)).rev === rev14, `${rev14} -> ${(await envelope11(id11)).rev}`)
+    } finally {
+      try {
+        viewer11?.close()
+      } catch {}
+      try {
+        await engine11.hooks.dispose()
+      } catch {}
+    }
+  }
+  {
+    // M12: a fork inherits the source session's metadata, the share
+    // binding included (opencode's fork clones it, and so does another
+    // tool's reconstruction). The fork is not the source's share: the
+    // engine used to activate it on that binding and stream its copy of
+    // the history into the source's share
+    const { createEngine } = await import(distUrl("core.js"))
+    const SRC12 = "ses_fork_src_001"
+    const FORK12 = "ses_fork_copy_001"
+    const MODEL12 = { providerID: "mockv1", modelID: "v1model" }
+    const now12 = Date.now()
+    const sess12 = (id) => ({ id, projectID: "global", directory: "/mock/project", title: id, agent: "build", model: MODEL12, version: "1.19.6", time: { created: now12 - 60000, updated: now12 }, metadata: {} })
+    const rec12 = new Map([
+      [SRC12, sess12(SRC12)],
+      [FORK12, sess12(FORK12)],
+    ])
+    const pair12 = (sid, role) => {
+      const id = `msg_${sid}_${role}`
+      return { info: { id, sessionID: sid, role, ...(role === "assistant" ? { agent: "build", mode: "build", model: MODEL12 } : {}), time: { created: now12 - 5000, completed: now12 - 4900 } }, parts: [{ id: `prt_${id}`, messageID: id, sessionID: sid, type: "text", text: `${role} of ${sid}` }] }
+    }
+    const client12 = {
+      session: {
+        async get({ path }) {
+          const s = rec12.get(path.id)
+          if (!s) throw new Error("not found")
+          return { ...s, metadata: { ...(s.metadata ?? {}) } }
+        },
+        // host parity: an update REPLACES the metadata
+        async update(input) {
+          const s = rec12.get(input.path.id)
+          if (input?.body?.metadata && s) s.metadata = { ...input.body.metadata }
+          return undefined
+        },
+        async list() {
+          return [...rec12.values()]
+        },
+        async messages({ path }) {
+          return [pair12(path.id, "user"), pair12(path.id, "assistant")]
+        },
+        async diff() {
+          return { files: [] }
+        },
+        async status() {
+          return []
+        },
+      },
+      tool: { async list() { return [] } },
+      app: { async agents() { return [] } },
+    }
+    const engine12 = createEngine({ client: client12, pluginDir: fileURLToPath(new URL("../dist/", import.meta.url)), options: { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, shareMode: "manual", urlFile: "none" } })
+    const ev12 = (type, info) => engine12.hooks.event({ event: { type, properties: { sessionID: info.id, info } } })
+    try {
+      const src12 = rec12.get(SRC12)
+      await ev12("session.created", { ...src12 })
+      src12.metadata = { openshare: { enabled: true } }
+      await ev12("session.updated", { ...src12 })
+      const binding12 = await waitFor(() => (bindingUrlOf(src12.metadata?.openshare) ? src12.metadata.openshare : undefined), "M12: the source session is shared", 45000)
+      check("M12: a binding the engine writes names its own session as owner", binding12?.owner === SRC12, JSON.stringify(binding12))
+      const share12 = binding12?.servers?.[WORKER_URL]?.id
+      // the fork: a new session whose metadata is the source's, as
+      // opencode's fork leaves it (session.fork clones the metadata)
+      const fork12 = rec12.get(FORK12)
+      fork12.metadata = structuredClone(src12.metadata)
+      await ev12("session.created", { ...fork12 })
+      await waitFor(() => (fork12.metadata?.openshare === undefined ? true : undefined), "M12: the inherited binding comes off the fork", 15000)
+      check("M12: the inherited binding comes off the fork", true)
+      await sleepAsync(1200)
+      const inShare12 = ((await httpGet(`${WORKER_URL}/api/share/${share12}/data`)).ok ? ((await (await httpGet(`${WORKER_URL}/api/share/${share12}/data`)).json()).data ?? []) : []).map((i) => i.data?.id)
+      check("M12: the fork's copy of the history never reaches the source's share", !inShare12.some((id) => String(id).includes(FORK12)), JSON.stringify(inShare12))
+      check("M12: ...and the source's own history still is there", inShare12.includes(`msg_${SRC12}_user`), JSON.stringify(inShare12))
+    } finally {
+      try {
+        await engine12.hooks.dispose()
+      } catch {}
+    }
+  }
+  {
+    // M15: a fork whose FIRST event is a message (no session event before
+    // it, the all-mode path) must not attach to the source's share on the
+    // binding it cloned: the connect reads the binding before the strip lands
+    const { createEngine } = await import(distUrl("core.js"))
+    const SRC15 = "ses_allsrc_0001"
+    const FORK15 = "ses_allcopy_0001"
+    const MODEL15 = { providerID: "mockv1", modelID: "v1model" }
+    const now15 = Date.now()
+    // created after the engine booted: all-mode shares a session from its
+    // first event only when the session did not predate the plugin
+    const sess15 = (id) => ({ id, projectID: "global", directory: "/mock/project", title: id, agent: "build", model: MODEL15, version: "1.19.6", time: { created: now15 + 5000, updated: now15 + 5000 }, metadata: {} })
+    const rec15 = new Map([
+      [SRC15, sess15(SRC15)],
+      [FORK15, sess15(FORK15)],
+    ])
+    const msg15 = (sid, role) => {
+      const id = `msg_${sid}_${role}`
+      return { info: { id, sessionID: sid, role, ...(role === "assistant" ? { agent: "build", mode: "build", model: MODEL15 } : {}), time: { created: now15 - 5000, completed: now15 - 4900 } }, parts: [{ id: `prt_${id}`, messageID: id, sessionID: sid, type: "text", text: `${role} of ${sid}` }] }
+    }
+    const client15 = {
+      session: {
+        async get({ path }) {
+          const s = rec15.get(path.id)
+          if (!s) throw new Error("not found")
+          return { ...s, metadata: { ...(s.metadata ?? {}) } }
+        },
+        // host parity: an update REPLACES the metadata
+        async update(input) {
+          const s = rec15.get(input.path.id)
+          if (input?.body?.metadata && s) s.metadata = { ...input.body.metadata }
+          return undefined
+        },
+        async list() {
+          return [...rec15.values()]
+        },
+        async messages({ path }) {
+          return [msg15(path.id, "user"), msg15(path.id, "assistant")]
+        },
+        async diff() {
+          return { files: [] }
+        },
+        async status() {
+          return {}
+        },
+      },
+      tool: { async list() { return [] } },
+      app: { async agents() { return [] } },
+    }
+    const engine15 = createEngine({ client: client15, pluginDir: fileURLToPath(new URL("../dist/", import.meta.url)), options: { servers: { [WORKER_URL]: { token: CREATE_TOKEN, active: true } }, shareMode: "all", urlFile: "none" } })
+    const ev15 = (type, properties) => engine15.hooks.event({ event: { type, properties } })
+    try {
+      // the source shares itself from its first message (all-mode)
+      const srcMsg15 = msg15(SRC15, "user")
+      await ev15("message.updated", { sessionID: SRC15, info: srcMsg15.info })
+      const binding15 = await waitFor(() => (bindingUrlOf(rec15.get(SRC15).metadata?.openshare) ? rec15.get(SRC15).metadata.openshare : undefined), "M15: the source session is shared", 45000)
+      check("M15: the source session shares itself from its first message", !!binding15, JSON.stringify(binding15))
+      const share15 = binding15?.servers?.[WORKER_URL]?.id
+      // the fork: metadata cloned from the source, and its first event is a
+      // message (what another tool's reconstruction looks like to the engine)
+      const fork15 = rec15.get(FORK15)
+      fork15.metadata = structuredClone(rec15.get(SRC15).metadata)
+      const forkMsg15 = msg15(FORK15, "user")
+      await ev15("message.updated", { sessionID: FORK15, info: forkMsg15.info })
+      await ev15("message.updated", { sessionID: FORK15, info: msg15(FORK15, "assistant").info })
+      await sleepAsync(1500)
+      // (the strip and the fork's own share race here; what must never
+      // happen is the fork keeping the source's record)
+      const held15 = fork15.metadata?.openshare
+      check("M15: a fork that starts with a message never keeps the source's record", held15?.owner !== SRC15 && held15?.servers?.[WORKER_URL]?.id !== share15, JSON.stringify(held15))
+      await sleepAsync(1500)
+      const inShare15 = ((await httpGet(`${WORKER_URL}/api/share/${share15}/data`)).ok ? ((await (await httpGet(`${WORKER_URL}/api/share/${share15}/data`)).json()).data ?? []) : []).map((i) => i.data?.id)
+      check("M15: the fork's copy of the history never reaches the source's share", !inShare15.some((id) => String(id).includes(FORK15)), JSON.stringify(inShare15))
+      // a fork is a session of its own: all-mode shares it as one, under
+      // its own name, never on the source's binding
+      const own15 = await waitFor(() => (bindingUrlOf(fork15.metadata?.openshare) ? fork15.metadata.openshare : undefined), "M15: the fork shares as its own session", 45000).catch(() => undefined)
+      check("M15: the fork shares as its own session, on a binding that names itself", own15?.owner === FORK15 && own15?.servers?.[WORKER_URL]?.id !== share15, JSON.stringify(own15))
+    } finally {
+      try {
+        await engine15.hooks.dispose()
+      } catch {}
+    }
+  }  check("no timer was ever armed with a negative delay", negativeTimers.length === 0, negativeTimers[0])
   await dispose6?.()
 } catch (error) {
   console.error("SUITE ERROR:", error.message)

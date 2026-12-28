@@ -461,7 +461,7 @@ try {
       const file18 = join(spoolDirFor(currentConfig()), `${sid18}.sync-state.json`)
       check("F18a0: the dashboard's sync-state dir is the engine's (sandboxed) spool", file18.startsWith(sandbox), file18)
       mkdirSync(dirname(file18), { recursive: true })
-      const srv18 = { url: WORKER_URL, status: "live", mode: "live", watched: true, viewers: 1, intervalMs: 10000, baseMs: 10000, lastFlushAt: Date.now() - 2000, queued: false, pending: 0, pace: 2.5, hintMs: 500, paused: false, quotaUntil: null, socket: "ws", error: null, frozen: false, rev: 5, gov: { rows: 1240, fair: 8000, n: 7, budget: 70000 } }
+      const srv18 = { url: WORKER_URL, status: "live", mode: "live", watched: true, viewers: 1, busy: true, working: 0, intervalMs: 10000, baseMs: 10000, lastFlushAt: Date.now() - 2000, queued: false, pending: 0, pace: 2.5, hintMs: 500, paused: false, quotaUntil: null, socket: "ws", error: null, frozen: false, rev: 5, gov: { rows: 1240, fair: 8000, n: 7, budget: 70000 } }
       const publish18 = (gov) => {
         const text = JSON.stringify({ v: 1, sessionID: sid18, status: "live", busy: true, at: Date.now(), servers: [{ ...srv18, gov }] })
         writeFileSync(file18, text)
@@ -474,10 +474,10 @@ try {
       const dash18 = h18.state.menus.findLast((m) => /This session/.test(m.title))
       const syncRow18 = dash18?.options.find((o) => o.value === "__sync")
       check("F18a: the dashboard carries the Sync row", !!syncRow18, JSON.stringify(dash18?.options.map((o) => o.value)))
-      check("F18b: the Sync row reads watched, the interval and the stretch", syncRow18?.description === "watched · 1 viewer · every 10s · stretched ×2.5", syncRow18?.description)
+      check("F18b: the Sync row reads watched, the interval and the stretch", syncRow18?.description === "watched · 1 viewer · up to date · every 10s · stretched ×2.5", syncRow18?.description)
       const govRow18 = dash18?.options.find((o) => o.value === "__gov")
       check("F18c: operator numbers on the state show the budget row with a help page", /1,240 \/ 8,000 rows today · 7 active · pace ×2\.5/.test(govRow18?.description ?? "") && /## Server write budget/.test(govRow18?.help ?? ""), `${govRow18?.description} | ${(govRow18?.help ?? "").slice(0, 40)}`)
-      check("F18d: the Sync help page explains watched/unwatched", /Watched \(a viewer has the page open\): every 10s/.test(syncRow18?.help ?? "") && /Unwatched: every 4m/.test(syncRow18?.help ?? ""), (syncRow18?.help ?? "").slice(0, 80))
+      check("F18d: the Sync help page explains watched/unwatched", /Watched \(a viewer has the page open\): every \d+s/.test(syncRow18?.help ?? "") && /Unwatched: every 4m/.test(syncRow18?.help ?? ""), (syncRow18?.help ?? "").slice(0, 80))
       publish18(null)
       const h18b = mockHost(client)
       h18b.state.menuAnswers.push("__back", "action:exit")

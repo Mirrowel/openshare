@@ -224,11 +224,11 @@ const LABELS: Record<string, LabelMeta> = {
   },
   debounceMs: {
     label: "Sync interval (ms)",
-    help: "Persistence interval while a viewer has the page open; anything batched rides the next one. Turn-end batches flush immediately. Default 10000; clamped into the server policy window.",
+    help: "Persistence interval while a viewer has the page open; anything batched rides the next one. Turn-end batches flush immediately. Default 30000; clamped into the server policy window.",
     kind: "number",
     section: "Sharing",
     info: "A rate limit anchored at the previous flush, not a restart-on-every-event debounce: an update arriving AFTER the interval flushes instantly; anything earlier rides the next tick. Turn-end batches (idle) always flush immediately regardless of this value.\n\nThis interval applies while at least one viewer has the share page open (the sidebar chip says \"watched\"). With no viewer the Unwatched sync interval applies instead. The server clamps both into its allowed window (DEBOUNCE_MIN_MS..DEBOUNCE_MAX_MS, default 1000..3600000), and under load its write governor may stretch them further (the chip turns blue).",
-    def: "10000",
+    def: "30000",
   },
   syncMode: {
     label: "Sync mode",
@@ -1866,7 +1866,7 @@ export async function settingsDialog(host: ShareHostApi, startAtSession?: string
     })
     groups.push({
       id: "config",
-      summary: `sync ${cfg.syncMode === "turn" ? "turn end" : seconds(cfg.debounceMs, 10000)}/${seconds(cfg.unwatchedDebounceMs, 240000)}${cfg.syncMode === "turn" ? " unwatched" : ""} · TTL ${fmtHours(cfg.ttlHours ?? 2160)} · auth ${cfg.authLogin ? "on" : "off"}`,
+      summary: `sync ${cfg.syncMode === "turn" ? "turn end" : seconds(cfg.debounceMs, 30000)}/${seconds(cfg.unwatchedDebounceMs, 240000)}${cfg.syncMode === "turn" ? " unwatched" : ""} · TTL ${fmtHours(cfg.ttlHours ?? 2160)} · auth ${cfg.authLogin ? "on" : "off"}`,
       help: `Every general (all-shares) setting in one place: connection (server URL, config set), sharing (mode, cadence, TTL, model label, redaction, meta labels), read-auth defaults, advanced plumbing (spool, url file, stderr) — plus the config-file tools (write target, source map).\n\nThese are the DEFAULTS tier: per-server defaults and per-share overrides beat them.`,
     })
     groups.push({

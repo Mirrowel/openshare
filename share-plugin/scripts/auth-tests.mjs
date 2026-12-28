@@ -669,6 +669,18 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     })
     const seen2 = await second
     ok("T43f a re-attached viewer moves the join counter while the count returns to 1", seen2.n === 1 && seen2.joins === 2, JSON.stringify(seen2))
+    // a hidden tab is no viewer: it says so over its socket, keeps that
+    // socket (it stays current), says nothing more while it stays hidden,
+    // and counts again the moment it is back
+    const hidden43 = w.waitNext("viewers")
+    hv.send(JSON.stringify({ op: "watch", on: false }))
+    const hid = await hidden43
+    hv.send(JSON.stringify({ op: "watch", on: false }))
+    hv.send("not json")
+    const back43 = w.waitNext("viewers")
+    hv.send(JSON.stringify({ op: "watch", on: true }))
+    const sho = await back43
+    ok("T43h a hidden tab is no viewer, and its return counts it again with no new join", hid.n === 0 && sho.n === 1 && sho.joins === 2, JSON.stringify([hid, sho]))
     await new Promise((r) => setTimeout(r, 300))
     const bootRev = got.filter((f) => f.op === "frame").at(-1)?.rev ?? 0
     const hinted = { type: "message", sessionID: "ses_t43", data: { id: "msg_t43h", type: "assistant", time: { created: 1 }, content: [{ type: "text", id: "prt_t43h", text: "HINTED" }] } }
@@ -687,6 +699,104 @@ worker1 = await startBackend(suiteDir, { configSuffix: "priv", name: "b1", vars:
     ok("T43e a hint while the viewer is gone is a no-op", still.json?.rev === bootRev && !JSON.stringify(still.json).includes("msg_t43h"), `rev ${still.json?.rev}`)
     w.close()
     await req(W1, "DELETE", `/api/share/${init43.id}`, { token: CREATE_TOKEN })
+  }
+
+  // T47 - the usage view: an admin's ack says what the day's rows went
+  // to and which flush asked for them (one content row per sync that
+  // changed something, whatever it carries); a frame naming no reason
+  // counts as other. Worker only: Bun has no row quota
+  {
+    const w = wsSession(W1, CREATE_TOKEN)
+    await w.open()
+    w.send({ op: "init", create: { sessionID: "ses_t47" } })
+    const init = await w.wait("init")
+    w.send({ op: "sync", seq: 1, items: [{ type: "session", data: { id: "ses_t47", title: "t47" } }], status: "live", why: "connect" })
+    const a1 = await w.wait("ack")
+    w.send({ op: "sync", seq: 2, items: [{ type: "message", sessionID: "ses_t47", data: { id: "msg_t47a", type: "assistant", time: { created: 1 }, content: [{ type: "text", id: "prt_t47a", text: "x" }] } }], why: "sync" })
+    const a2 = await w.waitNext("ack")
+    w.send({ op: "sync", seq: 3, items: [{ type: "message", sessionID: "ses_t47", data: { id: "msg_t47a", type: "assistant", time: { created: 1 }, completed: 2, content: [{ type: "text", id: "prt_t47a", text: "xy" }] } }] })
+    const a3 = await w.waitNext("ack")
+    const k = a3.gov?.kinds ?? {}
+    const t = a3.gov?.triggers ?? {}
+    ok("T47 an admin ack carries the usage view: one content row per sync, by class and by the flush that asked", BACKEND === "bun" ? a3.gov?.kinds === undefined : k.content === 3 && k.skeleton === 1 && k.control === 1 && t.connect === 3 && t.sync === 1 && t.other === 1 && Object.values(k).reduce((s, n) => s + n, 0) === a3.gov.rows, JSON.stringify(a3.gov))
+    ok("T47b the first ack already counts its own rows", BACKEND === "bun" || ((a1.gov?.kinds?.content ?? 0) >= 1 && (a1.gov?.triggers?.connect ?? 0) >= 1), JSON.stringify(a1.gov))
+    w.close()
+    await req(W1, "DELETE", `/api/share/${init.id}`, { token: CREATE_TOKEN })
+  }
+
+  // T48 - the working set on the wire: a sync carries it and the ack names
+  // it, an unpaged viewer's hand-built first frame parses with it stored,
+  // a frame that only moves the set lands (one row, no rev) and tells the
+  // viewer, the same set again is a no-op, and a viewer's oversized
+  // message is ignored
+  {
+    const w = wsSession(W1, CREATE_TOKEN)
+    await w.open()
+    w.send({ op: "init", create: { sessionID: "ses_t48" } })
+    const init = await w.wait("init")
+    w.send({ op: "sync", seq: 1, items: [{ type: "session", data: { id: "ses_t48", title: "t48" } }, { type: "message", sessionID: "ses_t48", data: { id: "msg_t48", type: "assistant", time: { created: 1 }, content: [{ type: "text", id: "prt_t48", text: "x" }] } }], status: "live", busy: ["ses_t48"] })
+    const a1 = await w.wait("ack")
+    ok("T48 a sync carries its working set and the ack names it", a1.busy?.ses_t48 === 1, JSON.stringify(a1.busy))
+    // an unpaged viewer: its first frame is hand-built JSON on both backends
+    const v = new WebSocket(W1.replace("http", "ws") + "/api/share/" + init.id + "/ws")
+    const got = []
+    v.onmessage = (m) => got.push(String(m.data))
+    await new Promise((resolve, reject) => {
+      v.onopen = () => resolve(undefined)
+      v.onerror = () => reject(new Error("viewer ws failed"))
+      setTimeout(() => reject(new Error("viewer open timeout")), 8000)
+    })
+    await new Promise((r) => setTimeout(r, 400))
+    const parsed = () => got.map((s) => { try { return JSON.parse(s) } catch { return { bad: s.slice(0, 80) } } })
+    const first = parsed().find((f) => f.op === "frame")
+    ok("T48 an unpaged viewer's first frame parses and carries the working set", first?.bad === undefined && first?.busy?.ses_t48 === 1, JSON.stringify(first?.bad ?? first?.busy))
+    const rev = a1.rev
+    w.send({ op: "sync", seq: 2, items: [], busy: ["ses_t48", "ses_t48kid"] })
+    const a2 = await w.waitNext("ack")
+    ok("T48 a frame that only moves the working set lands and moves no rev", a2.ok === true && a2.noop !== true && a2.rev === rev && a2.busy?.ses_t48kid === 1, JSON.stringify(a2))
+    w.send({ op: "sync", seq: 3, items: [], busy: ["ses_t48", "ses_t48kid"] })
+    const a3 = await w.waitNext("ack")
+    ok("T48 the same set again is a no-op", a3.noop === true, JSON.stringify(a3))
+    await new Promise((r) => setTimeout(r, 300))
+    const told = parsed().some((f) => f.op === "frame" && f.busy?.ses_t48kid === 1)
+    ok("T48 the viewer is told of the move", told, got.length + " frames")
+    v.send("x".repeat(5000))
+    await new Promise((r) => setTimeout(r, 250))
+    ok("T48 an oversized viewer message changes nothing and kills nothing", v.readyState === 1, "viewer readyState " + v.readyState)
+    v.close()
+    w.close()
+    await req(W1, "DELETE", `/api/share/${init.id}`, { token: CREATE_TOKEN })
+  }
+
+  // T49 - a hint carries the working set: the plugin names it on every hint
+  // and the relay passes it to viewers (both backends; an unsafe id drops)
+  {
+    const w = wsSession(W1, CREATE_TOKEN)
+    await w.open()
+    w.send({ op: "init", create: { sessionID: "ses_t49" } })
+    const init = await w.wait("init")
+    w.send({ op: "sync", seq: 1, items: [{ type: "session", data: { id: "ses_t49", title: "t49" } }], status: "live", busy: ["ses_t49"] })
+    const a1 = await w.wait("ack")
+    const v = new WebSocket(W1.replace("http", "ws") + "/api/share/" + init.id + "/ws?paged=1")
+    const got = []
+    v.onmessage = (m) => got.push(String(m.data))
+    await new Promise((resolve, reject) => {
+      v.onopen = () => resolve(undefined)
+      v.onerror = () => reject(new Error("viewer ws failed"))
+      setTimeout(() => reject(new Error("viewer open timeout")), 8000)
+    })
+    await new Promise((r) => setTimeout(r, 300))
+    const before = got.length
+    w.send({ op: "hint", rev: a1.rev, hseq: 1, snapshot: true, e: [], busy: ["ses_t49", "ses_t49kid", "__proto__"] })
+    let hint
+    for (let i = 0; i < 40 && !hint; i++) {
+      await new Promise((r) => setTimeout(r, 125))
+      hint = got.slice(before).map((s) => { try { return JSON.parse(s) } catch { return null } }).find((f) => f?.op === "hint")
+    }
+    ok("T49 a hint reaches the viewer with its working set", Array.isArray(hint?.busy) && hint.busy.includes("ses_t49") && hint.busy.includes("ses_t49kid") && !hint.busy.includes("__proto__"), JSON.stringify(hint))
+    v.close()
+    w.close()
+    await req(W1, "DELETE", `/api/share/${init.id}`, { token: CREATE_TOKEN })
   }
 
   // T45 - the operator numbers (gov) ride init-ok and acks for the ADMIN

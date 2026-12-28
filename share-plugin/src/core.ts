@@ -118,7 +118,7 @@ type Binding = { id: string; secret: string; rev: number; url: string }
  *  unknown (its handshake had not answered): it holds the flush's ORIGINAL
  *  items and becomes the frames that server takes once the handshake did
  *  (see materialize). */
-type PendingFrame = { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; seal?: true; raw?: true }
+type PendingFrame = { items: unknown[]; status: string; seq?: number; wire?: string; sent?: boolean; seal?: true; raw?: true; busy?: string[]; why?: string }
 
 /** Unanswered sends of ONE frame in a row before it is set aside. */
 const FRAME_STRIKES = 3
@@ -247,8 +247,22 @@ type SessionState = {
    * new content ride the cadence; an event on a settled session is a
    * user's or the host's action and lands at once */
   busy: boolean
+  /** subagent sessions the host reports working right now (their status
+   * events route to the parent's state); each rides every frame as part
+   * of the share's working set */
+  busyKids: Set<string>
+  /** subagents already running when the engine met the share (a plugin
+   * restart inside a turn): the host republishes no busy for work that is
+   * already under way, so the status map read at activation is the only
+   * word on them until they idle */
+  hostBusy: Set<string>
   badSignal: boolean
   lastSentStatus: string | null
+  /** the working set the last frame built named, joined: a change in it
+   * alone is a frame too */
+  lastSentBusy: string
+  /** the working set last told to watched viewers by hint */
+  hintBusyKey: string
   /** the next flush that carries items ends a session backfill: its last
    * chunk tells the server to seal (the window then holds the whole
    * backfill). Set when a backfill queued items; a flush with no items
@@ -531,6 +545,25 @@ function shareFlag(info: SessionInfo | undefined): { enabled: boolean; opts: Ses
     if (o.paused === true) opts.paused = true
   }
   return { enabled: true, opts: Object.keys(opts).length ? opts : undefined }
+}
+
+/** The session a binding was written for, when it says so. The engine
+ * stamps `owner` on every binding it writes: a fork (opencode's own, or
+ * another tool's reconstruction) clones the source session's metadata
+ * with the binding in it, and one that names another session was
+ * inherited, not made for this one. A binding from before the stamp
+ * names no owner and is honored as before. */
+function bindingOwner(info: SessionInfo | undefined): string | undefined {
+  const raw = info?.metadata?.[METADATA_KEY]
+  const owner = raw && typeof raw === "object" ? (raw as { owner?: unknown }).owner : undefined
+  return typeof owner === "string" && owner ? owner : undefined
+}
+
+/** A session record without its (inherited) share binding: everything the
+ * flag readers test then reads "not shared". */
+function withoutBinding(info: SessionInfo | undefined): SessionInfo | undefined {
+  if (!info) return info
+  return { ...info, metadata: { ...(info.metadata ?? {}), [METADATA_KEY]: undefined } }
 }
 
 /** The LIVE engine's resolved target urls (shared module state: the TUI
@@ -962,8 +995,12 @@ export function createEngine(deps: EngineDeps): Engine {
     remotes: new Map(),
         status: "live",
         busy: false,
+        busyKids: new Set(),
+        hostBusy: new Set(),
         badSignal: false,
     lastSentStatus: null,
+    lastSentBusy: "",
+    hintBusyKey: "",
     closed: false,
     lastError: null,
     ttlClamped: null,
@@ -1076,11 +1113,19 @@ export function createEngine(deps: EngineDeps): Engine {
       const type = map && typeof map === "object" ? (map as Record<string, { type?: string }>)[st.sid]?.type : undefined
       if (type === "busy" || type === "retry") {
         st.status = "live"
+        st.busy = true
         if (type === "retry") st.badSignal = true
       } else {
         // idle (or absent from the map = not running): completed unless
         // the backfilled history shows errors (resolved after backfill)
         st.status = "completed"
+      }
+      // subagents already running are in the same map (the host republishes
+      // no busy for them); they count once a task call names them
+      if (map && typeof map === "object") {
+        for (const [id, s] of Object.entries(map as Record<string, { type?: string }>)) {
+          if (id !== st.sid && (s?.type === "busy" || s?.type === "retry")) st.hostBusy.add(id)
+        }
       }
     } catch {
       // status unknown: keep "live" (a prompt may be running)
@@ -1185,6 +1230,13 @@ export function createEngine(deps: EngineDeps): Engine {
     st.bindingQueried = true
     try {
       const info = await sessionInfo(st.client, st.sid)
+      // a binding another session wrote (a fork clones the source's
+      // metadata, this included) is not this session's share, whatever its
+      // shape: the strip (forgetInherited) may still be on its way
+      if (bindingOwner(info) !== undefined && bindingOwner(info) !== st.sid) {
+        forgetInherited(st.sid)
+        return
+      }
       const b = info?.metadata?.[METADATA_KEY]
       if (b && typeof b === "object") {
         const record = b as Record<string, unknown>
@@ -1255,7 +1307,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // written in BOTH modes. All-mode bindings without `enabled` made the
     // TUI gate fall through to the consent dialog on an already-shared
     // session; live is uniformly "url && enabled !== false".
-    const value: Record<string, unknown> = { v: 2, servers, enabled: true }
+    const value: Record<string, unknown> = { v: 2, servers, enabled: true, owner: st.sid }
     if (mode === "manual" && st.opts) value.opts = st.opts
     if (st.lastError) value.lastError = st.lastError
     if (st.ttlClamped) value.ttlClamped = st.ttlClamped
@@ -1495,9 +1547,14 @@ export function createEngine(deps: EngineDeps): Engine {
   const chunkItems = (items: unknown[], maxItems: number, maxBytes: number): unknown[][] =>
     chunkedFrames(items, maxItems, maxBytes).map((c) => c.items)
   /** the wire sync frame, built by concatenation over the prebuilt items
-   * JSON - byte-identical to JSON.stringify({op,items,status,seq[,seal]}) */
-  const syncFrameStr = (itemsJson: string, status: string, seq: number | undefined, seal?: true) =>
-    `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${seal ? `,"seal":true` : ""}}`
+   * JSON - byte-identical to JSON.stringify({op,items,status,seq[,seal][,busy][,why]}) */
+  const syncFrameStr = (itemsJson: string, status: string, seq: number | undefined, seal?: true, extra = "") =>
+    `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${seal ? `,"seal":true` : ""}${extra}}`
+  /** The two facts every frame carries beside its items: which sessions
+   * the host reports working right now (the root first), and what made
+   * this flush - the server keeps the first on the share and counts the
+   * second. A frame from before either existed carries neither. */
+  const frameExtra = (f: PendingFrame) => `${f.busy ? `,"busy":${JSON.stringify(f.busy)}` : ""}${f.why ? `,"why":${JSON.stringify(f.why)}` : ""}`
   const wsSendRaw = (r: RemoteState, s: string) => {
     if (debugEvents) log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`)
     try {
@@ -1508,17 +1565,18 @@ export function createEngine(deps: EngineDeps): Engine {
     return true
   }
   const sendSync = (r: RemoteState, f: PendingFrame) => {
-    if (!f.items.length) return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq })
+    if (!f.items.length) return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq, ...(f.busy ? { busy: f.busy } : {}), ...(f.why ? { why: f.why } : {}) })
     // prebuilt wire (the hot flush path): one serialization total
     if (f.wire) return wsSendRaw(r, f.wire)
     // replayed/legacy frames: chunk-shaped by construction - only an
     // oversize one (a pre-chunking spool line) needs re-splitting
     const itemsJson = JSON.stringify(f.items)
+    const extra = frameExtra(f)
     if (f.items.length <= SYNC_FRAME_ITEMS && itemsJson.length <= SYNC_FRAME_BYTES) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.seal))
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.seal, extra))
     }
     const parts = chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES)
-    for (const [i, c] of parts.entries()) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.seal && i === parts.length - 1 ? true : undefined))
+    for (const [i, c] of parts.entries()) wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.seal && i === parts.length - 1 ? true : undefined, extra))
     return true
   }
 
@@ -1603,6 +1661,13 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     r.pending = r.pending.filter((p) => p !== f)
     r.rejected++
+    // the frame never landed: a working set it was the last to name must be
+    // said again by a later flush, or the server keeps the previous one
+    // until something else changes
+    if (f.busy && f.busy.join(",") === st.lastSentBusy) {
+      st.lastSentBusy = ""
+      scheduleFlush(st, "sync")
+    }
     logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} set aside (${why}) - the share is missing: ${summary || "nothing"}${f.items.length > 8 ? ", ..." : ""}`)
     // the queue without the frame is written at once, not on the save
     // timer: a crash between the two files would replay a frame that
@@ -2268,7 +2333,7 @@ export function createEngine(deps: EngineDeps): Engine {
         if (st.queue.size) {
           chain = chain
             .then(() => {
-              flush(st)
+              flush(st, false, "join")
             })
             .catch((e) => logError("viewer flush error", (e as Error)?.message || e))
         } else if (r.pending.some((f) => !f.sent)) {
@@ -2603,7 +2668,7 @@ export function createEngine(deps: EngineDeps): Engine {
           }
         }
       } else if (st.queue.size) {
-        flush(st)
+        flush(st, false, "connect")
       }
       if (wasFanoutCreate) {
         // a server joined an ALREADY-live session (fan-out add, or a
@@ -2781,7 +2846,20 @@ export function createEngine(deps: EngineDeps): Engine {
   }
 
   // ---- flush -------------------------------------------------------------
-  const frameFrom = (st: SessionState) => {
+  /** What made a flush; the frame carries it so the server can count its
+   * rows by trigger. */
+  type FlushWhy = "sync" | "turn" | "child" | "settle" | "join" | "connect" | "hint" | "final"
+  /** The share's working set: the root while its own turn runs, then
+   * every tracked subagent the host reports working (by its status
+   * events, or by the status map read at activation). */
+  const busyOf = (st: SessionState): string[] => {
+    const out = st.busy ? [st.sid] : []
+    for (const id of st.busyKids) if (childToParent.get(id) === st.sid) out.push(id)
+    for (const id of st.hostBusy) if (childToParent.get(id) === st.sid && !out.includes(id)) out.push(id)
+    return out
+  }
+
+  const frameFrom = (st: SessionState, why: FlushWhy) => {
     // stamps run at frame time: the whole family's data is indexed by now
     // (child prompts are created during the task call, well inside the
     // flush debounce), and any re-enqueued message lands in this frame
@@ -2805,11 +2883,19 @@ export function createEngine(deps: EngineDeps): Engine {
     }
     hintRebase(st, items)
     const statusChanged = st.status !== st.lastSentStatus
-    if (!items.length && !statusChanged) {
+    // the working set is part of what a frame says: a subagent starting or
+    // stopping with no content of its own is a frame too, or the viewer's
+    // "who is working" waits for the next message (and the server's stored
+    // set keeps a finished subagent until one lands)
+    const busy = busyOf(st)
+    const busyKey = busy.join(",")
+    const busyChanged = busyKey !== st.lastSentBusy
+    if (!items.length && !statusChanged && !busyChanged) {
       if (debugEvents) log(`flush skip (no items, status ${st.status}==${st.lastSentStatus})`)
       return null
     }
     st.lastSentStatus = st.status
+    st.lastSentBusy = busyKey
     if (debugEvents) {
       const kinds = new Map<string, number>()
       for (const it of items) {
@@ -2824,7 +2910,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // the payloads that overflowed it (text and tool calls intact, the
     // picture missing, never half a picture). Which server gets which is
     // decided per remote in the flush, once that remote said what it takes.
-    return { items, status: st.status }
+    return { items, status: st.status, busy, why }
   }
 
   /** What a server takes, as far as the engine knows: its handshake's
@@ -2843,11 +2929,13 @@ export function createEngine(deps: EngineDeps): Engine {
         continue
       }
       const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true, shrinkOne))
-      if (!own.length) out.push({ items: [] as unknown[], status: f.status, seq: ++nextSeq })
+      if (!own.length) out.push({ items: [] as unknown[], status: f.status, seq: ++nextSeq, busy: f.busy, why: f.why })
       for (const [ci, c] of own.entries()) {
         const seq = ++nextSeq
         const seal = f.seal && ci === own.length - 1 ? (true as const) : undefined
-        out.push({ items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) })
+        const shaped: PendingFrame = { items: c.items, status: f.status, seq, seal, busy: f.busy, why: f.why }
+        shaped.wire = syncFrameStr(c.json, f.status, seq, seal, frameExtra(shaped))
+        out.push(shaped)
       }
     }
     r.pending = out
@@ -2911,7 +2999,7 @@ export function createEngine(deps: EngineDeps): Engine {
     }, Math.max(0, wait))
   }
 
-  const flush = (st: SessionState, force = false): Promise<unknown> | undefined => {
+  const flush = (st: SessionState, force = false, why: FlushWhy = "sync"): Promise<unknown> | undefined => {
     if (st.closed) return
     // a picture without its smaller copy yet is encoded first, once; the
     // queue keeps everything until then and the flush runs again
@@ -2927,14 +3015,14 @@ export function createEngine(deps: EngineDeps): Engine {
           const forced = st.shrinkForce
           st.shrinking = undefined
           st.shrinkForce = false
-          return flush(st, forced)
+          return flush(st, forced, why)
         }
         const run = shrinker.ensure(pending).then(again, again)
         st.shrinking = run
         return run
       }
     }
-    const f = frameFrom(st)
+    const f = frameFrom(st, why)
     if (!f) return
     // fan out to every remote; each carries its own pending copy and acks
     // independently. Remotes mid-handshake or auth-blocked just buffer.
@@ -2964,7 +3052,7 @@ export function createEngine(deps: EngineDeps): Engine {
         const seq = ++nextSeq
         const seal = st.sealNext ? (true as const) : undefined
         if (seal) sealed = true
-        const held: PendingFrame = { items: f.items, status: f.status, seq, seal, raw: true }
+        const held: PendingFrame = { items: f.items, status: f.status, seq, seal, raw: true, busy: f.busy, why: f.why }
         r.pending.push(held)
         spoolAppend(st, r, held)
       } else if (own.length) {
@@ -2976,14 +3064,15 @@ export function createEngine(deps: EngineDeps): Engine {
         for (const [ci, c] of own.entries()) {
           const seq = ++nextSeq
           const seal = ci === sealAt ? (true as const) : undefined
-          const cf: PendingFrame = { items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) }
+          const cf: PendingFrame = { items: c.items, status: f.status, seq, seal, busy: f.busy, why: f.why }
+          cf.wire = syncFrameStr(c.json, f.status, seq, seal, frameExtra(cf))
           r.pending.push(cf)
           spoolAppend(st, r, cf)
         }
       } else {
         // status-only frame (empty items): one chunk-less frame
         const seq = ++nextSeq
-        const cf: PendingFrame = { items: [] as unknown[], status: f.status, seq }
+        const cf: PendingFrame = { items: [] as unknown[], status: f.status, seq, busy: f.busy, why: f.why }
         r.pending.push(cf)
         spoolAppend(st, r, cf)
       }
@@ -3068,6 +3157,8 @@ export function createEngine(deps: EngineDeps): Engine {
     let status: string | undefined
     const sentSeqs = new Set<number>()
     let seal = false
+    let busy: string[] | undefined
+    let why: string | undefined
     for (const f of r.pending) {
       for (const it of f.items as unknown[]) {
         const k = httpDedupeKey(it)
@@ -3077,6 +3168,8 @@ export function createEngine(deps: EngineDeps): Engine {
       if (f.status) status = f.status
       if (typeof f.seq === "number") sentSeqs.add(f.seq)
       if (f.seal) seal = true
+      if (f.busy) busy = f.busy
+      if (f.why) why = f.why
     }
     const items = [...byKey.values(), ...unkeyed]
     const cred = credOf(r.url)
@@ -3092,7 +3185,7 @@ export function createEngine(deps: EngineDeps): Engine {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...(cred.credential ? { authorization: `Bearer ${cred.credential}` } : {}) },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...(seal && ci === chunks.length - 1 ? { seal: true } : {}) }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...(seal && ci === chunks.length - 1 ? { seal: true } : {}), ...(busy ? { busy } : {}), ...(why ? { why } : {}) }),
         signal: AbortSignal.timeout(15000),
       }).catch(() => null)
       if (!res || !res.ok) {
@@ -3112,7 +3205,7 @@ export function createEngine(deps: EngineDeps): Engine {
             const headers = { "content-type": "application/json", ...(cred.credential ? { authorization: `Bearer ${cred.credential}` } : {}) }
             for (const f of [...r.pending]) {
               if (!sentSeqs.has(f.seq as number)) continue
-              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status, ...(f.seal ? { seal: true } : {}) }), signal: AbortSignal.timeout(15000) }).catch(() => null)
+              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status, ...(f.seal ? { seal: true } : {}), ...(f.busy ? { busy: f.busy } : {}), ...(f.why ? { why: f.why } : {}) }), signal: AbortSignal.timeout(15000) }).catch(() => null)
               const answer = (one?.ok ? await one.json().catch(() => ({})) : {}) as { rev?: number; pace?: unknown; attsGone?: string[] }
               if (one?.ok) {
                 r.ackedRev = answer.rev ?? r.ackedRev
@@ -3197,7 +3290,7 @@ export function createEngine(deps: EngineDeps): Engine {
     st.parkedProbe = null
   }
 
-  const scheduleFlush = (st: SessionState) => {
+  const scheduleFlush = (st: SessionState, why: FlushWhy = "sync") => {
     if (st.timer) return
     // sync interval is a rate limit anchored at the PREVIOUS flush: an
     // event arriving after the interval already elapsed flushes
@@ -3227,10 +3320,10 @@ export function createEngine(deps: EngineDeps): Engine {
       // its own final flush explicitly.
       chain = chain
         .then(() => {
-          flush(st)
+          flush(st, false, why)
         })
         .catch((e) => logError("flush error", (e as Error)?.message || e))
-    }, wait)
+    }, Math.max(0, wait))
   }
 
   const homeDir = (() => { try { return homedir() } catch { return "" } })()
@@ -3238,6 +3331,31 @@ export function createEngine(deps: EngineDeps): Engine {
   const redactionRules = activeRules(userPatterns)
 
   // ---- task-spawned children ----------------------------------------------
+  const inheritedCleared = new Set<string>()
+  /** Take another session's binding off this one (see bindingOwner): the
+   * read-modify-write runs inside the session's binding queue like every
+   * metadata write, and only a record that still names another owner is
+   * touched (an explicit share that landed first keeps its own record). */
+  const forgetInherited = (sid: string) => {
+    if (inheritedCleared.has(sid)) return
+    inheritedCleared.add(sid)
+    const client = deps.client
+    if (!client) return
+    const query = deps.directory ? { query: { directory: deps.directory } } : {}
+    chain = chain
+      .then(() =>
+        queueBindingWrite(sid, async () => {
+          const info = unwrap(await client.session.get({ path: { id: sid }, ...query })) as SessionInfo | undefined
+          const owner = bindingOwner(info)
+          if (owner === undefined || owner === sid) return
+          const metadata = { ...(info?.metadata ?? {}) }
+          delete metadata[METADATA_KEY]
+          unwrap(await client.session.update({ path: { id: sid }, body: { metadata }, ...query }))
+          log(`share binding inherited from another session removed from ${sid.slice(0, 18)}`)
+        }),
+      )
+      .catch((e) => log("inherited binding not removed:", (e as Error)?.message || e))
+  }
   // A child session belongs to the share ONLY when a task/subagent tool
   // call in the parent names it (`state.metadata.sessionID`, stamped by
   // both hosts). Any other session with this parent's id - the Magic
@@ -3525,6 +3643,12 @@ export function createEngine(deps: EngineDeps): Engine {
   const hintRecipients = (st: SessionState) =>
     st.paused ? [] : [...st.remotes.values()].filter((r) => r.watched && r.viewers > 0 && r.wsReady && !r.pending.length && !r.pausedRemote && !r.frozenRemote && !r.quotaRemote)
 
+  /** The working set as a hint frame's last field. Hints are never stored,
+   * so a watched viewer learns who is working the moment it changes; the
+   * stored set follows at the next sync (hints extend the persisted state,
+   * this field rides along without being part of what a sync rebases). */
+  const hintBusy = (st: SessionState) => `"busy":${JSON.stringify(busyOf(st))}`
+
   const emitHints = (st: SessionState) => {
     if (st.closed) return
     const live = hintRecipients(st)
@@ -3565,14 +3689,14 @@ export function createEngine(deps: EngineDeps): Engine {
       // what cannot be hinted is persisted: the flush re-bases every
       // viewer on it, and the ack re-opens the hint stream past it
       for (const r of live) r.forceNext = true
-      chain = chain.then(() => flush(st)).catch((e) => logError("hint overflow flush error", (e as Error)?.message || e))
+      chain = chain.then(() => flush(st, false, "hint")).catch((e) => logError("hint overflow flush error", (e as Error)?.message || e))
       if (!entries.length) return
     }
     if (!entries.length) {
       if (!snapshot) return
       // nothing changed since the last persist: an empty snapshot still
       // opens the newcomer's stream
-      for (const r of live) wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${(r.hseq += 1)},"snapshot":true,"e":[]}`)
+      for (const r of live) wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${(r.hseq += 1)},"snapshot":true,"e":[],${hintBusy(st)}}`)
       st.hintEmits++
       for (const r of live) r.hintSeen = st.hintEmits
       return
@@ -3596,7 +3720,7 @@ export function createEngine(deps: EngineDeps): Engine {
       r.hintSeen = st.hintEmits
       for (const f of frames) {
         r.hseq += 1
-        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq}${snapshot ? ',"snapshot":true' : ""},"e":[${f.join(",")}]}`)
+        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq}${snapshot ? ',"snapshot":true' : ""},"e":[${f.join(",")}],${hintBusy(st)}}`)
       }
     }
   }
@@ -3672,6 +3796,8 @@ export function createEngine(deps: EngineDeps): Engine {
         status: st.status,
         watched: r.viewers > 0,
         viewers: r.viewers,
+        busy: st.busy,
+        working: busyOf(st).filter((id) => id !== st.sid).length,
         intervalMs: Number.isFinite(event) ? event : null,
         lastFlushAt: r.lastFlushAt || null,
         queued: st.queue.size > 0,
@@ -3714,7 +3840,23 @@ export function createEngine(deps: EngineDeps): Engine {
       }
     }
   }
+  /** A change in the working set is told to watched viewers at once, on a
+   * hint of its own: the next content hint would carry it too, but a
+   * subagent starting or stopping often comes with no text for a while */
+  const emitBusyHint = (st: SessionState) => {
+    if (st.closed) return
+    const key = busyOf(st).join(",")
+    if (key === st.hintBusyKey) return
+    st.hintBusyKey = key
+    const live = hintRecipients(st)
+    if (!live.length) return
+    for (const r of live) wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${(r.hseq += 1)},"e":[],${hintBusy(st)}}`)
+    st.hintEmits++
+    for (const r of live) r.hintSeen = st.hintEmits
+  }
+
   const schedulePublish = (st: SessionState) => {
+    emitBusyHint(st)
     if (st.closed || st.syncStateTimer) return
     st.syncStateTimer = setTimeout(() => {
       st.syncStateTimer = null
@@ -3735,7 +3877,21 @@ export function createEngine(deps: EngineDeps): Engine {
    * token, so an ack without them (the token changed) clears the old ones. */
   const noteGov = (r: RemoteState, raw: unknown) => {
     const g = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined
-    const gov: SyncGov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0, ...(Number(g?.bytes) > 0 ? { bytes: Number(g?.bytes) } : {}) }
+    const counts = (x: unknown) =>
+      x && typeof x === "object"
+        ? Object.fromEntries(Object.entries(x as Record<string, unknown>).filter(([, v]) => Number(v) > 0).map(([k, v]) => [k, Number(v)]))
+        : undefined
+    const kinds = counts(g?.kinds)
+    const triggers = counts(g?.triggers)
+    const gov: SyncGov = {
+      rows: Number(g?.rows) || 0,
+      fair: Number(g?.fair) || 0,
+      n: Number(g?.n) || 1,
+      budget: Number(g?.budget) || 0,
+      ...(Number(g?.bytes) > 0 ? { bytes: Number(g?.bytes) } : {}),
+      ...(kinds && Object.keys(kinds).length ? { kinds } : {}),
+      ...(triggers && Object.keys(triggers).length ? { triggers } : {}),
+    }
     r.gov = g && (gov.rows || gov.fair || gov.budget) ? gov : undefined
   }
   // Wave 3 preflight counts: the module-level accessor delegates here
@@ -5187,6 +5343,16 @@ export function createEngine(deps: EngineDeps): Engine {
     // is lost by dropping the live events
     if (!parent && info?.parentID) return
 
+    if (bindingOwner(info) !== undefined && bindingOwner(info) !== sid) {
+      // the binding was cloned in from another session (a fork): it is
+      // not this session's share. It comes off once, so the TUI shows no
+      // share for a session that has none, and a later explicit share
+      // starts clean. Manual mode then leaves the session unshared;
+      // all-mode treats it as the new session it is
+      forgetInherited(sid)
+      info = withoutBinding(info)
+    }
+
     if (mode === "manual") {
       if (parent) {
         // children follow their parent's share; a child event never
@@ -5313,22 +5479,33 @@ export function createEngine(deps: EngineDeps): Engine {
             // invalidates a pending settle. v1.18 republishes the status/idle
             // pair on failure paths, and a repeated idle must NOT void it or
             // the share stays on live forever.
-            st.statusEpoch++
-            st.busy = true
+            // ONLY THE ROOT's own status is the turn's. A child's busy used
+            // to run this branch whole: it marked the root busy and voided
+            // a pending settle, and the child's later idle cleared only
+            // itself, so the root read as working until its own next idle
+            // and a share could stay live with nobody working. Past the
+            // root's idle a child's busy is left over (a call that never
+            // returned) and changes nothing
+            if (sid === st.sid) {
+              st.statusEpoch++
+              st.busy = true
+            } else if (st.busy) st.busyKids.add(sid)
             // a turn's first item re-reads the server list whatever the
             // throttle: a server switched on between two turns must not
             // wait for a later one (a turn starting inside the window
             // would sync without it)
             lastTargetsCheck = 0
             schedulePublish(st)
-            if (st.completedTimer) {
-              clearTimeout(st.completedTimer)
-              st.completedTimer = null
+            if (sid === st.sid) {
+              if (st.completedTimer) {
+                clearTimeout(st.completedTimer)
+                st.completedTimer = null
+              }
+              st.badSignal = false
+              st.status = "live"
             }
-            st.badSignal = false
-            st.status = "live"
             ensureConnected(st)
-            scheduleFlush(st)
+            scheduleFlush(st, sid === st.sid ? "turn" : "child")
           } else if (type === "idle") {
             // opencode's idle is authoritative turn end (v1 holds busy
             // through steps, tool runs and permission waits). CONTENT
@@ -5340,14 +5517,32 @@ export function createEngine(deps: EngineDeps): Engine {
             // runs still land their final status.
             if (sid === st.sid) {
               st.busy = false
+              // the root's idle ends the turn: nothing works in it any more
+              st.busyKids.clear()
+              st.hostBusy.clear()
               schedulePublish(st)
+            } else {
+              st.busyKids.delete(sid)
+              st.hostBusy.delete(sid)
             }
-            // A CHILD's idle is not the turn's end while nobody watches:
-            // ten subagents finishing at different times would each force
-            // a write. Its content rides the interval; the root's idle
-            // lands the turn.
-            if (sid !== st.sid && ![...st.remotes.values()].some((x) => x.watched)) {
-              scheduleFlush(st)
+            if (sid !== st.sid) {
+              // A CHILD's idle is never the turn's end: only the ROOT's
+              // idle settles the share. The first of several subagents to
+              // finish used to run the settle path here, and one
+              // completed delay later the share said `completed` while
+              // the root and its siblings were still working (every
+              // running card then read as interrupted until some
+              // session's next step). While someone watches the child's
+              // final lands at once; otherwise it rides the interval.
+              if (st.timer) clearTimeout(st.timer)
+              st.timer = null
+              if ([...st.remotes.values()].some((x) => x.watched)) {
+                chain = chain
+                  .then(() => {
+                    flush(st, true, "child")
+                  })
+                  .catch((e) => logError("idle flush error", (e as Error)?.message || e))
+              } else scheduleFlush(st, "child")
               return
             }
             if (st.timer) clearTimeout(st.timer)
@@ -5357,19 +5552,23 @@ export function createEngine(deps: EngineDeps): Engine {
             // as scheduleFlush)
             chain = chain
               .then(() => {
-                flush(st, true)
+                flush(st, true, "turn")
               })
               .catch((e) => logError("idle flush error", (e as Error)?.message || e))
             const epoch = st.statusEpoch
             const settle = () => {
               st.status = st.badSignal ? "error" : "completed"
+              st.busy = false
+              // the turn is over: nothing works in it any more
+              st.busyKids.clear()
+              st.hostBusy.clear()
               schedulePublish(st)
               st.badSignal = false
               if (st.timer) clearTimeout(st.timer)
               st.timer = null
               chain = chain
                 .then(() => {
-                  flush(st, true)
+                  flush(st, true, "settle")
                 })
                 .then(() => {
                   armSettleDrop(st)
@@ -5445,9 +5644,13 @@ export function createEngine(deps: EngineDeps): Engine {
               chain = chain
                 .then(async () => {
                   if (created.closed) return
-                  const info = await sessionInfo(created.client, main)
+                  let info = await sessionInfo(created.client, main)
                   verifying.delete(main)
                   if (created.closed) return
+                  if (bindingOwner(info) !== undefined && bindingOwner(info) !== main) {
+                    forgetInherited(main)
+                    info = withoutBinding(info)
+                  }
                   const flag = shareFlag(info)
                   const hasBinding = !!(info as SessionInfo | undefined)?.metadata?.[METADATA_KEY]
                   const createdMs = (info as SessionInfo | undefined)?.time?.created
@@ -5521,6 +5724,14 @@ export function createEngine(deps: EngineDeps): Engine {
           const isChild = childToParent.has(sid)
           if (isChild) {
             if (debugEvents) log("event: child session.deleted (ignored)", sid)
+            const parent = sessions.get(childToParent.get(sid) ?? "")
+            if (parent) {
+              parent.busyKids.delete(sid)
+              parent.hostBusy.delete(sid)
+              // its leaving the working set is a change like any other
+              schedulePublish(parent)
+              scheduleFlush(parent, "child")
+            }
             return
           }
           const st = sessions.get(sid)
@@ -5649,7 +5860,7 @@ export function createEngine(deps: EngineDeps): Engine {
               r.fairTimer = null
             }
           }
-          const flushed = flush(st, true)
+          const flushed = flush(st, true, "final")
           if (flushed && typeof (flushed as Promise<unknown>).then === "function") await flushed.catch(() => {})
           // let the socket acks land: the process exits right after this,
           // and a tail still in flight would die with it

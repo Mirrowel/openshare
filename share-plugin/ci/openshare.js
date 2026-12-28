@@ -55,7 +55,7 @@ var DEFAULTS = {
   workerUrl: "",
   createToken: "",
   syncMode: BUNDLE_SYNC_MODE,
-  debounceMs: 1e4,
+  debounceMs: 30000,
   unwatchedDebounceMs: 240000,
   hints: true,
   hintMs: 500,
@@ -2202,6 +2202,16 @@ function shareFlag(info) {
   }
   return { enabled: true, opts: Object.keys(opts).length ? opts : undefined };
 }
+function bindingOwner(info) {
+  const raw = info?.metadata?.[METADATA_KEY];
+  const owner = raw && typeof raw === "object" ? raw.owner : undefined;
+  return typeof owner === "string" && owner ? owner : undefined;
+}
+function withoutBinding(info) {
+  if (!info)
+    return info;
+  return { ...info, metadata: { ...info.metadata ?? {}, [METADATA_KEY]: undefined } };
+}
 var liveTargets = [];
 var statsProvider = null;
 var redactionLedger = new Map;
@@ -2548,8 +2558,12 @@ function createEngine(deps) {
     remotes: new Map,
     status: "live",
     busy: false,
+    busyKids: new Set,
+    hostBusy: new Set,
     badSignal: false,
     lastSentStatus: null,
+    lastSentBusy: "",
+    hintBusyKey: "",
     closed: false,
     lastError: null,
     ttlClamped: null,
@@ -2638,10 +2652,17 @@ function createEngine(deps) {
       const type = map && typeof map === "object" ? map[st.sid]?.type : undefined;
       if (type === "busy" || type === "retry") {
         st.status = "live";
+        st.busy = true;
         if (type === "retry")
           st.badSignal = true;
       } else {
         st.status = "completed";
+      }
+      if (map && typeof map === "object") {
+        for (const [id, s] of Object.entries(map)) {
+          if (id !== st.sid && (s?.type === "busy" || s?.type === "retry"))
+            st.hostBusy.add(id);
+        }
       }
     } catch {}
   };
@@ -2723,6 +2744,10 @@ function createEngine(deps) {
     st.bindingQueried = true;
     try {
       const info = await sessionInfo(st.client, st.sid);
+      if (bindingOwner(info) !== undefined && bindingOwner(info) !== st.sid) {
+        forgetInherited(st.sid);
+        return;
+      }
       const b = info?.metadata?.[METADATA_KEY];
       if (b && typeof b === "object") {
         const record = b;
@@ -2783,7 +2808,7 @@ function createEngine(deps) {
     for (const url of st.optOuts)
       if (!servers[url])
         servers[url] = { optedOut: true };
-    const value = { v: 2, servers, enabled: true };
+    const value = { v: 2, servers, enabled: true, owner: st.sid };
     if (mode === "manual" && st.opts)
       value.opts = st.opts;
     if (st.lastError)
@@ -2964,7 +2989,8 @@ function createEngine(deps) {
     return true;
   };
   const chunkItems = (items, maxItems, maxBytes) => chunkedFrames(items, maxItems, maxBytes).map((c) => c.items);
-  const syncFrameStr = (itemsJson, status, seq, seal) => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${seal ? `,"seal":true` : ""}}`;
+  const syncFrameStr = (itemsJson, status, seq, seal, extra = "") => `{"op":"sync","items":${itemsJson},"status":${JSON.stringify(status)}${seq !== undefined ? `,"seq":${seq}` : ""}${seal ? `,"seal":true` : ""}${extra}}`;
+  const frameExtra = (f) => `${f.busy ? `,"busy":${JSON.stringify(f.busy)}` : ""}${f.why ? `,"why":${JSON.stringify(f.why)}` : ""}`;
   const wsSendRaw = (r, s) => {
     if (debugEvents)
       log(`ws ${r.url.slice(0, 24)} #${r.socketSeq} send raw (${Math.round(s.length / 1024)}KB, ready=${r.wsReady})`);
@@ -2977,16 +3003,17 @@ function createEngine(deps) {
   };
   const sendSync = (r, f) => {
     if (!f.items.length)
-      return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq });
+      return wsSend(r, { op: "sync", items: [], status: f.status, seq: f.seq, ...f.busy ? { busy: f.busy } : {}, ...f.why ? { why: f.why } : {} });
     if (f.wire)
       return wsSendRaw(r, f.wire);
     const itemsJson = JSON.stringify(f.items);
+    const extra = frameExtra(f);
     if (f.items.length <= SYNC_FRAME_ITEMS && itemsJson.length <= SYNC_FRAME_BYTES) {
-      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.seal));
+      return wsSendRaw(r, syncFrameStr(itemsJson, f.status, f.seq, f.seal, extra));
     }
     const parts = chunkedFrames(f.items, SYNC_FRAME_ITEMS, SYNC_FRAME_BYTES);
     for (const [i, c] of parts.entries())
-      wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.seal && i === parts.length - 1 ? true : undefined));
+      wsSendRaw(r, syncFrameStr(c.json, f.status, f.seq, f.seal && i === parts.length - 1 ? true : undefined, extra));
     return true;
   };
   const sendPending = (st, r, f) => {
@@ -3054,6 +3081,10 @@ function createEngine(deps) {
     }
     r.pending = r.pending.filter((p) => p !== f);
     r.rejected++;
+    if (f.busy && f.busy.join(",") === st.lastSentBusy) {
+      st.lastSentBusy = "";
+      scheduleFlush(st, "sync");
+    }
     logError(`ws ${r.url.slice(0, 24)}: frame #${f.seq ?? "?"} set aside (${why}) - the share is missing: ${summary || "nothing"}${f.items.length > 8 ? ", ..." : ""}`);
     spoolSave(st, r);
     schedulePublish(st);
@@ -3572,7 +3603,7 @@ function createEngine(deps) {
         syncHintTimer(st);
         if (st.queue.size) {
           chain = chain.then(() => {
-            flush(st);
+            flush(st, false, "join");
           }).catch((e) => logError("viewer flush error", e?.message || e));
         } else if (r.pending.some((f) => !f.sent)) {
           chain = chain.then(() => sendUnsent(st, r)).catch((e) => logError("viewer flush error", e?.message || e));
@@ -3832,7 +3863,7 @@ function createEngine(deps) {
           }
         }
       } else if (st.queue.size) {
-        flush(st);
+        flush(st, false, "connect");
       }
       if (wasFanoutCreate) {
         st.sentHash.clear();
@@ -3959,7 +3990,17 @@ function createEngine(deps) {
     r.attsKnown = r.atts ? new Set : undefined;
     queueConnect(st, r);
   };
-  const frameFrom = (st) => {
+  const busyOf = (st) => {
+    const out = st.busy ? [st.sid] : [];
+    for (const id of st.busyKids)
+      if (childToParent.get(id) === st.sid)
+        out.push(id);
+    for (const id of st.hostBusy)
+      if (childToParent.get(id) === st.sid && !out.includes(id))
+        out.push(id);
+    return out;
+  };
+  const frameFrom = (st, why) => {
     stampsPass(st);
     flushDurable();
     rebuildHinted(st);
@@ -3975,12 +4016,16 @@ function createEngine(deps) {
     }
     hintRebase(st, items);
     const statusChanged = st.status !== st.lastSentStatus;
-    if (!items.length && !statusChanged) {
+    const busy = busyOf(st);
+    const busyKey = busy.join(",");
+    const busyChanged = busyKey !== st.lastSentBusy;
+    if (!items.length && !statusChanged && !busyChanged) {
       if (debugEvents)
         log(`flush skip (no items, status ${st.status}==${st.lastSentStatus})`);
       return null;
     }
     st.lastSentStatus = st.status;
+    st.lastSentBusy = busyKey;
     if (debugEvents) {
       const kinds = new Map;
       for (const it of items) {
@@ -3989,7 +4034,7 @@ function createEngine(deps) {
       }
       log(`frame: ${items.length} items (${[...kinds].map(([type, n]) => n > 1 ? `${type}x${n}` : type).join(", ")}), status ${st.status}`);
     }
-    return { items, status: st.status };
+    return { items, status: st.status, busy, why };
   };
   const attsOf = (r) => r.atts ?? (attsUrls.has(r.url) ? true : undefined);
   const materialize = (st, r) => {
@@ -4001,11 +4046,13 @@ function createEngine(deps) {
       }
       const own = withoutKnown(r.attsKnown, attachmentChunks(f.items, attsOf(r) === true, shrinkOne));
       if (!own.length)
-        out.push({ items: [], status: f.status, seq: ++nextSeq });
+        out.push({ items: [], status: f.status, seq: ++nextSeq, busy: f.busy, why: f.why });
       for (const [ci, c] of own.entries()) {
         const seq = ++nextSeq;
         const seal = f.seal && ci === own.length - 1 ? true : undefined;
-        out.push({ items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) });
+        const shaped = { items: c.items, status: f.status, seq, seal, busy: f.busy, why: f.why };
+        shaped.wire = syncFrameStr(c.json, f.status, seq, seal, frameExtra(shaped));
+        out.push(shaped);
       }
     }
     r.pending = out;
@@ -4050,7 +4097,7 @@ function createEngine(deps) {
       }).catch((e) => logError("hold flush error", e?.message || e));
     }, Math.max(0, wait));
   };
-  const flush = (st, force = false) => {
+  const flush = (st, force = false, why = "sync") => {
     if (st.closed)
       return;
     if (shrinker.active) {
@@ -4065,14 +4112,14 @@ function createEngine(deps) {
           const forced = st.shrinkForce;
           st.shrinking = undefined;
           st.shrinkForce = false;
-          return flush(st, forced);
+          return flush(st, forced, why);
         };
         const run = shrinker.ensure(pending).then(again, again);
         st.shrinking = run;
         return run;
       }
     }
-    const f = frameFrom(st);
+    const f = frameFrom(st, why);
     if (!f)
       return;
     const variants = new Map;
@@ -4094,7 +4141,7 @@ function createEngine(deps) {
         const seal = st.sealNext ? true : undefined;
         if (seal)
           sealed = true;
-        const held = { items: f.items, status: f.status, seq, seal, raw: true };
+        const held = { items: f.items, status: f.status, seq, seal, raw: true, busy: f.busy, why: f.why };
         r.pending.push(held);
         spoolAppend(st, r, held);
       } else if (own.length) {
@@ -4104,13 +4151,14 @@ function createEngine(deps) {
         for (const [ci, c] of own.entries()) {
           const seq = ++nextSeq;
           const seal = ci === sealAt ? true : undefined;
-          const cf = { items: c.items, status: f.status, seq, seal, wire: syncFrameStr(c.json, f.status, seq, seal) };
+          const cf = { items: c.items, status: f.status, seq, seal, busy: f.busy, why: f.why };
+          cf.wire = syncFrameStr(c.json, f.status, seq, seal, frameExtra(cf));
           r.pending.push(cf);
           spoolAppend(st, r, cf);
         }
       } else {
         const seq = ++nextSeq;
-        const cf = { items: [], status: f.status, seq };
+        const cf = { items: [], status: f.status, seq, busy: f.busy, why: f.why };
         r.pending.push(cf);
         spoolAppend(st, r, cf);
       }
@@ -4179,6 +4227,8 @@ function createEngine(deps) {
     let status;
     const sentSeqs = new Set;
     let seal = false;
+    let busy;
+    let why;
     for (const f of r.pending) {
       for (const it of f.items) {
         const k = httpDedupeKey(it);
@@ -4193,6 +4243,10 @@ function createEngine(deps) {
         sentSeqs.add(f.seq);
       if (f.seal)
         seal = true;
+      if (f.busy)
+        busy = f.busy;
+      if (f.why)
+        why = f.why;
     }
     const items = [...byKey.values(), ...unkeyed];
     const cred = credOf(r.url);
@@ -4201,7 +4255,7 @@ function createEngine(deps) {
       const res = await fetch(`${r.url}/api/share/${r.shareId}/sync`, {
         method: "POST",
         headers: { "content-type": "application/json", ...cred.credential ? { authorization: `Bearer ${cred.credential}` } : {} },
-        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...seal && ci === chunks.length - 1 ? { seal: true } : {} }),
+        body: JSON.stringify({ secret: r.secret ?? "", data: chunk, status, ...seal && ci === chunks.length - 1 ? { seal: true } : {}, ...busy ? { busy } : {}, ...why ? { why } : {} }),
         signal: AbortSignal.timeout(15000)
       }).catch(() => null);
       if (!res || !res.ok) {
@@ -4217,7 +4271,7 @@ function createEngine(deps) {
             for (const f of [...r.pending]) {
               if (!sentSeqs.has(f.seq))
                 continue;
-              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status, ...f.seal ? { seal: true } : {} }), signal: AbortSignal.timeout(15000) }).catch(() => null);
+              const one = await fetch(`${r.url}/api/share/${r.shareId}/sync`, { method: "POST", headers, body: JSON.stringify({ secret: r.secret ?? "", data: f.items, status: f.status, ...f.seal ? { seal: true } : {}, ...f.busy ? { busy: f.busy } : {}, ...f.why ? { why: f.why } : {} }), signal: AbortSignal.timeout(15000) }).catch(() => null);
               const answer = one?.ok ? await one.json().catch(() => ({})) : {};
               if (one?.ok) {
                 r.ackedRev = answer.rev ?? r.ackedRev;
@@ -4298,7 +4352,7 @@ function createEngine(deps) {
     clearInterval(st.parkedProbe);
     st.parkedProbe = null;
   };
-  const scheduleFlush = (st) => {
+  const scheduleFlush = (st, why = "sync") => {
     if (st.timer)
       return;
     let wait = Infinity;
@@ -4317,9 +4371,9 @@ function createEngine(deps) {
       if (debugEvents)
         log(`flush timer fired sid=${st.sid.slice(0, 18)} queue=${st.queue.size} remotes=${st.remotes.size}`);
       chain = chain.then(() => {
-        flush(st);
+        flush(st, false, why);
       }).catch((e) => logError("flush error", e?.message || e));
-    }, wait);
+    }, Math.max(0, wait));
   };
   const homeDir = (() => {
     try {
@@ -4330,6 +4384,26 @@ function createEngine(deps) {
   })();
   const userPatterns = cfg.redact?.patterns;
   const redactionRules = activeRules(userPatterns);
+  const inheritedCleared = new Set;
+  const forgetInherited = (sid) => {
+    if (inheritedCleared.has(sid))
+      return;
+    inheritedCleared.add(sid);
+    const client = deps.client;
+    if (!client)
+      return;
+    const query2 = deps.directory ? { query: { directory: deps.directory } } : {};
+    chain = chain.then(() => queueBindingWrite(sid, async () => {
+      const info = unwrap(await client.session.get({ path: { id: sid }, ...query2 }));
+      const owner = bindingOwner(info);
+      if (owner === undefined || owner === sid)
+        return;
+      const metadata = { ...info?.metadata ?? {} };
+      delete metadata[METADATA_KEY];
+      unwrap(await client.session.update({ path: { id: sid }, body: { metadata }, ...query2 }));
+      log(`share binding inherited from another session removed from ${sid.slice(0, 18)}`);
+    })).catch((e) => log("inherited binding not removed:", e?.message || e));
+  };
   const noteTaskChildren = (st, item) => {
     const content = item.data?.content;
     if (!Array.isArray(content))
@@ -4538,6 +4612,7 @@ function createEngine(deps) {
     return { parts, appends };
   };
   const hintRecipients = (st) => st.paused ? [] : [...st.remotes.values()].filter((r) => r.watched && r.viewers > 0 && r.wsReady && !r.pending.length && !r.pausedRemote && !r.frozenRemote && !r.quotaRemote);
+  const hintBusy = (st) => `"busy":${JSON.stringify(busyOf(st))}`;
   const emitHints = (st) => {
     if (st.closed)
       return;
@@ -4579,7 +4654,7 @@ function createEngine(deps) {
     if (tooBig) {
       for (const r of live)
         r.forceNext = true;
-      chain = chain.then(() => flush(st)).catch((e) => logError("hint overflow flush error", e?.message || e));
+      chain = chain.then(() => flush(st, false, "hint")).catch((e) => logError("hint overflow flush error", e?.message || e));
       if (!entries.length)
         return;
     }
@@ -4587,7 +4662,7 @@ function createEngine(deps) {
       if (!snapshot)
         return;
       for (const r of live)
-        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq += 1},"snapshot":true,"e":[]}`);
+        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq += 1},"snapshot":true,"e":[],${hintBusy(st)}}`);
       st.hintEmits++;
       for (const r of live)
         r.hintSeen = st.hintEmits;
@@ -4614,7 +4689,7 @@ function createEngine(deps) {
       r.hintSeen = st.hintEmits;
       for (const f of frames) {
         r.hseq += 1;
-        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq}${snapshot ? ',"snapshot":true' : ""},"e":[${f.join(",")}]}`);
+        wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq}${snapshot ? ',"snapshot":true' : ""},"e":[${f.join(",")}],${hintBusy(st)}}`);
       }
     }
   };
@@ -4667,6 +4742,8 @@ function createEngine(deps) {
         status: st.status,
         watched: r.viewers > 0,
         viewers: r.viewers,
+        busy: st.busy,
+        working: busyOf(st).filter((id) => id !== st.sid).length,
         intervalMs: Number.isFinite(event) ? event : null,
         lastFlushAt: r.lastFlushAt || null,
         queued: st.queue.size > 0,
@@ -4709,7 +4786,24 @@ function createEngine(deps) {
       }
     }
   };
+  const emitBusyHint = (st) => {
+    if (st.closed)
+      return;
+    const key = busyOf(st).join(",");
+    if (key === st.hintBusyKey)
+      return;
+    st.hintBusyKey = key;
+    const live = hintRecipients(st);
+    if (!live.length)
+      return;
+    for (const r of live)
+      wsSendRaw(r, `{"op":"hint","rev":${r.ackedRev},"hseq":${r.hseq += 1},"e":[],${hintBusy(st)}}`);
+    st.hintEmits++;
+    for (const r of live)
+      r.hintSeen = st.hintEmits;
+  };
   const schedulePublish = (st) => {
+    emitBusyHint(st);
     if (st.closed || st.syncStateTimer)
       return;
     st.syncStateTimer = setTimeout(() => {
@@ -4728,7 +4822,18 @@ function createEngine(deps) {
   };
   const noteGov = (r, raw) => {
     const g = raw && typeof raw === "object" ? raw : undefined;
-    const gov = { rows: Number(g?.rows) || 0, fair: Number(g?.fair) || 0, n: Number(g?.n) || 1, budget: Number(g?.budget) || 0, ...Number(g?.bytes) > 0 ? { bytes: Number(g?.bytes) } : {} };
+    const counts = (x) => x && typeof x === "object" ? Object.fromEntries(Object.entries(x).filter(([, v]) => Number(v) > 0).map(([k, v]) => [k, Number(v)])) : undefined;
+    const kinds = counts(g?.kinds);
+    const triggers = counts(g?.triggers);
+    const gov = {
+      rows: Number(g?.rows) || 0,
+      fair: Number(g?.fair) || 0,
+      n: Number(g?.n) || 1,
+      budget: Number(g?.budget) || 0,
+      ...Number(g?.bytes) > 0 ? { bytes: Number(g?.bytes) } : {},
+      ...kinds && Object.keys(kinds).length ? { kinds } : {},
+      ...triggers && Object.keys(triggers).length ? { triggers } : {}
+    };
     r.gov = g && (gov.rows || gov.fair || gov.budget) ? gov : undefined;
   };
   statsProvider = (sid) => {
@@ -5941,6 +6046,10 @@ function createEngine(deps) {
     const parent = trackChild(sid, info);
     if (!parent && info?.parentID)
       return;
+    if (bindingOwner(info) !== undefined && bindingOwner(info) !== sid) {
+      forgetInherited(sid);
+      info = withoutBinding(info);
+    }
     if (mode === "manual") {
       if (parent) {
         const st3 = sessions.get(parent);
@@ -6043,43 +6152,64 @@ function createEngine(deps) {
           const type = p.status?.type;
           touch(st);
           if (type === "busy") {
-            st.statusEpoch++;
-            st.busy = true;
+            if (sid === st.sid) {
+              st.statusEpoch++;
+              st.busy = true;
+            } else if (st.busy)
+              st.busyKids.add(sid);
             lastTargetsCheck = 0;
             schedulePublish(st);
-            if (st.completedTimer) {
-              clearTimeout(st.completedTimer);
-              st.completedTimer = null;
+            if (sid === st.sid) {
+              if (st.completedTimer) {
+                clearTimeout(st.completedTimer);
+                st.completedTimer = null;
+              }
+              st.badSignal = false;
+              st.status = "live";
             }
-            st.badSignal = false;
-            st.status = "live";
             ensureConnected(st);
-            scheduleFlush(st);
+            scheduleFlush(st, sid === st.sid ? "turn" : "child");
           } else if (type === "idle") {
             if (sid === st.sid) {
               st.busy = false;
+              st.busyKids.clear();
+              st.hostBusy.clear();
               schedulePublish(st);
+            } else {
+              st.busyKids.delete(sid);
+              st.hostBusy.delete(sid);
             }
-            if (sid !== st.sid && ![...st.remotes.values()].some((x) => x.watched)) {
-              scheduleFlush(st);
+            if (sid !== st.sid) {
+              if (st.timer)
+                clearTimeout(st.timer);
+              st.timer = null;
+              if ([...st.remotes.values()].some((x) => x.watched)) {
+                chain = chain.then(() => {
+                  flush(st, true, "child");
+                }).catch((e) => logError("idle flush error", e?.message || e));
+              } else
+                scheduleFlush(st, "child");
               return;
             }
             if (st.timer)
               clearTimeout(st.timer);
             st.timer = null;
             chain = chain.then(() => {
-              flush(st, true);
+              flush(st, true, "turn");
             }).catch((e) => logError("idle flush error", e?.message || e));
             const epoch = st.statusEpoch;
             const settle = () => {
               st.status = st.badSignal ? "error" : "completed";
+              st.busy = false;
+              st.busyKids.clear();
+              st.hostBusy.clear();
               schedulePublish(st);
               st.badSignal = false;
               if (st.timer)
                 clearTimeout(st.timer);
               st.timer = null;
               chain = chain.then(() => {
-                flush(st, true);
+                flush(st, true, "settle");
               }).then(() => {
                 armSettleDrop(st);
               }).catch((e) => logError("settle flush error", e?.message || e));
@@ -6132,10 +6262,14 @@ function createEngine(deps) {
               chain = chain.then(async () => {
                 if (created2.closed)
                   return;
-                const info2 = await sessionInfo(created2.client, main);
+                let info2 = await sessionInfo(created2.client, main);
                 verifying.delete(main);
                 if (created2.closed)
                   return;
+                if (bindingOwner(info2) !== undefined && bindingOwner(info2) !== main) {
+                  forgetInherited(main);
+                  info2 = withoutBinding(info2);
+                }
                 const flag = shareFlag(info2);
                 const hasBinding = !!info2?.metadata?.[METADATA_KEY];
                 const createdMs = info2?.time?.created;
@@ -6200,6 +6334,13 @@ function createEngine(deps) {
           if (isChild) {
             if (debugEvents)
               log("event: child session.deleted (ignored)", sid);
+            const parent = sessions.get(childToParent.get(sid) ?? "");
+            if (parent) {
+              parent.busyKids.delete(sid);
+              parent.hostBusy.delete(sid);
+              schedulePublish(parent);
+              scheduleFlush(parent, "child");
+            }
             return;
           }
           const st = sessions.get(sid);
@@ -6317,7 +6458,7 @@ function createEngine(deps) {
               r.fairTimer = null;
             }
           }
-          const flushed = flush(st, true);
+          const flushed = flush(st, true, "final");
           if (flushed && typeof flushed.then === "function")
             await flushed.catch(() => {});
           const ackDeadline = Date.now() + 3000;

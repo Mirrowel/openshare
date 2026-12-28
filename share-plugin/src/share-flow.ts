@@ -123,11 +123,23 @@ export { saveServerEntry, deleteServerEntry }
 
 // --- session metadata helpers -------------------------------------------------
 
+/** Whether a binding record was written by another session (a fork's
+ *  clone of its source's). A record from before owners were stamped
+ *  (no `owner`) is this session's own. */
+function inheritedRecord(record: Record<string, unknown> | undefined, sid: string | undefined): boolean {
+  return typeof record?.owner === "string" && !!record.owner && !!sid && record.owner !== sid
+}
+
 /** All live per-server bindings from a v2 (or legacy v1) metadata record. */
 export function bindingsOf(info: SessionInfo | undefined): Array<SessionBinding & { server: string; collided?: string }> {
   const raw = info?.metadata?.[METADATA_KEY]
   if (!raw || typeof raw !== "object") return []
   const record = raw as Record<string, unknown>
+  // a record another session wrote (a fork copies the source's metadata,
+  // this included) is not this session's share: read as a binding it would
+  // unshare, re-share or patch the SOURCE's page. The engine strips such a
+  // record when it meets it; this may read first
+  if (inheritedRecord(record, info?.id)) return []
   const opts = (record.opts as SessionOpts | undefined) ?? undefined
   const enabled = record.enabled === true ? true : undefined
   const lastError = typeof record.lastError === "string" ? record.lastError : undefined
@@ -221,8 +233,9 @@ export async function patchSessionBinding(
     if (!info) return false
     const metadata: Record<string, unknown> = { ...(info.metadata ?? {}) }
     const raw = info.metadata?.[METADATA_KEY]
+    // an inherited record carries nothing of this session's (see bindingsOf)
     const binding: Record<string, unknown> =
-      raw && typeof raw === "object" ? { ...(raw as Record<string, unknown>) } : { v: 2, servers: {} }
+      raw && typeof raw === "object" && !inheritedRecord(raw as Record<string, unknown>, sid) ? { ...(raw as Record<string, unknown>) } : { v: 2, servers: {} }
     const servers: Record<string, unknown> =
       binding.servers && typeof binding.servers === "object" ? { ...(binding.servers as Record<string, unknown>) } : {}
     mutator(servers, binding)
@@ -297,18 +310,28 @@ export async function setShareFlag(
   sid: string,
   opts?: SessionOpts,
 ): Promise<boolean> {
-  const info = await getSession(client, sid)
-  if (!info) return false
-  const metadata: Record<string, unknown> = { ...(info.metadata ?? {}) }
-  const existing = info.metadata?.[METADATA_KEY]
-  const value: Record<string, unknown> =
-    existing && typeof existing === "object"
-      ? { ...(existing as Record<string, unknown>) }
-      : { v: 2, servers: {} }
-  value.enabled = true
-  if (opts && Object.keys(opts).length) value.opts = opts
-  metadata[METADATA_KEY] = value
-  return patchMetadata(client, sid, metadata)
+  // inside the session's binding queue: the engine may be stripping an
+  // inherited record (forgetInherited) at this very moment, and two
+  // read-modify-writes of one metadata key can lose one of them
+  return queueBindingWrite(sid, async () => {
+    const info = await getSession(client, sid)
+    if (!info) return false
+    const metadata: Record<string, unknown> = { ...(info.metadata ?? {}) }
+    const existing = info.metadata?.[METADATA_KEY]
+    const record = existing && typeof existing === "object" ? (existing as Record<string, unknown>) : undefined
+    // An explicit share is this session's own. A record cloned in from
+    // another session (a fork copies the source's metadata, the share
+    // binding included) is no starting point: kept, its server entries
+    // would attach this session to the SOURCE's share. The engine strips
+    // such a record when it meets it, and this may run first
+    const inherited = typeof record?.owner === "string" && record.owner !== sid
+    const value: Record<string, unknown> = record && !inherited ? { ...record } : { v: 2, servers: {} }
+    value.owner = sid
+    value.enabled = true
+    if (opts && Object.keys(opts).length) value.opts = opts
+    metadata[METADATA_KEY] = value
+    return patchMetadata(client, sid, metadata)
+  })
 }
 
 /** Persists per-session opts WITHOUT touching the enabled state. On an
@@ -325,8 +348,11 @@ export async function setShareOpts(
   if (!info) return false
   const metadata: Record<string, unknown> = { ...(info.metadata ?? {}) }
   const existing = info.metadata?.[METADATA_KEY]
+  // a record another session wrote (see setShareFlag) carries nothing of
+  // this session's: its server entries are the source's share
+  const inherited = typeof (existing as { owner?: unknown } | undefined)?.owner === "string" && (existing as { owner: string }).owner !== sid
   const value: Record<string, unknown> =
-    existing && typeof existing === "object"
+    existing && typeof existing === "object" && !inherited
       ? { ...(existing as Record<string, unknown>) }
       : { v: 2, servers: {} }
   if (Object.keys(opts).length) value.opts = opts
