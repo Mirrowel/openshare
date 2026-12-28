@@ -250,17 +250,23 @@ export async function getMany(storage, keys) {
 
 /** A row-counting view of a transaction's storage: the governor's count
  * is the writes, whatever their size. Deletes go to the store in batches
- * of KEY_BATCH keys (its bulk-delete cap), counted per key. */
+ * of KEY_BATCH keys (its bulk-delete cap), counted per key. `kinds` says
+ * what the rows went to (the operator's usage view). */
+const kindOf = (k) =>
+  k === "meta" ? "control" : k === "live" ? "content" : k.startsWith("m:") ? "sealed" : k.startsWith("ix:") ? "index" : k.startsWith("i:") ? "skeleton" : k.startsWith("a:") || k === "attix" ? "payloads" : "other"
 export function countingIo(tx) {
   const io = {
     rows: 0,
+    kinds: {},
     put: async (k, v) => {
       io.rows++
+      io.kinds[kindOf(k)] = (io.kinds[kindOf(k)] ?? 0) + 1
       await tx.put(k, v)
     },
     delete: async (keys) => {
       const list = Array.isArray(keys) ? keys : [keys]
       io.rows += list.length
+      for (const k of list) io.kinds[kindOf(k)] = (io.kinds[kindOf(k)] ?? 0) + 1
       for (let i = 0; i < list.length; i += KEY_BATCH) await tx.delete(list.slice(i, i + KEY_BATCH))
     },
   }

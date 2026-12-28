@@ -500,7 +500,7 @@ export default {
         const ident = await resolveIdentity(env, req, body)
         const r = await shareStub(env, id).fetch("https://do/sync", {
           method: "POST",
-          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status, seal: body.seal === true }),
+          body: JSON.stringify({ secret: body.secret ?? "", ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status, seal: body.seal === true, busy: body.busy, why: body.why }),
         })
         return json(r.status, await r.json())
       }
@@ -674,9 +674,39 @@ function displayStatus(meta) {
   return meta.paused && meta.status === "live" ? "paused" : meta.status
 }
 
-/** The content row's scalar fields (see ShareDO.load). */
-const HOT_FIELDS = ["rev", "status", "lastActive", "pluginSeen", "govDay", "govRows", "govReqs", "govHintMs", "govF", "govNorm", "govAt", "govRegAt"]
+/** The content row's fields every read needs beside the control row's own
+ * (see ShareDO.load): the hot scalars and the share's working set. */
+const HOT_FIELDS = ["rev", "status", "lastActive", "pluginSeen", "govDay", "govRows", "govReqs", "govHintMs", "govF", "govNorm", "govAt", "govRegAt", "govK", "govT", "busy"]
 const hotOf = (meta) => Object.fromEntries(HOT_FIELDS.map((k) => [k, meta[k]]))
+
+/** The usage view (the operator's chip line): what the day's rows went to
+ * (`govK`, by key class) and what asked for them (`govT`, by the flush the
+ * plugin named or the worker's own upkeep). Small objects of counts on
+ * the content row, so they cost no row of their own. */
+const ROW_TRIGGERS = ["sync", "turn", "child", "settle", "join", "connect", "hint", "final", "upkeep"]
+const triggerOf = (why) => (ROW_TRIGGERS.includes(why) ? why : "other")
+function addCounts(into, add) {
+  const out = { ...(into ?? {}) }
+  for (const k in add) out[k] = (out[k] ?? 0) + add[k]
+  return out
+}
+
+/** Whether two working sets name the same sessions, whatever their order. */
+function sameBusy(a, b) {
+  const keys = (s) => Object.keys(s ?? {}).sort().join(",")
+  return keys(a) === keys(b)
+}
+
+/** The share's working set from a frame: `{sessionID: 1}` for every
+ *  session the plugin's host reports working (the root first). A plugin
+ *  that sends the field always names the whole set, so anything but an
+ *  array of ids reads as "none working". */
+function busySet(raw) {
+  const out = {}
+  if (!Array.isArray(raw)) return out
+  for (const id of raw.slice(0, 64)) if (!unsafeId(id) && id.length <= 256) out[id] = 1
+  return out
+}
 
 function cookieToken(req, shareId) {
   const raw = req.headers.get("cookie") ?? ""
@@ -1026,9 +1056,10 @@ export class ShareDO {
   // rides the hibernation attachment: {token, a: attached, ident,
   // checkedAt}; an evicted instance still knows who is talking.
 
-  /** A plugin socket's state, or null for a viewer socket: only the
-   * plugin's sockets carry an attachment (getTags() is not exposed by
-   * every runtime; the attachment is). */
+  /** A socket's hibernation attachment (getTags() is not exposed by
+   * every runtime; the attachment is). A plugin's is `{token, a, ident,
+   * checkedAt}`; a viewer's is `{v: 1, w}`, `w` saying whether its tab
+   * is on screen (see viewerWatch). */
   sockState(ws) {
     try {
       const buf = ws.deserializeAttachment()
@@ -1077,6 +1108,8 @@ export class ShareDO {
       meta.govRows = 0
       meta.govReqs = 0
       meta.govHintMs = 0
+      meta.govK = {}
+      meta.govT = {}
     }
     if (!(now - (meta.govRegAt ?? 0) < ACTIVITY_TTL_MS)) {
       meta.govRegAt = now
@@ -1150,7 +1183,7 @@ export class ShareDO {
     }
     const budget = Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY)
     const reqBudget = Math.max(1, Number(this.env.DAILY_REQ_BUDGET) || REQ_BUDGET_PER_DAY)
-    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget, reqs: Math.round(meta.govReqs ?? 0), bytes: live ? storedBytes(live) : 0 }
+    const gov = { rows: Math.round(meta.govRows ?? 0), fair: Math.round(budget / this.advice.n), n: this.advice.n, budget, reqs: Math.round(meta.govReqs ?? 0), bytes: live ? storedBytes(live) : 0, kinds: meta.govK ?? {}, triggers: meta.govT ?? {} }
     return { factor: state.factor, gov, hintMs: hintMsFor(meta.govReqs ?? 0, reqBudget / this.advice.n, meta.govHintMs ?? 0) }
   }
 
@@ -1201,7 +1234,9 @@ export class ShareDO {
 
   async webSocketMessage(ws, message) {
     this.countReq(0.05)
-    if (!this.sockState(ws)) return
+    const st = this.sockState(ws)
+    if (!st) return
+    if (st.v === 1) return this.viewerWatch(ws, st, message)
     return this.enqueue(() =>
       this.pluginFrame(ws, message).catch((e) => {
         // a thrown handler must still answer: the plugin would otherwise
@@ -1217,24 +1252,43 @@ export class ShareDO {
     )
   }
 
+  /** A viewer's own message: whether its tab is on screen. A hidden tab
+   *  is no viewer (the plugin syncs a watched share at the live cadence,
+   *  an unwatched one sparsely) and keeps its socket: it stays current
+   *  and is back at once. Only a change is announced. */
+  viewerWatch(ws, st, message) {
+    // a viewer's one message is a few bytes; nothing longer is read
+    if (String(message).length > 4096) return
+    let frame
+    try { frame = JSON.parse(message) } catch { return }
+    if (frame?.op !== "watch" || typeof frame.on !== "boolean") return
+    const w = frame.on ? 1 : 0
+    if (st.w === w) return
+    st.w = w
+    this.saveState(ws, st)
+    this.notifyViewers()
+  }
+
   async webSocketClose(ws, code, reason) {
     // complete the close handshake here rather than rely on the runtime's
     // auto-reply to a client Close, which does not reach hibernatable
     // sockets (workerd #8426): without it the socket lingers CLOSING and
     // the peer sees 1006 instead of the code the server chose
     try { ws.close(code, reason) } catch {}
-    if (!this.sockState(ws)) return this.notifyViewers()
+    const st = this.sockState(ws)
+    if (!st || st.v === 1) return this.notifyViewers()
     return this.pluginLeft(ws)
   }
 
-  /** Viewers with the share open right now: open sockets. A viewer
-   * without a socket is not a viewer (it catches up once per reconnect
-   * or refocus and reads the share unwatched): a poller's presence here
-   * once needed a timer, and a pending timer keeps the object from
+  /** Viewers with the share on screen right now: open sockets whose tab
+   * is visible (a hidden tab said so, see viewerWatch). A viewer without
+   * a socket is not a viewer either (it catches up once per reconnect or
+   * refocus and reads the share unwatched): a poller's presence here once
+   * needed a timer, and a pending timer keeps the object from
    * hibernating, billing wall-clock duration for an open tab. */
   viewerCount() {
     try {
-      return this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1).length
+      return this.state.getWebSockets("viewer").filter((ws) => ws.readyState === 1 && this.sockState(ws)?.w !== 0).length
     } catch {
       return 0
     }
@@ -1258,6 +1312,7 @@ export class ShareDO {
   }
 
   async webSocketError(ws) {
+    if (this.sockState(ws)?.v === 1) return
     return this.pluginLeft(ws)
   }
 
@@ -1334,7 +1389,7 @@ export class ShareDO {
           e.push(en)
         }
       }
-      const s = JSON.stringify({ v: 2, op: "hint", rev: frame.rev, hseq: frame.hseq, e, ...(frame.snapshot === true ? { snapshot: true } : {}) })
+      const s = JSON.stringify({ v: 2, op: "hint", rev: frame.rev, hseq: frame.hseq, e, ...(frame.snapshot === true ? { snapshot: true } : {}), ...(Array.isArray(frame.busy) ? { busy: frame.busy.filter((id) => !unsafeId(id)).slice(0, 64) } : {}) })
       for (const ws of this.state.getWebSockets("viewer")) {
         if (ws.readyState !== 1) continue
         try { ws.send(s) } catch {}
@@ -1342,7 +1397,7 @@ export class ShareDO {
       return
     }
     if (frame.op === "sync") {
-      const [code, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status, seal: frame.seal === true })
+      const [code, out] = await this.apply({ ...st.ident, viaSocket: true, data: frame.items ?? [], status: frame.status, seal: frame.seal === true, busy: frame.busy, why: frame.why })
       // echo the client frame seq: the plugin tracks pending per-chunk
       // and clears exactly what was acked. A refusal the frame itself
       // causes (its shape can never land) says so: the plugin sets the
@@ -1892,7 +1947,7 @@ export class ShareDO {
     const wantsDelta = url.searchParams.get("delta") === "1"
     const rev = meta.rev ?? 0
     const withPrivate = (prefix, itemsJson) => (meta.auth ? `${prefix},"private":${JSON.stringify(meta.private ?? {})},"items":${itemsJson}}` : `${prefix},"items":${itemsJson}}`)
-    const prefix = `{"op":"frame",${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"status":${JSON.stringify(displayStatus(meta))},"rev":${rev}`
+    const prefix = `{"op":"frame",${meta.title ? `"title":${JSON.stringify(meta.title)},` : ""}"status":${JSON.stringify(displayStatus(meta))},"rev":${rev}${meta.busy ? `,"busy":${JSON.stringify(meta.busy)}` : ""}`
     if (Number.isFinite(since) && since === rev) {
       return `${prefix},"items":[]}`
     }
@@ -2041,6 +2096,7 @@ export class ShareDO {
             return
           }
           frame = await this.firstFrame(url, gate.meta, gate.live)
+          this.saveState(pair[1], { v: 1, w: 1 })
           this.state.acceptWebSocket(pair[1], ["viewer"])
           accepted = true
           try {
@@ -2321,7 +2377,7 @@ export class ShareDO {
           if (!cur.meta) return [404, { data: [], status: "gone", rev: 0 }]
           if (cur.meta.auth && !(await this.validToken(token))) return [401, { authRequired: true }]
           const rev = cur.meta.rev ?? 0
-          const head = { v: 2, status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}) }
+          const head = { v: 2, status: displayStatus(cur.meta), rev, ...(cur.meta.title ? { title: cur.meta.title } : {}), ...(cur.meta.busy ? { busy: cur.meta.busy } : {}) }
           if (since === rev) return [200, { ...head, data: [] }]
           const delta = await this.itemsSince(since, cur.live, MAX_CACHE_JSON)
           if (delta === null) return [413, { error: "share exceeds the single-response limit", paged: true }]
@@ -2381,6 +2437,7 @@ export class ShareDO {
           cursor: body.cursor,
           total: body.total,
           ...(meta.title ? { title: meta.title } : {}),
+          ...(meta.busy ? { busy: meta.busy } : {}),
         }
         if (cursorRaw === null && at === null) {
           // a first page carries indexes: the asked session's own always,
@@ -2442,7 +2499,7 @@ export class ShareDO {
       if (code === 200 && out?.whole) {
         const { items, meta } = out.whole
         const title = meta.title ? `"title":${JSON.stringify(meta.title)},` : ""
-        const dataStr = `{"v":2,${title}"data":${JSON.stringify(items)},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0}`
+        const dataStr = `{"v":2,${title}"data":${JSON.stringify(items)},"status":${JSON.stringify(displayStatus(meta))},"rev":${meta.rev ?? 0}${meta.busy ? `,"busy":${JSON.stringify(meta.busy)}` : ""}`
         const privJson = meta.auth && meta.private && Object.keys(meta.private).length ? `,"private":{${JSON.stringify(meta.private).slice(1, -1)}}` : ""
         return new Response(dataStr + privJson + "}", { status: 200, headers: { "content-type": "application/json" } })
       }
@@ -2638,6 +2695,9 @@ export class ShareDO {
         if (live) {
           const work = forkLive(live)
           work.status = "interrupted"
+          // nobody works in an interrupted share: the set the plugin left
+          // behind must not outlive it on every envelope
+          work.busy = {}
           work.rev = rev
           await this.state.storage.put("live", work)
         } else {
@@ -2648,7 +2708,7 @@ export class ShareDO {
           control.rev = rev
           await this.state.storage.put("meta", control)
         }
-        await this.broadcast({ op: "frame", status: "interrupted", rev, items: [] })
+        await this.broadcast({ op: "frame", status: "interrupted", rev, items: [], busy: {} })
         console.log("[finalize] share interrupted:", this.state.id.name)
         return json(200, { ok: true, status: "interrupted" })
       })
@@ -2881,11 +2941,13 @@ export class ShareDO {
     // decision inside the transaction is made from
     const allDropped = droppedSome && (body.data ?? []).length > 0 && (body.data ?? []).every((raw) => raw?.type !== "session" && Object.hasOwn(dropped, itemSession(raw)) && !maybe.has(itemSession(raw)))
     const data = droppedSome ? (body.data ?? []).filter((raw) => raw?.type === "session" || !Object.hasOwn(dropped, itemSession(raw)) || maybe.has(itemSession(raw))) : body.data
-    // a PROBE sync (no items, no status) is the parked plugin asking
-    // "still paused?": answer as a read. It must not bump rev, write a
-    // row, count as plugin contact (that would keep a parked+dead share
-    // alive forever) or rebroadcast - the probe repeats every 30s
-    if (!(data ?? []).length && !body.status && !allDropped) {
+    // a PROBE sync (no items, no status, no working set) is the parked
+    // plugin asking "still paused?": answer as a read. It must not bump
+    // rev, write a row, count as plugin contact (that would keep a
+    // parked+dead share alive forever) or rebroadcast - the probe repeats
+    // every 30s. A frame that names the working set is not a probe
+    // (the probe never carries one)
+    if (!(data ?? []).length && !body.status && body.busy === undefined && !allDropped) {
       return [200, { ok: true, rev: current.rev ?? 0, status: shown(), paused: !!control.paused, probe: true, viewers: this.viewerCount(), joins: this.viewerJoins ?? 0 }]
     }
     // Wave 3 data-inventory split: pmeta items (machine-local facts:
@@ -3021,6 +3083,16 @@ export class ShareDO {
       const migrating = !(stored && stored.layout === LAYOUT)
       const work = migrating ? forkLive((await migrateLegacy(tx, control, hot0, io)).live) : forkLive(stored)
       Object.assign(work, hot0)
+      // the working set rides whatever this frame lands. A frame that only
+      // moved it lands on that alone: one row, no rev (nothing a viewer
+      // holds changed; its frame carries the set the way it carries the
+      // status). A frame that lands nothing leaves the stored one
+      let busyChanged = false
+      if (body.busy !== undefined) {
+        const next = busySet(body.busy)
+        busyChanged = !sameBusy(work.busy, next)
+        work.busy = next
+      }
       // rows from before the block format convert inside this write, on
       // the frame's own row budget: nothing a viewer sees changes, so
       // the rev stands; what the budget leaves, the steps below finish
@@ -3170,7 +3242,7 @@ export class ShareDO {
       // a finished debt is a write even when nothing else changed: the
       // cleared flag must reach the content row. A payload stored or swept
       // is a write too, and moves no rev: no page ever listed it
-      const landed = migrating || converted > 0 || pruned.rows > 0 || pruned.marked || pruned.dropped.length > 0 || takenBack || content || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
+      const landed = migrating || converted > 0 || pruned.rows > 0 || pruned.marked || pruned.dropped.length > 0 || takenBack || content || busyChanged || drained > 0 || attStored > 0 || attSwept > 0 || (owedSeal && work.sealOwed === false)
       // past its fair share with slack, a frame that would write is refused
       // here, on what it would REALLY write (a frame whose items are all
       // stored already costs nothing and must not park the plugin); the
@@ -3194,6 +3266,8 @@ export class ShareDO {
       const metaPut = summariesDirty || privChanged ? 1 : 0
       const wrote = io.rows + 1 + metaPut
       work.govRows = gov.rows + wrote
+      work.govK = addCounts(work.govK, { ...io.kinds, content: 1, control: metaPut })
+      work.govT = addCounts(work.govT, { [triggerOf(body.why)]: wrote })
       work.govReqs = (work.govReqs ?? 0) + this.reqCount
       work.govHintMs = hintMsFor(work.govReqs, gov.reqFair, work.govHintMs ?? 0)
       const pace = this.governUpdate(gov, wrote, work)
@@ -3212,7 +3286,7 @@ export class ShareDO {
         }
       }
       await io.put("live", work)
-      return [200, { ok: true, rev: rev2, noop: !content, ...(migrating ? { migrated: true } : {}), status: displayStatus({ paused: control.paused, status: work.status }), ...base, pace, ...(attGone.length ? { attsGone: attGone } : {}), ...(body.root ? { gov: this.govInfo(gov, work) } : {}), _changed: content ? [...changed, ...r.changed] : undefined }]
+      return [200, { ok: true, rev: rev2, noop: !content && !busyChanged, ...(migrating ? { migrated: true } : {}), status: displayStatus({ paused: control.paused, status: work.status }), busy: work.busy, ...base, pace, ...(attGone.length ? { attsGone: attGone } : {}), ...(body.root ? { gov: this.govInfo(gov, work) } : {}), _changed: content ? [...changed, ...r.changed] : [] }]
       })
     } catch (e) {
       if (e instanceof FairRefusal) return [429, { ok: false, error: "share over its daily row share", fair: true, retryMs: FAIR_RETRY_MS }]
@@ -3236,7 +3310,7 @@ export class ShareDO {
       this.reqCount = 0
       this.setGate(control)
       const { _changed, ...ack } = out[1]
-      await this.broadcast({ op: "frame", status: ack.status, rev: ack.rev, items: redactItems(_changed, control.private) })
+      await this.broadcast({ op: "frame", status: ack.status, rev: ack.rev, items: redactItems(_changed, control.private), ...(out[1].busy ? { busy: out[1].busy } : {}) })
       return [out[0], ack]
     }
     return out
@@ -3271,6 +3345,8 @@ export class ShareDO {
     if (!io.rows && !owed && !budget.deferred) return { more: false, rows: 0 }
     const wrote = io.rows + 1
     work.govRows = (work.govRows ?? 0) + wrote
+    work.govK = addCounts(work.govK, { ...io.kinds, content: 1 })
+    work.govT = addCounts(work.govT, { upkeep: wrote })
     await io.put("live", work)
     return { more: budget.deferred, rows: wrote }
   }
@@ -3296,7 +3372,7 @@ export class ShareDO {
 
   /** The governor's numbers for a root-token ack. */
   govInfo(gov, hot) {
-    return { rows: Math.round(hot.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((hot.govReqs ?? 0) + this.reqCount), bytes: storedBytes(hot) }
+    return { rows: Math.round(hot.govRows ?? gov.rows), fair: Math.round(gov.fair), n: this.advice.n, budget: Math.max(1, Number(this.env.DAILY_ROW_BUDGET) || ROW_BUDGET_PER_DAY), reqs: Math.round((hot.govReqs ?? 0) + this.reqCount), bytes: storedBytes(hot), kinds: hot.govK ?? {}, triggers: hot.govT ?? {} }
   }
 
   /** One-time session summaries for shares created before summaries were

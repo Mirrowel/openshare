@@ -333,7 +333,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS shares (
   pluginSeen INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'live',
   ownerId TEXT, frozen INTEGER NOT NULL DEFAULT 0, auth TEXT, tokens TEXT NOT NULL DEFAULT '[]',
   attempts TEXT NOT NULL DEFAULT '{}', finalizeAt INTEGER, custom TEXT NOT NULL DEFAULT '{}', summaries TEXT NOT NULL DEFAULT '{}', lastViewerAt INTEGER NOT NULL DEFAULT 0,
-  title TEXT, paused INTEGER NOT NULL DEFAULT 0, pruned INTEGER NOT NULL DEFAULT 0, dropped TEXT NOT NULL DEFAULT '[]')`)
+  title TEXT, paused INTEGER NOT NULL DEFAULT 0, pruned INTEGER NOT NULL DEFAULT 0, dropped TEXT NOT NULL DEFAULT '[]', busy TEXT)`)
 db.exec(`CREATE TABLE IF NOT EXISTS items (shareId TEXT NOT NULL, key TEXT NOT NULL, item TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 0, del INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (shareId, key))`)
 // pre-existing databases: add the delta-tracking columns (rev stamps +
 // delete markers for the /data `since` handshake)
@@ -382,13 +382,15 @@ try { db.exec("ALTER TABLE attachments ADD COLUMN packed INTEGER NOT NULL DEFAUL
 // the external-session prune's marker and its remembered sessions (2026-12-08)
 try { db.exec("ALTER TABLE shares ADD COLUMN pruned INTEGER NOT NULL DEFAULT 0") } catch {}
 try { db.exec("ALTER TABLE shares ADD COLUMN dropped TEXT NOT NULL DEFAULT '[]'") } catch {}
+// the share's working set: which sessions the plugin's host reports working (worker parity)
+try { db.exec("ALTER TABLE shares ADD COLUMN busy TEXT") } catch {}
 
 type ShareRow = {
   id: string; secret: string; sessionID: string; ttlDays: number; ttlHours?: number; private?: string; createdAt: number; lastActive: number
   pluginSeen: number; rev: number; status: string; ownerId: string | null; frozen: number
   auth: string | null; tokens: string; attempts: string; finalizeAt: number | null; custom: string
   summaries?: string; lastViewerAt?: number; title?: string | null; paused?: number
-  pruned?: number; dropped?: string
+  pruned?: number; dropped?: string; busy?: string | null
 }
 
 const q = {
@@ -628,7 +630,7 @@ function writeGate(share: ShareRow, body: { secret?: string; ownerId?: string | 
 
 type Frame = { op?: string; items?: unknown[]; status?: string; [k: string]: unknown }
 
-function applySync(shareId: string, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null; viaSocket?: boolean; data?: unknown[]; status?: string }): { status: number; body: Record<string, unknown> } {
+function applySync(shareId: string, body: { secret?: string; ownerId?: string | null; root?: boolean; tokenId?: string | null; tokenKind?: string | null; viaSocket?: boolean; data?: unknown[]; status?: string; busy?: unknown; why?: unknown }): { status: number; body: Record<string, unknown> } {
   const share = q.share(shareId)
   if (!share) return { status: 404, body: { ok: false, error: "share not found" } }
   const gate = writeGate(share, body)
@@ -638,10 +640,10 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   if (share.paused && ((body.data ?? []).length || body.status)) {
     return { status: 423, body: { ok: false, error: "share paused" } }
   }
-  // a PROBE sync (no items, no status) is the parked plugin asking
-  // "still paused?": answer as a read - no rev bump, no row write, no
+  // a PROBE sync (no items, no status, no working set) is the parked
+  // plugin asking "still paused?": answer as a read - no rev bump, no row write, no
   // plugin-contact stamp, no broadcast (worker parity)
-  if (!(body.data ?? []).length && !body.status) {
+  if (!(body.data ?? []).length && !body.status && body.busy === undefined) {
     return { status: 200, body: { ok: true, rev: share.rev, status: displayStatus(share), paused: !!share.paused, probe: true, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
   }
   // ids are keys of plain objects on the worker's content row: a name
@@ -677,6 +679,8 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   let statusChanged = false
   let privChanged = false
   let summariesDirty = false
+  /** the frame moved the share's working set and nothing else shows it: it lands on that alone */
+  let busyChanged = false
   const tx = db.transaction(() => {
     // what the share stored goes once per rule version, the frame's own
     // record of one every time (worker parity); what the frame carries
@@ -832,8 +836,12 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
     attsGone = sweepAttachments(shareId, Date.now(), !batch.some((it) => (it as { type?: string }).type === "message"))
     const status = body.status && STATUSES.has(body.status) ? body.status : share.status
     statusChanged = status !== share.status
-    if (wrote || statusChanged || privChanged || summariesDirty) {
-      db.query("UPDATE shares SET rev = ?, lastActive = ?, pluginSeen = ?, status = ?, finalizeAt = NULL WHERE id = ?").run(rev, Date.now(), Date.now(), status, shareId)
+    // the working set rides whatever this frame lands; a plugin that sends none leaves the stored one, and a frame that only moved it lands on that alone (one write, no rev)
+    const busyNext = busyCell(body)
+    busyChanged = busyNext !== null && busyNext !== (share.busy ?? "{}")
+    if (wrote || statusChanged || privChanged || summariesDirty || attStored > 0 || attsGone.length > 0 || busyChanged) {
+      // a frame that moved only the working set keeps the rev (worker parity)
+      db.query("UPDATE shares SET rev = ?, lastActive = ?, pluginSeen = ?, status = ?, finalizeAt = NULL, busy = COALESCE(?, busy) WHERE id = ?").run(busyChanged && !(wrote || statusChanged || privChanged || summariesDirty) ? share.rev : rev, Date.now(), Date.now(), status, busyNext, shareId)
     }
   })
   tx()
@@ -843,14 +851,14 @@ function applySync(shareId: string, body: { secret?: string; ownerId?: string | 
   // must not be a noop, or the plugin would never hear what was swept
   const attsWrote = attStored > 0 || attsGone.length > 0
   // a frame that only dropped sessions is a noop too: its rev stands
-  if (!wrote && !privChanged && !summariesDirty && !statusChanged && !attsWrote) {
+  if (!wrote && !privChanged && !summariesDirty && !statusChanged && !attsWrote && !busyChanged) {
     return { status: 200, body: { ok: true, rev: share.rev, noop: true, status: displayStatus(share), paused: !!share.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0 } }
   }
   const updated = q.share(shareId)!
-  broadcast(shareId, { op: "frame", status: displayStatus(updated), rev, items: redactItems(batch, privateFacts(share)) })
+  broadcast(shareId, { op: "frame", status: displayStatus(updated), rev: updated.rev, items: redactItems(batch, privateFacts(share)), ...busyProp(updated) })
   // `paused` rides every ack (worker parity): a steady-state socket never
   // re-inits, so an out-of-band unpause would go unnoticed until reconnect
-  return { status: 200, body: { ok: true, rev, status: displayStatus(updated), paused: !!updated.paused, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0, ...(attsGone.length ? { attsGone } : {}) } }
+  return { status: 200, body: { ok: true, rev: updated.rev, status: displayStatus(updated), paused: !!updated.paused, busy: busyProp(updated).busy ?? {}, viewers: viewerCount(shareId), joins: viewerJoins.get(shareId) ?? 0, ...(attsGone.length ? { attsGone } : {}) } }
 }
 
 /** The embedded data island of an offline snapshot: ONE shape for both
@@ -1261,10 +1269,14 @@ const viewers = new Map<string, Set<Bun.WebSocket>>()
 /** Viewer-attach counters per share (worker parity): a viewer that
  * re-wires leaves the count unchanged, and still needs its hint snapshot. */
 const viewerJoins = new Map<string, number>()
-/** Viewers with a share open right now (worker parity): open sockets. A
- * viewer without a socket catches up once per reconnect or refocus and
- * is not a viewer. */
-const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1).length
+/** Viewers whose tab is off screen (worker parity): they keep their socket
+ * (current, back at once) and are not viewers to the plugin, which syncs
+ * a watched share at the live cadence and an unwatched one sparsely. */
+const hiddenViewers = new WeakSet<Bun.WebSocket>()
+/** Viewers with a share on screen right now (worker parity): open sockets
+ * whose tab is visible. A viewer without a socket catches up once per
+ * reconnect or refocus and is not a viewer. */
+const viewerCount = (shareId: string) => [...(viewers.get(shareId) ?? [])].filter((ws) => ws.readyState === 1 && !hiddenViewers.has(ws)).length
 /** Tell the plugin how many viewers are open (worker parity): it sets
  * the cadence and brings an unwatched share current when the first one
  * arrives. */
@@ -1286,6 +1298,33 @@ function broadcast(shareId: string, frame: unknown) {
  * share reports "paused" as its own state. The STORED status stays
  * untouched, so unpause returns to it and the finalize sweeper keeps
  * exempting paused shares. */
+/** The share's working set as a stored cell: JSON `{sessionID: 1}` for
+ *  every session the plugin's host reports working, `{}` once it names
+ *  none, null for a plugin that sends the field not at all (the stored set
+ *  stands). Worker parity. */
+function busyCell(body: { busy?: unknown }): string | null {
+  if (body.busy === undefined) return null
+  // sorted: the cell is compared with the stored one to tell a change
+  const ids: string[] = []
+  if (Array.isArray(body.busy)) for (const id of body.busy.slice(0, 64)) if (typeof id === "string" && id && !(id in Object.prototype) && id.length <= 256) ids.push(id)
+  const out: Record<string, 1> = {}
+  for (const id of ids.sort()) out[id] = 1
+  return JSON.stringify(out)
+}
+/** The working set for an envelope: nothing when the share never carried one. */
+function busyProp(share: ShareRow): { busy?: Record<string, 1> } {
+  if (!share.busy) return {}
+  try {
+    return { busy: JSON.parse(share.busy) }
+  } catch {
+    return {}
+  }
+}
+/** The same as text for a hand-built envelope: `,"busy":{...}` or "". */
+const busyField = (share: ShareRow): string => {
+  const b = busyProp(share).busy
+  return b ? `,"busy":${JSON.stringify(b)}` : ""
+}
 function displayStatus(share: { paused?: number; status: string }) {
   return share.paused && share.status === "live" ? "paused" : share.status
 }
@@ -1307,7 +1346,7 @@ const DATA_CACHE_MAX_BYTES = 128 * 1024 * 1024
  * so this is a sanity bound on one response, not the worker's measured
  * ceiling (8 MB there). */
 const MAX_CACHE_JSON = 25_000_000
-const dataCache = new Map<string, { rev: number; status: string; dataJson: string; frameJson: string; privData?: string; privJson: string; bytes: number }>()
+const dataCache = new Map<string, { rev: number; status: string; busy: string; dataJson: string; frameJson: string; privData?: string; privJson: string; bytes: number }>()
 let dataCacheBytes = 0
 function dataCacheTrim() {
   for (const [k, v] of dataCache) {
@@ -1331,14 +1370,14 @@ function dataCacheSet(share: ShareRow, dataJson: string, frameJson: string) {
   const priv = JSON.parse(share.private || "{}") as Record<string, unknown>
   const privJson = share.private || "{}"
   const privData = Object.keys(priv).length ? dataJson.slice(0, -1) + ',"private":' + JSON.stringify(priv) + "}" : undefined
-  dataCache.set(share.id, { rev: share.rev, status: displayStatus(share), dataJson, frameJson, privData, privJson, bytes: dataJson.length + frameJson.length + privJson.length + (privData?.length ?? 0) })
+  dataCache.set(share.id, { rev: share.rev, status: displayStatus(share), busy: share.busy ?? "", dataJson, frameJson, privData, privJson, bytes: dataJson.length + frameJson.length + privJson.length + (privData?.length ?? 0) })
   dataCacheBytes += dataJson.length + frameJson.length
   dataCacheTrim()
 }
 /** Cached /data body for the share at its current rev. */
 function renderData(share: ShareRow): string {
   const hit = dataCache.get(share.id)
-  if (hit && hit.rev === share.rev && hit.status === displayStatus(share)) {
+  if (hit && hit.rev === share.rev && hit.status === displayStatus(share) && hit.busy === (share.busy ?? "")) {
     // LRU touch: reinsertion moves the key to the freshest position
     dataCache.delete(share.id)
     dataCache.set(share.id, hit)
@@ -1346,8 +1385,8 @@ function renderData(share: ShareRow): string {
   }
   const body = JSON.stringify(redactItems(shareData(share), privateFacts(share)))
   const titleJson = share.title ? `"title":${JSON.stringify(share.title)},` : ""
-  const dataJson = `{"v":2,${titleJson}"data":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev}}`
-  const frameJson = `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"items":${body}}`
+  const dataJson = `{"v":2,${titleJson}"data":${body},"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev}${busyField(share)}}`
+  const frameJson = `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev}${busyField(share)},"items":${body}}`
   if (dataJson.length <= MAX_CACHE_JSON) dataCacheSet(share, dataJson, frameJson)
   else if (hit) {
     dataCache.delete(share.id)
@@ -1360,7 +1399,7 @@ function renderData(share: ShareRow): string {
  * without the rev moving). */
 function renderFrame(share: ShareRow): string {
   const hit = dataCache.get(share.id)
-  if (hit && hit.rev === share.rev && hit.status === displayStatus(share) && hit.privJson === (share.private ?? "{}")) {
+  if (hit && hit.rev === share.rev && hit.status === displayStatus(share) && hit.privJson === (share.private ?? "{}") && hit.busy === (share.busy ?? "")) {
     dataCache.delete(share.id)
     dataCache.set(share.id, hit)
     return hit.frameJson
@@ -1369,7 +1408,7 @@ function renderFrame(share: ShareRow): string {
   renderData(share)
   const fresh = dataCache.get(share.id)
   const titleJson = share.title ? `"title":${JSON.stringify(share.title)},` : ""
-  return fresh ? fresh.frameJson : `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev},"items":${JSON.stringify(redactItems(shareData(share), privateFacts(share)))}}`
+  return fresh ? fresh.frameJson : `{"v":2,"op":"frame",${titleJson}"status":${JSON.stringify(displayStatus(share))},"rev":${share.rev}${busyField(share)},"items":${JSON.stringify(redactItems(shareData(share), privateFacts(share)))}}`
 }
 
 function json(code: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -1502,7 +1541,7 @@ async function httpHandler(req: Request): Promise<Response> {
     if (body._tooLarge) return json(413, { error: "payload too large", reason: "too_large", fatal: true })
     const ident = await resolveIdentity(req, body)
     // built field by field: a client-supplied viaSocket would pass the gate
-    const r = applySync(id, { secret: body.secret, ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status })
+    const r = applySync(id, { secret: body.secret, ownerId: ident.ownerId, root: ident.root, tokenId: ident.tokenId, tokenKind: ident.tokenKind, data: body.data ?? [], status: body.status, busy: body.busy, why: body.why })
     // a refusal the request's own shape causes is final for it (worker parity)
     return json(r.status, r.status === 400 || r.status === 413 ? { ...r.body, reason: r.status === 413 ? "too_large" : "bad_frame", fatal: true } : r.body)
   }
@@ -1568,14 +1607,14 @@ async function httpHandler(req: Request): Promise<Response> {
       const since = Number(sinceRaw)
       if (Number.isFinite(since)) {
         if (since === share.rev) {
-          return json(200, { v: 2, data: [], status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
+          return json(200, { v: 2, data: [], status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}), ...busyProp(share) })
         }
         // worker parity: a share past the single-response ceiling answers a
         // delta poll with 413 (the scan would read every row per tick); its
         // stream rides the socket
         if (messageBytes(share) > MAX_CACHE_JSON) return json(413, { error: "share exceeds the single-response limit", paged: true })
         const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
-        return json(200, { v: 2, data: redactItems(delta.map((r) => JSON.parse(r.item)), privateFacts(share)), status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}) })
+        return json(200, { v: 2, data: redactItems(delta.map((r) => JSON.parse(r.item)), privateFacts(share)), status: displayStatus(share), rev: share.rev, ...(share.title ? { title: share.title } : {}), ...busyProp(share) })
       }
     }
     // paged read (worker parity): skeleton + message index whole, bodies
@@ -1601,6 +1640,7 @@ async function httpHandler(req: Request): Promise<Response> {
       const payload: Record<string, unknown> = {
         v: 2, data: body.items, status: displayStatus(share), rev: share.rev, cursor: body.cursor, total: body.total,
         ...(share.title ? { title: share.title } : {}),
+        ...busyProp(share),
       }
       if (cursorRaw === null && at === null) {
         const skeleton = skeletonItems(share)
@@ -2692,7 +2732,7 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
           e.push(en)
         }
       }
-      const wire = JSON.stringify({ v: 2, op: "hint", rev: frame.rev, hseq: frame.hseq, e, ...(frame.snapshot === true ? { snapshot: true } : {}) })
+      const wire = JSON.stringify({ v: 2, op: "hint", rev: frame.rev, hseq: frame.hseq, e, ...(frame.snapshot === true ? { snapshot: true } : {}), ...(Array.isArray(frame.busy) ? { busy: frame.busy.filter((id) => typeof id === "string" && id && !(id in Object.prototype) && id.length <= 256).slice(0, 64) } : {}) })
       for (const v of viewers.get(share.id) ?? []) {
         if (v.readyState !== 1) continue
         try { v.send(wire) } catch {}
@@ -2703,7 +2743,7 @@ function pluginMessage(ws: Bun.WebSocket<WsData>, raw: string | Buffer) {
       // WS sync frames carry `items`; the HTTP apply path takes `data`.
       // A refusal the frame's own shape causes is final for it (worker
       // parity): the plugin sets it aside instead of replaying it
-      const r = applySync(data.shareId, { ...data.ident, viaSocket: true, data: frame.items ?? [], status: frame.status })
+      const r = applySync(data.shareId, { ...data.ident, viaSocket: true, data: frame.items ?? [], status: frame.status, busy: frame.busy, why: frame.why })
       // echo the client frame seq: the plugin clears pending per-chunk
       return send({ op: r.body.ok ? "ack" : "nack", ...r.body, seq: frame.seq, ...(r.status === 400 || r.status === 413 ? { reason: r.status === 413 ? "too_large" : "bad_frame", fatal: true } : {}) })
     }
@@ -2749,8 +2789,9 @@ setInterval(() => {
         continue
       }
       if ((share.pluginSeen ?? share.createdAt) + resolvePolicy().finalizeAfterMs > now) continue
-      db.query("UPDATE shares SET status = 'interrupted', rev = rev + 1, finalizeAt = NULL WHERE id = ?").run(r.id)
-      broadcast(r.id, { op: "frame", status: "interrupted", rev: share.rev + 1, items: [] })
+      // nobody works in an interrupted share: the set the plugin left behind must not outlive it
+      db.query("UPDATE shares SET status = 'interrupted', rev = rev + 1, finalizeAt = NULL, busy = '{}' WHERE id = ?").run(r.id)
+      broadcast(r.id, { op: "frame", status: "interrupted", rev: share.rev + 1, items: [], busy: {} })
       console.log("[finalize] share interrupted:", r.id)
     }
     // TTL sweep
@@ -2837,10 +2878,10 @@ const server = Bun.serve<WsData>({
           // frame as the full set).
           const since = Number(ws.data.since)
           if (Number.isFinite(since) && since === share.rev) {
-            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: [] })) } catch {}
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: [], ...busyProp(share) })) } catch {}
           } else if (ws.data.delta === "1" && Number.isFinite(since) && since >= 0 && since < share.rev) {
             const delta = db.query("SELECT item FROM items WHERE shareId = ? AND rev > ?").all(share.id, since) as Array<{ item: string }>
-            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: redactItems(delta.map((r) => JSON.parse(r.item)), privateFacts(share)), kind: "delta" })) } catch {}
+            try { ws.send(JSON.stringify({ v: 2, op: "frame", status: displayStatus(share), rev: share.rev, items: redactItems(delta.map((r) => JSON.parse(r.item)), privateFacts(share)), kind: "delta", ...busyProp(share) })) } catch {}
           } else if (ws.data.paged === "1") {
             // paged first frame (worker parity): skeleton, message index
             // and the newest body page; older pages come over HTTP
@@ -2870,6 +2911,7 @@ const server = Bun.serve<WsData>({
                 index: { skeleton, messages },
                 cursor: body.cursor, total: body.total,
                 ...(share.title ? { title: share.title } : {}),
+                ...busyProp(share),
                 ...(share.auth ? { private: priv } : {}),
               }))
             } catch {}
@@ -2890,7 +2932,18 @@ const server = Bun.serve<WsData>({
     },
     message(ws, raw) {
       if (ws.data.kind === "plugin") return pluginMessage(ws, raw)
-      // viewer sockets are server-push only (parity with the worker)
+      // a viewer's one message: whether its tab is on screen (parity with
+      // the worker); only a change is announced
+      // a viewer's one message is a few bytes; nothing longer is read
+      if (String(raw).length > 4096) return
+      let frame: { op?: string; on?: unknown }
+      try { frame = JSON.parse(String(raw)) } catch { return }
+      if (frame?.op !== "watch" || typeof frame.on !== "boolean") return
+      const hidden = hiddenViewers.has(ws)
+      if (hidden === !frame.on) return
+      if (frame.on) hiddenViewers.delete(ws)
+      else hiddenViewers.add(ws)
+      return notifyViewers(ws.data.shareId)
     },
     close(ws) {
       if (ws.data.kind === "plugin") return pluginLeft(ws)
