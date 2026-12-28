@@ -183,12 +183,19 @@ queue, spool or wire:
   intervals or holds its writes back, red when something needs you (the
   page died server-side, the server refused or froze the share, the
   server is unreachable). Expanded, each line appears only when true:
-  `watched - N viewers` (nothing while unwatched), the sync timer
-  (`next sync in 6s - every 10s`, `syncs at turn end`, `paused`),
+  `watched - N viewers` (nothing while unwatched; a viewer whose tab
+  is hidden counts as none), `working: N subagents`, the sync line
+  (`next sync in 6s - every 30s` while changes wait, `up to date -
+  synced 4s ago - the next change syncs within 30s` while none do,
+  `syncs at turn end`, `paused`),
   `live hints on`, `server load x4 - sync stretched`, the quota park
   with its return time, problem lines, and - when the plugin holds the
   server's admin token - `server 1,240 / 8,000 rows today - 7 active
-  shares - budget 70k`. The facts come from a file the engine writes
+  shares - budget 70k` followed by the usage view, `rows: content
+  1,100 · sealed history 120 · index 20` (what the day's rows went
+  to: a sync is one content row whatever it carries) and `by: sync
+  1,100 · turn end 120` (what asked for them). The facts come from a
+  file the engine writes
   next to its spool and rewrites only on change (`<spool>/<session>
 .sync-state.json`); the operator numbers ride the acks the server
   already sends and never reach a plain user token. A share whose page

@@ -70,7 +70,7 @@ vanished mid-live), `gone`.
 streams events over one WebSocket per main session to the worker; viewers
 watch via hibernating WebSockets. Free-tier friendly by construction:
 sockets sleep while idle (zero cost), outgoing pushes are free, incoming
-frames bill 20:1. A 10s-debounced batch costs a few request-equivalents
+frames bill 20:1. A 30s-debounced batch costs a few request-equivalents
 per session; a watched page costs exactly one request to open.
 
 ## Resource budget (what the worker actually spends)
@@ -80,17 +80,25 @@ SQLite row writes** - 100k/day for the whole account, with puts, deletes
 and `setAlarm` each counting as one row, and every write past it failing
 until 00:00 UTC. The accounting is simple:
 
-- every applied sync chunk writes `rows = items-changed + 1 meta row`
-  (a session's index row only when its membership, roles, tools or
-  previews changed, or at a turn boundary: a streaming message's byte
-  count no longer rewrites a whole session's index every flush);
-- a session's initial backfill is the big burst: a 5k-message session
-  is 5,000 rows in one go;
-- persistence is viewer-aware: while a viewer has the share open the
-  plugin flushes at its configured interval (10s by default), with no
-  viewer every 240s, or in turn mode (the CI bundle's default) only at
+- every applied sync that changed something writes ONE row, the
+  share's content row: everything the sync carries rides it (messages,
+  each session's index, the status and the governor's counters). A sync
+  that lands nothing writes none. More rows go to history sealed into
+  permanent storage (past 3 MB stored, 5,000 messages, or the end of a
+  backfill), an index bucket that outgrows itself, and stored pictures;
+- a session's initial backfill is the big burst: a 2,268-message, 47 MB
+  session is about 590 rows (24 frames), and re-attaching to it writes
+  none;
+- persistence is viewer-aware: while a viewer has the share on screen
+  the plugin flushes at its configured interval (30s by default), with
+  none every 240s, or in turn mode (the CI bundle's default) only at
   each turn's end; live viewers see streaming through hints, which
-  write nothing;
+  write nothing. A viewer whose tab is hidden tells the share so over
+  its socket (`{"op":"watch","on":false}`) and counts as none;
+- an admin's acks carry the usage view (`gov.kinds`, `gov.triggers`):
+  the day's rows by class (content, sealed, index, skeleton, payloads,
+  control) and by what asked for them (the flush reason the plugin
+  named, or the worker's own upkeep); the plugin's chip prints both.
 - the plugin's socket is its presence (no keepalive writes at any
   cadence), and each sync is one inbound socket message on the share's
   own object (billed 1/20 of a request), never a forwarded request;

@@ -125,7 +125,7 @@ Empty string means "unset" for `workerUrl`, `createToken`, `urlFile`, `spoolDir`
 | `createToken` | `""` | Legacy credential for the above — the root CREATE_TOKEN, filed as both `token` and `adminToken` |
 | `servers` | — | Multi-server memberships: `{ "<url>": { token, code, label, active, adminToken, overrides } }`. `token` = enrolled `osk_` token (or root); `code` = enrollment code for private servers; `adminToken` = root token for the admin console (convenience); `active` picks where new sessions share (default: first entry); `overrides` = per-server share defaults (middle tier, see below). Fan-out: every session shares to every ACTIVE member server |
 | `syncMode` | `live` (`turn` in the CI bundle) | Persistence cadence. `live`: flush on the interval, watched or not. `turn`: nothing is written mid-turn unless a viewer has the share open; the whole turn lands at its end - the CI shape, where nobody watches. |
-| `debounceMs` | `10000` | Persistence interval while a viewer has the share open (server-clamped 1s-60min; the server's write governor may stretch it further under load). CI ~5000, relaxed ~30000 |
+| `debounceMs` | `30000` | Persistence interval while a viewer has the share open (server-clamped 1s-60min; the server's write governor may stretch it further under load). A rate limit on changes, not a clock: a sync happens once the interval has passed since the last one and something changed; an up-to-date share writes nothing. A viewer with the tab hidden counts as none (`unwatchedDebounceMs`). CI ~5000, relaxed ~30000 |
 | `unwatchedDebounceMs` | `240000` | Persistence interval while nobody has the share open (same clamp window). |
 | `hints` / `hintMs` | `true` / `500` | Live hints while a viewer watches: what changed since the last persist rides the socket every `hintMs` (ephemeral, never stored). Off = the page updates only on persists. |
 | `shrinkImages` | `true` | Pictures of at least 250 KB are re-encoded as WebP for the share when that makes them at least a quarter smaller: encoded once per picture, off the main thread, the copies cached under the spool directory. The share shows the smaller copy; the host's files are untouched. Off: pictures travel exactly as stored. |
@@ -156,7 +156,7 @@ Matching env vars: `OPENSHARE_WORKER_URL`, `OPENSHARE_CREATE_TOKEN`, `OPENSHARE_
 { "shareMode": "all", "debounceMs": 5000, "announceStderr": "url" }
 
 // Default: interactive with TUI — manual sharing, standard cadence
-{ "shareMode": "manual", "debounceMs": 10000 }
+{ "shareMode": "manual", "debounceMs": 30000 }
 
 // Relaxed: casual "here's a link" sessions — batchier sync, longer TTL
 // (TTL is capped by the server's MAX_TTL_HOURS — 2160 (90d) by default;
@@ -201,6 +201,7 @@ All reader settings live in one JSON cookie, `osh_settings` (1-year expiry), per
 | `diffMode` | `"auto"` | `auto` (split when it fits) \| `split` \| `unified` (forced split still needs the space) |
 | `backgroundOn` | `true` | Branded background (when the deployment ships one) |
 | `reasoningOpen` | `false` | Reasoning/thinking expanded by default |
+| `thinkingLive` | `tail` | The line under "Thinking" while a thought streams: `tail` = the latest thing the model wrote, `heading` = its last markdown heading, `both` = the heading above the tail. An open streaming thought follows its own end until you scroll up |
 | `centerContent` | `false` | Center the content column |
 | `toolInfo` | `true` | Show tool-call arguments (hidden unless the row is expanded) |
 | `autoExpand` | `[]` | Tools whose bodies auto-expand on render (checkbox list; known tools + this session's) |
